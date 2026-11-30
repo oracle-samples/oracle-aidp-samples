@@ -218,7 +218,8 @@ def test_a_run_whose_incident_statement_never_landed_is_a_sighting_when_the_scri
 
     again = _record(mod, ops, con, "orders_silver", "drift-1", now=NOW + timedelta(hours=2))
 
-    assert again is False and _incident(con, ops) == [(2, "drift-1", "open", _at(NOW + timedelta(hours=2)))]
+    # the sighting is the run's wake event, so its time is when that was written, not when the script was run again
+    assert again is False and _incident(con, ops) == [(2, "drift-1", "open", _at(NOW + timedelta(hours=1)))]
 
 
 def test_an_incident_statement_refused_every_time_is_made_good_by_running_the_script_again(ops_db):
@@ -239,7 +240,7 @@ def test_an_incident_statement_refused_every_time_is_made_good_by_running_the_sc
 
     _record(mod, ops, con, "orders_silver", "drift-1", now=NOW + timedelta(hours=2))
 
-    assert _incident(con, ops) == [(2, "drift-1", "open", _at(NOW + timedelta(hours=2)))]
+    assert _incident(con, ops) == [(2, "drift-1", "open", _at(NOW + timedelta(hours=1)))]
 
 
 def test_two_calls_for_one_run_with_two_error_texts_do_not_put_the_run_on_an_incident_it_does_not_back(ops_db):
@@ -293,9 +294,8 @@ def test_two_runs_recorded_at_the_same_time_are_both_counted_whatever_the_write_
         _run_sql(con)(plans[run].pop(0))
 
     assert _occurrences(con, ops) == {"orders_silver": 2} and _events(con, ops) == 2
-    # the row describes the run whose incident statement landed last
-    last = {"A": "drift-1", "B": "drift-2"}[order[-1]]
-    assert con.execute(f"SELECT last_run_key FROM {ops}.incidents").fetchall() == [(last,)]
+    # the row describes the incident's newest event, whichever statement landed last
+    assert con.execute(f"SELECT last_run_key, last_seen FROM {ops}.incidents").fetchall() == [("drift-2", _at(NOW + timedelta(seconds=1)))]
 
 
 def test_the_same_event_written_twice_is_one_run(ops_db):
@@ -358,3 +358,80 @@ def test_print_only_planning_reads_no_ledger():
     # the run's wake event first, then the incident, whose count is read from the wake events
     assert len(statements) == 2 and statements[0].startswith("INSERT INTO default.nightshift_ops.wake_events")
     assert statements[1].startswith("MERGE INTO default.nightshift_ops.incidents")
+
+
+# ----------------------------------------------------------------------------- which run a recovered sighting names
+def test_a_sighting_recovered_by_another_runs_retry_names_the_run_that_was_not_recorded(ops_db):
+    """Run A is recorded. Run B fails: its wake event is written and its call dies. Someone runs the script for A
+    again. The incident has an event it never saw, B's, and that is the sighting to recover: the row names B. B's own
+    retry then finds nothing left to do."""
+    ops, con = ops_db
+    mod = _load_script()
+    _record(mod, ops, con, "orders_silver", "run-A")
+    con.execute(f"UPDATE {ops}.incidents SET status = 'resolved'")
+    _run_sql(con)(_new_run(mod, ops, "orders_silver", "run-B", now=NOW + timedelta(hours=1))[0])
+
+    _record(mod, ops, con, "orders_silver", "run-A", now=NOW + timedelta(hours=2))
+    after_a = _incident(con, ops)
+    _record(mod, ops, con, "orders_silver", "run-B", now=NOW + timedelta(hours=3))
+
+    assert after_a == [(2, "run-B", "open", _at(NOW + timedelta(hours=1)))]
+    assert _incident(con, ops) == after_a
+
+
+def test_a_count_put_right_without_a_new_event_names_no_other_run(ops_db):
+    ops, con = ops_db
+    mod = _load_script()
+    _record(mod, ops, con, "orders_silver", "run-A")
+    _record(mod, ops, con, "orders_silver", "run-B", now=NOW + timedelta(hours=1))
+    con.execute(f"UPDATE {ops}.incidents SET occurrences = 1, status = 'resolved'")   # as an older version left it
+
+    _record(mod, ops, con, "orders_silver", "run-A", now=NOW + timedelta(hours=2))
+
+    # a count short of an event means a failure the row did not count: it is open again, and still names run-B
+    assert _incident(con, ops) == [(2, "run-B", "open", _at(NOW + timedelta(hours=1)))]
+
+
+def test_a_slow_call_that_lands_after_a_later_one_leaves_nothing_to_recover(ops_db):
+    """Call B reads its clock, is slow, and lands after call A, which started later. Both completed. The row must not
+    be left with a last sighting earlier than an event it has counted: the next call for a known run would take that
+    event for one the incident never saw, and reopen an incident someone has closed since."""
+    ops, con = ops_db
+    mod = _load_script()
+    b = _new_run(mod, ops, "orders_silver", "run-B", now=NOW + timedelta(seconds=10))
+    a = _new_run(mod, ops, "orders_silver", "run-A", now=NOW + timedelta(seconds=30))
+    for statement in (a[0], a[1], b[0], b[1]):
+        _run_sql(con)(statement)
+    assert _incident(con, ops) == [(2, "run-A", "open", _at(NOW + timedelta(seconds=30)))]
+    con.execute(f"UPDATE {ops}.incidents SET status = 'resolved'")
+    before = con.execute(f"SELECT * FROM {ops}.incidents").fetchall()
+
+    for run_id in ("run-A", "run-B"):
+        _record(mod, ops, con, "orders_silver", run_id, now=NOW + timedelta(hours=2))
+
+    assert con.execute(f"SELECT * FROM {ops}.incidents").fetchall() == before
+
+
+def test_a_count_that_is_short_of_an_event_reopens_the_incident_even_when_no_event_is_later(ops_db):
+    """Run B's event carries a time before the incident's last sighting (its machine's clock is behind) and its call
+    died. The row cannot say which run it missed, but it missed one: the count goes up and the incident is open."""
+    ops, con = ops_db
+    mod = _load_script()
+    _record(mod, ops, con, "orders_silver", "run-A")
+    con.execute(f"UPDATE {ops}.incidents SET status = 'resolved'")
+    _run_sql(con)(_new_run(mod, ops, "orders_silver", "run-B", now=NOW - timedelta(seconds=20))[0])
+
+    _record(mod, ops, con, "orders_silver", "run-B", now=NOW + timedelta(hours=1))
+
+    assert _incident(con, ops) == [(2, "run-A", "open", _at(NOW))]
+
+
+def test_an_incident_with_no_last_sighting_takes_it_from_its_events(ops_db):
+    ops, con = ops_db
+    mod = _load_script()
+    _record(mod, ops, con, "orders_silver", "run-A")
+    con.execute(f"UPDATE {ops}.incidents SET last_seen = NULL, last_run_key = NULL")
+
+    _record(mod, ops, con, "orders_silver", "run-A", now=NOW + timedelta(hours=1))
+
+    assert _incident(con, ops) == [(1, "run-A", "open", _at(NOW))]

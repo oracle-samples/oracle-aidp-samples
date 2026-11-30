@@ -757,15 +757,23 @@ def upsert_incident(ops: str, incident: Mapping[str, Any], now: datetime | None 
     counts a run (one per run, keyed by the run, written by the caller BEFORE this statement), and ``occurrences`` is
     not raised by one: it is the number of wake events of the incident's pipeline and fingerprint. Whatever order two
     callers' statements land in, the last one sees every event written before it. ``run_is_new`` says whether the
-    caller found the run's event missing and wrote it, or found it there. What the statement does to a row that
-    exists, first match:
+    caller found the run's event missing and wrote it, or found it there.
 
-    * the run is a new sighting: the row is rewritten for it (count, last sighting, sample, status). A run is one
-      when its event is one of the incident's events and either the caller has just written that event
-      (``run_is_new``), or the incident has events it has not counted, which is how a run looks whose earlier call
-      wrote the event and died, or was refused, before the incident;
-    * the count is not the number of events: the count alone is put right. Nothing reopens the incident or moves its
-      last sighting, so a call for a run that is already counted changes nothing else.
+    A new run (``run_is_new``) whose event is one of the incident's is a new sighting: the row is rewritten for it
+    (count, last sighting, sample, status). The last sighting it leaves is never earlier than an event the row has
+    counted: when another call's event carries a later time (that call read its clock later and landed first), the
+    row keeps that event's run and time.
+
+    A run already in the ledger is not a new sighting. Its statement looks at the incident instead, first match:
+
+    * the incident has an event later than its last sighting, one it never saw: an earlier call wrote that event and
+      died, or was refused, before the incident. That event is the sighting to recover, whichever run this statement
+      was written for: the row gets the count, that event's run and time, and is open again;
+    * the count is short of the events and none is later than the last sighting (the missing event carries an
+      earlier time, from a clock that is behind): a failure went uncounted, so the count is put right and the
+      incident is open again. Which run it was the row cannot say, so its last sighting stays;
+    * the count is too high: the count alone is put right. Nothing reopens the incident or moves its last sighting,
+      so a call for a run that is already counted changes nothing else.
 
     A missing row is inserted when the run's event is one of the incident's events, with ``first_seen`` the time of
     the incident's first event. A run whose event is under another fingerprint (the same run recorded again with
@@ -794,30 +802,52 @@ def upsert_incident(ops: str, incident: Mapping[str, Any], now: datetime | None 
     if not run_event_id:
         return _merge(ops, "incidents", row, "incident_key", update_set)
     events = _incident_events(ops, row["pipeline"], row["fingerprint_key"])
-    update_set["occurrences"] = "s.occurrences"
-    return _merge(
-        ops, "incidents", row, "incident_key", update_set,
-        source_exprs={"occurrences": f"CAST((SELECT COUNT(DISTINCT w.event_id) {events}) AS INT)",
-                      "first_seen": f"COALESCE((SELECT MIN(w.created_at) {events}), {lit(row['first_seen'])})"},
-        extra_source={"run_is_counted": f"(SELECT COUNT(*) {events} AND w.event_id = {lit(run_event_id)}) > 0"},
-        matched_when="s.run_is_counted" + ("" if run_is_new else " AND s.occurrences > t.occurrences"),
-        also_matched=[("s.occurrences > 0 AND t.occurrences <> s.occurrences",
-                       {"occurrences": "s.occurrences", "updated_at": "s.updated_at"})],
-        insert_when="s.run_is_counted",
-    )
+    newest = f"(SELECT MAX(w.created_at) {events})"
+    this_run = f"(SELECT MAX(w.created_at) {events} AND w.event_id = {lit(run_event_id)})"
+    # the run of the incident's newest event (the two scripts name the run differently in the payload); of events
+    # written together, by one ingest, the run that started last
+    run_of_newest = ("(SELECT max_by(COALESCE(get_json_object(w.payload, '$.run_key'), get_json_object(w.payload, '$.run_id')), "
+                     f"COALESCE(TRY_CAST(get_json_object(w.payload, '$.startTime') AS DOUBLE), 0)) {events} "
+                     f"AND w.created_at = {newest})")
+    caller_run, caller_seen = lit(row.get("last_run_key")), lit(row["last_seen"])
+    source_exprs = {"occurrences": f"CAST((SELECT COUNT(DISTINCT w.event_id) {events}) AS INT)",
+                    "first_seen": f"COALESCE((SELECT MIN(w.created_at) {events}), {lit(row['first_seen'])})"}
+    extra_source = {"run_is_counted": f"{this_run} IS NOT NULL", "newest_event_at": newest}
+    count_fixes = [("s.occurrences > t.occurrences",
+                    {"occurrences": "s.occurrences", "status": "COALESCE(s.status, t.status)", "updated_at": "s.updated_at"}),
+                   ("s.occurrences > 0 AND s.occurrences < t.occurrences",
+                    {"occurrences": "s.occurrences", "updated_at": "s.updated_at"})]
+    if run_is_new:
+        update_set["occurrences"] = "s.occurrences"
+        # this run's sighting, unless an event later than its own is already counted: then that one is the last
+        source_exprs["last_run_key"] = (f"CASE WHEN COALESCE({this_run} >= {newest}, TRUE) THEN {caller_run} "
+                                        f"ELSE COALESCE({run_of_newest}, {caller_run}) END")
+        source_exprs["last_seen"] = f"GREATEST({caller_seen}, COALESCE({newest}, {caller_seen}))"
+        matched_when = "s.run_is_counted"
+    else:
+        # the row a recovered sighting gives: the run and the time of the newest event; the sample and the label stay
+        # the incident's, which has one fingerprint
+        source_exprs["last_run_key"] = f"COALESCE({run_of_newest}, {caller_run})"
+        source_exprs["last_seen"] = f"COALESCE({newest}, {caller_seen})"
+        update_set = {"occurrences": "s.occurrences", "last_seen": "s.last_seen", "last_run_key": "s.last_run_key",
+                      "status": "COALESCE(s.status, t.status)", "updated_at": "s.updated_at"}
+        matched_when = "s.newest_event_at IS NOT NULL AND (t.last_seen IS NULL OR s.newest_event_at > t.last_seen)"
+    return _merge(ops, "incidents", row, "incident_key", update_set, source_exprs, extra_source, matched_when,
+                  count_fixes, "s.run_is_counted")
 
 
-def incidents_counted_right_sql(ops: str) -> str:
-    """The incidents whose ``occurrences`` is the number of their wake events, for a caller that writes a statement
-    for a known run (``upsert_incident(run_is_new=False)``) only where one is needed. A join on plain columns, not a
-    correlated subquery, so it does not depend on how the cluster is set to rewrite those. Columns: incident_key."""
+def incidents_settled_sql(ops: str) -> str:
+    """The incidents with nothing to put right: ``occurrences`` is the number of their wake events and none of those
+    events is later than the last sighting. For a caller that writes a statement for a known run
+    (``upsert_incident(run_is_new=False)``) only where one is needed. A join on plain columns, not a correlated
+    subquery, so it does not depend on how the cluster is set to rewrite those. Columns: incident_key."""
     return (f"SELECT i.incident_key FROM {ops}.incidents i\n"
             f"LEFT JOIN (SELECT w.pipeline, get_json_object(w.payload, '$.fingerprint_key') AS fingerprint_key,\n"
-            f"                  COUNT(DISTINCT w.event_id) AS runs\n"
+            f"                  COUNT(DISTINCT w.event_id) AS runs, MAX(w.created_at) AS newest\n"
             f"           FROM {ops}.wake_events w\n"
             f"           GROUP BY w.pipeline, get_json_object(w.payload, '$.fingerprint_key')) e\n"
             f"  ON e.pipeline = i.pipeline AND e.fingerprint_key = i.fingerprint_key\n"
-            f"WHERE i.occurrences = COALESCE(e.runs, 0)")
+            f"WHERE i.occurrences = COALESCE(e.runs, 0) AND (e.newest IS NULL OR e.newest <= i.last_seen)")
 
 
 RETRY_PAUSES_S: tuple[float, ...] = (0.5, 1.5, 3.0)   # waits before the second, third and fourth try of a statement

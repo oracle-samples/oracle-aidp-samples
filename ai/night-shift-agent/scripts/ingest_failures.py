@@ -33,13 +33,14 @@ def ingested_event_ids(run_sql: Callable[[str], list], ops: str) -> set[str]:
     return {str(r[0]) for r in run_sql(f"SELECT event_id FROM {ops}.wake_events WHERE reason LIKE 'job_failed:%'")}
 
 
-def incidents_counted_right(run_sql: Callable[[str], list], ops: str) -> set[str]:
-    """Keys of the incidents whose count is the number of their wake events: these need no repair statement."""
-    return {str(r[0]) for r in run_sql(ledger.incidents_counted_right_sql(ops))}
+def incidents_settled(run_sql: Callable[[str], list], ops: str) -> set[str]:
+    """Keys of the incidents with nothing to put right: the count is the number of their wake events and they have
+    seen every one of them."""
+    return {str(r[0]) for r in run_sql(ledger.incidents_settled_sql(ops))}
 
 
 def plan_ingest(failures: list[dict], ops: str, now: dt.datetime, already_ingested: Collection[str] = (),
-                counted_right: Collection[str] = ()) -> tuple[list[str], list[dict], Counter]:
+                settled: Collection[str] = ()) -> tuple[list[str], list[dict], Counter]:
     """The ledger statements for the failed runs in the window, a printable row per failed run, and the label counts.
 
     A run's wake event id is derived from its job and run key, and a run whose event is already in the ledger gets no
@@ -48,10 +49,10 @@ def plan_ingest(failures: list[dict], ops: str, now: dt.datetime, already_ingest
 
     * with new runs: their wake events, then the incident as a new sighting, described by the newest of those runs
       by start time (the last one listed when start times are equal or missing);
-    * with no new run: nothing when the ledger has the incident with the right count (``counted_right``); else one
-      statement for the newest of its runs. When the incident has events it has not counted (an earlier run of the
-      script died between a run's event and its incident) that is the sighting it did not get to write; when the
-      count is too high it is put right and nothing else changes."""
+    * with no new run: nothing when the ledger has the incident with nothing to put right (``settled``); else one
+      statement. When the incident has an event it never saw (an earlier run of the script died between a run's event
+      and its incident) the statement recovers that sighting, from the event; when only the count is wrong it is put
+      right and nothing else changes."""
     inc_cols = {c for c, _ in ledger.COLUMNS["incidents"]}
     ev_cols = {c for c, _ in ledger.COLUMNS["wake_events"]}
     counted = set(already_ingested)
@@ -88,13 +89,13 @@ def plan_ingest(failures: list[dict], ops: str, now: dt.datetime, already_ingest
         }.items() if k in ev_cols}
         group["events"].append(ledger.insert_wake_event(ops, event, now))
     statements: list[str] = []
-    right = set(counted_right)
+    done = set(settled)
     for incident_key, group in seen.items():
         if group["new"]:
             _, incident, event_id = group["new"]
             statements += group["events"]
             statements.append(ledger.upsert_incident(ops, incident, now, run_event_id=event_id))
-        elif incident_key not in right:
+        elif incident_key not in done:
             _, incident, event_id = group["known"]
             statements.append(ledger.upsert_incident(ops, incident, now, run_event_id=event_id, run_is_new=False))
     return statements, summary, labels
@@ -121,8 +122,8 @@ def main() -> int:
         failures = io.recent_failures(args.hours)
         # --print-only reads no ledger, so it lists every failed run in the window as new
         already = set() if args.print_only else ingested_event_ids(io.run_sql, env.ops)
-        right = set() if args.print_only else incidents_counted_right(io.run_sql, env.ops)
-        sqls, summary, labels = plan_ingest(failures, env.ops, now, already, right)
+        settled = set() if args.print_only else incidents_settled(io.run_sql, env.ops)
+        sqls, summary, labels = plan_ingest(failures, env.ops, now, already, settled)
         print(json.dumps({"failed_runs": len(failures), "new_runs": sum(1 for row in summary if row["new"]),
                           "labels": dict(labels)}, indent=1))
         for s_ in summary:

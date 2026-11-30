@@ -30,7 +30,7 @@ def _failed_run(key: str, started: datetime, job: str = "orders_silver", message
 def _ingest(mod, ops, con, failures, now=NOW):
     """One run of the script against the ledger: read what is already there, plan, write. Returns the statements."""
     read = lambda q: con.execute(q).fetchall()  # noqa: E731
-    statements, _, _ = mod.plan_ingest(failures, ops, now, mod.ingested_event_ids(read, ops), mod.incidents_counted_right(read, ops))
+    statements, _, _ = mod.plan_ingest(failures, ops, now, mod.ingested_event_ids(read, ops), mod.incidents_settled(read, ops))
     for statement in statements:
         con.execute(statement)
     return statements
@@ -215,7 +215,9 @@ def test_an_ingest_that_died_before_an_existing_incidents_statement_reopens_it_o
 
     _ingest(mod, ops, con, failures, now=NOW + timedelta(hours=2))
 
-    assert _row(con, ops) == [(3, "run-2", "open", (NOW + timedelta(hours=2)).replace(tzinfo=None))]
+    # the sighting is recovered from the wake events: one of the two written together, at the time they were written
+    # the sighting is recovered from the wake events: of the two written together, the run that started last
+    assert _row(con, ops) == [(3, "run-2", "open", (NOW + timedelta(hours=1)).replace(tzinfo=None))]
 
 
 def test_a_run_the_other_script_recorded_is_not_a_new_sighting_for_the_ingest(ops_db):
@@ -245,9 +247,9 @@ def test_an_incident_with_an_event_written_twice_is_counted_right(ops_db):
     _ingest(mod, ops, con, failures)
     con.execute(f"INSERT INTO {ops}.wake_events SELECT * FROM {ops}.wake_events")
 
-    assert mod.incidents_counted_right(lambda q: con.execute(q).fetchall(), ops) == {r[0] for r in con.execute(f"SELECT incident_key FROM {ops}.incidents").fetchall()}
+    assert mod.incidents_settled(lambda q: con.execute(q).fetchall(), ops) == {r[0] for r in con.execute(f"SELECT incident_key FROM {ops}.incidents").fetchall()}
     con.execute(f"UPDATE {ops}.incidents SET occurrences = 4")
-    assert mod.incidents_counted_right(lambda q: con.execute(q).fetchall(), ops) == set()
+    assert mod.incidents_settled(lambda q: con.execute(q).fetchall(), ops) == set()
 
 
 class _Ledger:
@@ -296,6 +298,68 @@ def test_the_script_itself_sends_a_refused_statement_again_and_writes_nothing_wh
     second = _Ledger(con, failures)
     assert _main(mod, monkeypatch, ops, second) == 0 and second.written == []
     assert '"new_runs": 0' in capsys.readouterr().out
+
+
+def test_an_incident_with_the_right_count_and_an_event_it_never_saw_is_not_skipped(ops_db):
+    """An ingest died after the events of run-1 and run-2; then record_incident.py was run again for run-0, which put
+    the count right. The count is right and the incident still names run-0: the ingest does not take it for settled."""
+    ops, con = ops_db
+    mod = _load_script()
+    _ingest(mod, ops, con, [_failed_run("run-0", NOW - timedelta(hours=9))])
+    con.execute(f"UPDATE {ops}.incidents SET status = 'resolved'")
+    failures = [_failed_run("run-0", NOW - timedelta(hours=9)), _failed_run("run-1", NOW - timedelta(hours=2)),
+                _failed_run("run-2", NOW - timedelta(hours=1))]
+    read = lambda q: con.execute(q).fetchall()  # noqa: E731
+    statements, _, _ = mod.plan_ingest(failures, ops, NOW + timedelta(hours=1), mod.ingested_event_ids(read, ops))
+    for statement in statements[:2]:
+        con.execute(statement)
+    con.execute(f"UPDATE {ops}.incidents SET occurrences = 3")       # the count alone was put right in between
+
+    written = _ingest(mod, ops, con, failures, now=NOW + timedelta(hours=2))
+
+    assert len(written) == 1 and _row(con, ops)[0][:3] == (3, "run-2", "open")
+    assert _ingest(mod, ops, con, failures, now=NOW + timedelta(hours=3)) == []
+
+
+def test_a_sighting_recovered_from_events_written_together_names_the_run_that_started_last(ops_db):
+    """An ingest writes the events of two runs with one time and dies. Which of the two the recovered sighting names
+    is decided by their start times, not by anything else about the events (their ids, the order they were listed)."""
+    from nightshift import ledger as L
+
+    ops, con = ops_db
+    mod = _load_script()
+    by_id = sorted(["run-x", "run-y"], key=lambda k: L._sha16("failure", "orders_silver", k))
+    started_last, started_first = by_id[0], by_id[1]          # the run with the smaller event id is the newer one
+    _ingest(mod, ops, con, [_failed_run("run-0", NOW - timedelta(hours=9))])
+    failures = [_failed_run("run-0", NOW - timedelta(hours=9)), _failed_run(started_last, NOW - timedelta(hours=1)),
+                _failed_run(started_first, NOW - timedelta(hours=2))]
+    read = lambda q: con.execute(q).fetchall()  # noqa: E731
+    statements, _, _ = mod.plan_ingest(failures, ops, NOW + timedelta(hours=1), mod.ingested_event_ids(read, ops))
+    for statement in statements[:2]:
+        con.execute(statement)
+
+    _ingest(mod, ops, con, [failures[0]], now=NOW + timedelta(hours=2))      # only run-0 is still listed
+
+    assert _row(con, ops)[0][:3] == (3, started_last, "open")
+
+
+def test_a_sighting_is_recovered_from_an_ingest_event_by_the_other_script(ops_db):
+    """The two scripts name the run differently in the event's payload. run-A was recorded by record_incident.py; an
+    ingest wrote run-B's event and died; record_incident.py is run again for run-A. The incident names run-B."""
+    ops, con = ops_db
+    mod = _load_script()
+    spec = importlib.util.spec_from_file_location("ns_record_incident", ROOT / "scripts" / "record_incident.py")
+    rec = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rec)
+    run_sql = lambda q: (lambda cur: cur.fetchall() if cur.description else [])(con.execute(q))  # noqa: E731
+    rec.record_run(run_sql, "orders_silver", "run-A", OOM, ops, NOW)
+    statements, _, _ = mod.plan_ingest([_failed_run("run-B", NOW + timedelta(minutes=30))], ops, NOW + timedelta(hours=1),
+                                       mod.ingested_event_ids(run_sql, ops))
+    con.execute(statements[0])
+
+    rec.record_run(run_sql, "orders_silver", "run-A", OOM, ops, NOW + timedelta(hours=2))
+
+    assert _row(con, ops) == [(2, "run-B", "open", (NOW + timedelta(hours=1)).replace(tzinfo=None))]
 
 
 def test_print_only_planning_reads_no_ledger_and_lists_every_run_as_new():
