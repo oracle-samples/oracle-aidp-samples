@@ -16,7 +16,11 @@ The notebook itself only updates the approvals table. What an approval then allo
 Pending table shows. A `statement_repair` touches nothing but the ledger (a runbook row). The external actuator, when
 it is used, opens approvals of other kinds in the same table (`cluster_update`, `job_disable`, `cluster_stop`,
 `job_update_schedule`): approving one of those lets the actuator's next `--apply` run change the cluster or the job, so
-the Decide cell refuses it unless ALLOW_CONTROL_PLANE is set in that cell.
+the Decide cell refuses to approve it unless ALLOW_CONTROL_PLANE_FOR in that cell holds that approval's id. The switch
+names one approval because the notebook is a shared file and the switch is a line of it: a yes/no left on by one
+reviewer would have answered for the next reviewer's row too. A value left in the saved notebook still stands for the
+approval it names until that one is decided. --approval-id never fills the switch in, and takes only an id of the
+ledger's form (16 hex characters), since the id is written into the cells as text.
 """
 from __future__ import annotations
 
@@ -24,6 +28,7 @@ import argparse
 import json
 import os
 import pathlib
+import re
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -63,9 +68,10 @@ DECIDE = '''# Decide the approval named above. Set DECISION to "approve" or "rej
 DECISION = "approve"
 NOTE = ""
 # A row whose kind is not statement_repair is a control-plane action the external actuator proposed (stop or resize a
-# cluster, change or disable a job). Approving it lets the actuator's next --apply run execute it. Leave this False
-# unless that is what you mean to approve.
-ALLOW_CONTROL_PLANE = False
+# cluster, change or disable a job). Approving it lets the actuator's next --apply run execute it. To approve one, put
+# its approval id here. The value is for that one approval: left in a saved notebook, it allows no other. It stays
+# valid for that approval until it is decided, so clear it if you leave without deciding.
+ALLOW_CONTROL_PLANE_FOR = ""
 
 _ops = "{ops}"
 _status = {{"approve": "approved", "reject": "rejected"}}[DECISION]
@@ -73,6 +79,10 @@ _status = {{"approve": "approved", "reject": "rejected"}}[DECISION]
 APPROVAL_ID = globals().get("APPROVAL_ID") or "{approval_id}"
 if not APPROVAL_ID:
     raise ValueError("set APPROVAL_ID in the first cell")
+# Checked here too: an error in the first cell does not stop this one from running with the id still in the kernel.
+import re as _re
+if not isinstance(APPROVAL_ID, str) or not _re.fullmatch(r"[0-9a-f]{{16}}", APPROVAL_ID):
+    raise ValueError("APPROVAL_ID must be the 16-hex-character id from the Pending table, in quotes; nothing changed")
 _who = spark.sql("SELECT current_user()").collect()[0][0]
 # Spark SQL escaping for the literals below: backslash doubled, quote backslash-escaped. A doubled quote ('') is NOT an
 # escape in Spark (it reads as two adjacent literals and the quote is lost), so the ledger's own rule is used here.
@@ -88,15 +98,24 @@ if _row[0][0] != "pending":
 _kind, _target = _row[0][1], _row[0][2]
 _is_repair = _kind == "statement_repair"
 print(f"kind: {{_kind}} on {{_target}}")
-if _status == "approved" and not _is_repair and not ALLOW_CONTROL_PLANE:
+_named = str(ALLOW_CONTROL_PLANE_FOR).strip()
+if _status == "approved" and not _is_repair and _named != APPROVAL_ID:
+    _left = f" (it holds {{_named}}, which is not this approval's id)" if _named else ""
     raise ValueError(f"approval {{APPROVAL_ID}} is a {{_kind}} on {{_target}}, not a statement_repair: approving it lets the external "
-                     "actuator's next --apply run execute that action. Set ALLOW_CONTROL_PLANE = True in this cell to approve it; nothing changed")
+                     f"actuator's next --apply run execute that action. Set ALLOW_CONTROL_PLANE_FOR = \\"{{APPROVAL_ID}}\\" in this cell "
+                     f"to approve it{{_left}}; nothing changed")
 _suffix = f"{{_status}} by {{_who_sql}}: workbench" + (f"; {{_note_sql}}" if NOTE else "")
 spark.sql(f"""UPDATE {{_ops}}.approvals
 SET status = '{{_status}}', approved_by = '{{_who_sql}}', approved_at = current_timestamp(),
     note = CASE WHEN note IS NULL THEN '{{_suffix}}' ELSE CONCAT(note, ' | ', '{{_suffix}}') END
 WHERE approval_id = '{{APPROVAL_ID}}' AND status = 'pending'""")
 spark.sql(f"SELECT approval_id, status, approved_by, approved_at, expires_at FROM {{_ops}}.approvals WHERE approval_id = '{{APPROVAL_ID}}'").show(truncate=False)
+# The UPDATE changes the row only while it is still pending. If it expired, or someone else decided it, between the
+# check above and the write, this cell changed nothing: read the row back before saying what happened.
+_after = spark.sql(f"SELECT status, approved_by FROM {{_ops}}.approvals WHERE approval_id = '{{APPROVAL_ID}}'").collect()
+if not _after or (_after[0][0], _after[0][1]) != (_status, _who):
+    _found = "gone" if not _after else _after[0][0] + (f" by {{_after[0][1]}}" if _after[0][1] else "")
+    raise ValueError(f"approval {{APPROVAL_ID}} is {{_found}}: it stopped being pending while this cell ran; nothing changed")
 if _status != "approved":
     print("rejected: recorded; the draft is never applied" if _is_repair else f"rejected: recorded; the {{_kind}} is never executed")
 elif _is_repair:
@@ -108,6 +127,9 @@ else:
 
 
 def cells(ops: str, approval_id: str = "") -> list[dict]:
+    if approval_id and not re.fullmatch(r"[0-9a-f]{16}", approval_id):
+        raise ValueError(f"approval id must be 16 hex characters, as the ledger writes it: {approval_id!r}")
+
     def md(text: str) -> dict:
         return {"cell_type": "markdown", "metadata": {}, "source": text}
 
@@ -133,8 +155,9 @@ def cells(ops: str, approval_id: str = "") -> list[dict]:
         "**Check the `kind` column.** If the optional external actuator is used, it opens its approvals in the same table: "
         "`cluster_update`, `cluster_stop`, `job_disable`, `job_update_schedule`. Those are control-plane actions with no replay "
         "evidence. Approving one lets the actuator's next `--apply` run stop or resize the cluster, or change or disable the job "
-        "(it runs only when `NS_APPROVERS` is set where the actuator runs and names you). The Decide cell refuses such a row "
-        "unless you set `ALLOW_CONTROL_PLANE = True` there."
+        "(it runs only when `NS_APPROVERS` is set where the actuator runs and names you). The Decide cell refuses to approve such a row "
+        "unless you put that row's approval id in `ALLOW_CONTROL_PLANE_FOR` there. The switch is for that one approval: "
+        "a value left in the saved notebook allows no other, and stays valid for that one until it is decided."
     )
     after = "## 4. After the next tick" + NL + NL + "The runbook row carries who approved it and when, and the draft as its procedure."
     return [
