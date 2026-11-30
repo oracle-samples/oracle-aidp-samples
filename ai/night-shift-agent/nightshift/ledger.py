@@ -559,6 +559,13 @@ def decided_approval_sql(ops: str, approval_id: str, approved_by: str, now: date
             f"AND approved_by = {lit(approved_by)} AND approved_at = {lit(now)}")
 
 
+def approval_life_sql(ops: str, approval_id: str, now: datetime) -> str:
+    """How long an approval has left, for whoever has just approved it: a tick executes an approved row only before
+    its expires_at. Columns: expires_at (as text, NULL when the row never expires), still_live (as of ``now``)."""
+    return (f"SELECT CAST(expires_at AS STRING), (expires_at IS NULL OR expires_at > {lit(now)}) "
+            f"FROM {ops}.approvals WHERE approval_id = {lit(approval_id)}")
+
+
 def approve_sql(ops: str, approval_id: str, approved_by: str, note: str | None = None, now: datetime | None = None) -> str:
     """pending -> approved, for a row not past its expires_at. Records approved_by / approved_at; ``note`` (if given)
     is appended to the existing note so the quarantine reason written by the gate is kept."""

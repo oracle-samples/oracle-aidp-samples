@@ -91,7 +91,11 @@ def main(argv: list[str] | None = None, io: Any | None = None) -> int:
         if args.cmd == "list":
             print(format_pending(io.run_sql(sql)))
             return 0
-        io.run_sql(sql)
+        # the first statement opens the kernel session, which takes a while. The decision's clock is read after it:
+        # that clock is what the row's expires_at is held to, and what the read-back knows the decision by
+        io.run_sql("SELECT 1")
+        now = dt.datetime.now(dt.timezone.utc)
+        io.run_sql(build_sql(args, env, now))
         # whether the UPDATE decided the row is read by who decided it and when, not by its status: a tick can pick an
         # approved row up before this read
         decided = io.run_sql(ledger.decided_approval_sql(env.ops, args.approval_id, args.by, now))
@@ -110,10 +114,20 @@ def main(argv: list[str] | None = None, io: Any | None = None) -> int:
             else:
                 print(f"row was not pending (status={status}); nothing changed")
             return 1
-        if args.cmd == "approve" and status != "approved":
-            print(f"approved: recorded; a tick has already picked the approval up (status={status})")
-        elif args.cmd == "approve":
-            print("approved: the next actuator tick executes it through the gate (python scripts/run_tick.py)")
+        if args.cmd == "approve":
+            # an approved row is executed by a tick, and only before its expires_at: whether there is still time is
+            # read now, after the write
+            life = io.run_sql(ledger.approval_life_sql(env.ops, args.approval_id, dt.datetime.now(dt.timezone.utc)))
+            expires = str(life[0][0])[:19] if life and life[0][0] else None
+            if status == "expired" or (status == "approved" and life and not life[0][1]):
+                # ran out as it was written; a tick's sweep may already have turned the row expired
+                print(f"approved: recorded, but the approval expired at {expires} UTC before a tick could run: "
+                      "no tick will execute it")
+            elif status != "approved":
+                print(f"approved: recorded; a tick has already picked the approval up (status={status})")
+            else:
+                print("approved: the next actuator tick executes it through the gate (python scripts/run_tick.py)"
+                      + (f"; it expires at {expires} UTC" if expires else ""))
         return 0
     finally:
         close = getattr(io, "close", None)

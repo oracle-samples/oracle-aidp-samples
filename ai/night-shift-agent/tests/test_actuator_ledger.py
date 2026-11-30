@@ -1198,3 +1198,69 @@ def test_a_wait_that_is_not_a_length_of_time_is_refused(tmp_path, monkeypatch, r
     monkeypatch.setenv("NS_STATE_WAIT_S", raw)
     with pytest.raises(ValueError, match="NS_STATE_WAIT_S must be a number of seconds"):
         FileKV(tmp_path / "kv.json")
+
+
+def test_the_approve_script_does_not_promise_execution_for_an_approval_that_expired_as_it_was_written(capsys):
+    """Opening the kernel session takes a while. The write lands, and by the time the script reads the row back the
+    approval is past its expires_at: it says so, and not that the next tick executes it."""
+    from datetime import datetime, timezone
+
+    store = _ScriptStore()
+    aid = _pending_row(store)
+    store.after_update = lambda: store.con.execute(store._t(
+        f"UPDATE {store_ops()}.approvals SET expires_at = {L.lit(datetime.now(timezone.utc) - timedelta(seconds=1))}"))
+
+    code = _approve_script().main(["approve", aid, "--by", "reviewer"], io=store)
+
+    out = capsys.readouterr().out
+    assert code == 0 and "expired at" in out and "no tick will execute it" in out and "next actuator tick executes it" not in out
+
+
+def test_the_approve_script_says_until_when_the_approval_can_be_executed(capsys):
+    store = _ScriptStore()
+    aid = _pending_row(store)
+    (expires_at,) = store.rows("SELECT expires_at FROM {ops}.approvals")[0]
+
+    assert _approve_script().main(["approve", aid, "--by", "reviewer"], io=store) == 0
+    assert f"it expires at {str(expires_at)[:19]} UTC" in capsys.readouterr().out
+
+
+def test_the_approve_script_does_not_call_an_approval_a_sweep_expired_picked_up(capsys):
+    from datetime import datetime, timezone
+
+    store = _ScriptStore()
+    aid = _pending_row(store)
+
+    def swept():
+        now = datetime.now(timezone.utc)
+        store.con.execute(store._t(f"UPDATE {store_ops()}.approvals SET expires_at = {L.lit(now - timedelta(seconds=1))}"))
+        store.con.execute(store._t(L.expire_approvals_sql(store_ops(), now)))
+
+    store.after_update = swept
+    code = _approve_script().main(["approve", aid, "--by", "reviewer"], io=store)
+
+    out = capsys.readouterr().out
+    assert code == 0 and "no tick will execute it" in out and "picked the approval up" not in out
+
+
+def test_the_approve_script_holds_the_expiry_to_the_clock_after_the_session_has_opened(capsys):
+    """Opening the kernel session takes a while. An approval that ran out meanwhile is not approved."""
+    from datetime import datetime, timezone
+
+    class SlowToOpen(_ScriptStore):
+        opened = False
+
+        def run_sql(self, sql, timeout=300):
+            if not self.opened:
+                self.opened = True      # the first statement opens the session: the row's time runs out meanwhile
+                self.con.execute(self._t(f"UPDATE {store_ops()}.approvals SET expires_at = {L.lit(datetime.now(timezone.utc))}"))
+            return super().run_sql(sql, timeout)
+
+    store = SlowToOpen()
+    aid = _pending_row(store)
+    store.opened = False
+
+    code = _approve_script().main(["approve", aid, "--by", "reviewer"], io=store)
+
+    assert code == 1 and "past its expires_at" in capsys.readouterr().out
+    assert store.rows("SELECT status FROM {ops}.approvals") == [("pending",)]

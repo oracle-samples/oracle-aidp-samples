@@ -49,6 +49,8 @@ class _Spark:
                     return [] if outer.after else [(re.search(r"SET status = '(\w+)'", update).group(1),)]
                 if q.startswith("SELECT status, approved_by"):  # what the row is, when the UPDATE matched nothing
                     return [(*outer.after, True)]
+                if q.startswith("SELECT CAST(expires_at AS STRING)"):   # how long the approval has left
+                    return [("2026-12-01 12:00:00.000000", True)]
                 return [("pending", outer.kind, "c1", True)]
 
             def show(self, *a, **k):
@@ -241,8 +243,9 @@ class _LedgerSpark:
     """``spark.sql`` over the real approvals table (the ledger's DDL and statements, in duckdb). Only current_user()
     is scripted. ``before_update`` / ``after_update`` stand for what someone else does to the row at that moment."""
 
-    def __init__(self, con, who="priya", before_update=None, after_update=None):
+    def __init__(self, con, who="priya", before_update=None, after_update=None, after_first_read=None):
         self.con, self.who, self.before_update, self.after_update = con, who, before_update, after_update
+        self.after_first_read = after_first_read
 
     def sql(self, q):
         if q.startswith("SELECT current_user()"):
@@ -254,6 +257,8 @@ class _LedgerSpark:
             rows = cur.fetchall() if cur.description else []
             if q.startswith("UPDATE") and self.after_update:
                 self.after_update()
+            if q.startswith("SELECT status, get_json_object") and self.after_first_read:
+                self.after_first_read()
 
         class _R:
             def collect(self):
@@ -366,3 +371,60 @@ def test_the_decide_cell_does_not_take_an_earlier_decision_by_the_same_person_fo
     with pytest.raises(ValueError, match="is rejected by priya.*nothing changed"):
         _run_decide(ops, aid, _LedgerSpark(con, before_update=priya_rejects_elsewhere))
     assert _row(ops, con) == ("rejected", "priya")
+
+
+def test_the_decide_cell_checks_the_expiry_when_it_writes_not_when_it_first_read_the_row(ops_db, capsys):
+    """The row is live when the cell reads it, and its time runs out right then, before the write. The expiry the
+    write is held to is the clock at the write."""
+    ops, con = ops_db
+    aid = _pending(ops, con)
+
+    def runs_out_now():
+        con.execute(f"UPDATE {ops}.approvals SET expires_at = {L.lit(datetime.now(timezone.utc))}")
+
+    with pytest.raises(ValueError, match="expired while this cell ran; nothing changed"):
+        _run_decide(ops, aid, _LedgerSpark(con, after_first_read=runs_out_now))
+    assert _row(ops, con) == ("pending", None) and "approved:" not in capsys.readouterr().out
+
+
+def test_the_decide_cell_does_not_call_an_approval_a_sweep_expired_picked_up(ops_db, capsys):
+    """The write lands with a moment to go and a tick's sweep turns the row ``expired`` before the cell reads it back.
+    No tick picked it up and none will execute it."""
+    ops, con = ops_db
+    aid = _pending(ops, con)
+
+    def swept():
+        con.execute(f"UPDATE {ops}.approvals SET expires_at = {L.lit(datetime.now(timezone.utc) - timedelta(seconds=1))}")
+        con.execute(L.expire_approvals_sql(ops, datetime.now(timezone.utc)))
+
+    _run_decide(ops, aid, _LedgerSpark(con, after_update=swept))
+
+    said = capsys.readouterr().out
+    assert _row(ops, con) == ("expired", "priya")
+    assert "no tick will execute it" in said and "picked the approval up" not in said
+
+
+def test_the_decide_cell_does_not_promise_execution_for_an_approval_that_expired_as_it_was_written(ops_db, capsys):
+    """The write lands and the approval is past its expires_at by the time the cell reads it back (the last moment of
+    its life). It is recorded as approved and no tick will execute it: the cell says that, not "the next tick"."""
+    ops, con = ops_db
+    aid = _pending(ops, con)
+
+    def time_runs_out():
+        con.execute(f"UPDATE {ops}.approvals SET expires_at = {L.lit(datetime.now(timezone.utc) - timedelta(seconds=1))}")
+
+    _run_decide(ops, aid, _LedgerSpark(con, after_update=time_runs_out))
+
+    said = capsys.readouterr().out
+    assert _row(ops, con) == ("approved", "priya")
+    assert "expired" in said and "no tick will execute it" in said and "re-checks it through the gate" not in said
+
+
+def test_the_decide_cell_says_until_when_an_approval_can_be_executed(ops_db, capsys):
+    ops, con = ops_db
+    aid = _pending(ops, con)
+    (expires_at,) = con.execute(f"SELECT expires_at FROM {ops}.approvals").fetchone()
+
+    _run_decide(ops, aid, _LedgerSpark(con))
+
+    assert f"It expires at {str(expires_at)[:19]} UTC: a tick has to run before then." in capsys.readouterr().out

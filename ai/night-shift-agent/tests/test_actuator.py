@@ -1198,7 +1198,7 @@ def test_approve_script_runs_against_injected_store(capsys):
 
     io = Io()
     assert mod.main(["approve", "ap-1", "--by", "reviewer"], io=io) == 0
-    assert io.sql[0].startswith(f"UPDATE {OPS}.approvals SET status = 'approved'") and io.closed
+    assert io.sql[0] == "SELECT 1" and io.sql[1].startswith(f"UPDATE {OPS}.approvals SET status = 'approved'") and io.closed
     out = capsys.readouterr().out
     assert '"status": "approved"' in out and "next actuator tick" in out
     io2 = Io()
