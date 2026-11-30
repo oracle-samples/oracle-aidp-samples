@@ -138,6 +138,25 @@ def compute_tick_id(now: datetime, workspace: str, *, dry_run: bool) -> str:
     return hashlib.sha256(f"{_window_start(now).isoformat()}|{workspace}|{mode}".encode("utf-8")).hexdigest()
 
 
+def legacy_tick_id(now: datetime, workspace: str) -> str:
+    """The window key of the actuator before a dry run and an applying run had separate keys: one per half hour and
+    workspace, the mode kept in the tick row's ``dry_run`` column. Read only, for a half hour that version ticked in."""
+    return hashlib.sha256(f"{_window_start(now).isoformat()}|{workspace}".encode("utf-8")).hexdigest()
+
+
+def _already_ticked(store: Any, ops: str, tick_id: str, legacy_id: str, dry_run: bool) -> bool:
+    """Whether this half hour already ran in this mode: a tick row under this run's key, or one the earlier version
+    wrote under its key for the same mode (a row with no mode recorded counts for both)."""
+    rows = store.run_sql(f"SELECT tick_id, dry_run FROM {ops}.ticks WHERE tick_id IN ('{tick_id}', '{legacy_id}')")
+    for r in rows:
+        if str(_row_get(r, 0, "tick_id")) == tick_id:
+            return True
+        mode = _row_get(r, 1, "dry_run")
+        if mode is None or bool(mode) == dry_run:
+            return True
+    return False
+
+
 def _window_start(now: datetime) -> datetime:
     """The start of the half hour ``now`` falls in."""
     return now.replace(minute=(now.minute // TICK_WINDOW_MINUTES) * TICK_WINDOW_MINUTES, second=0, microsecond=0)
@@ -606,10 +625,10 @@ def tick(io: Any, store: Any, now: datetime | None = None, dry_run: bool = True,
         _approve_resume(kv_store, store, ops, notes)
 
     # idempotent replay: a recorded tick_id means this 30-minute window already ran in this mode (a dry run and an
-    # applying run each have their own key)
+    # applying run each have their own key; a tick the earlier version recorded under its one key counts for its mode)
     recorded = f"replay: {'dry-run' if dry_run else 'applying'} tick already recorded for this window"
     try:
-        if store.run_sql(f"SELECT tick_id FROM {ops}.ticks WHERE tick_id = '{tick_id}'"):
+        if _already_ticked(store, ops, tick_id, legacy_tick_id(now, env.workspace_id), dry_run):
             if draft:
                 # the pass does not depend on the window key (the heartbeat it launches salts its own tick id); it
                 # runs at the tier the actuator's last tick ended with

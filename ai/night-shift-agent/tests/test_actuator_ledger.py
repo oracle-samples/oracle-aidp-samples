@@ -275,3 +275,59 @@ def test_a_copied_id_of_a_pending_approval_fails_the_copy_and_leaves_the_pending
     report = _tick(io, store, 2, kv)
     assert report.approvals_executed == 0 and _resizes(io) == []
     assert any("DUPLICATE_APPROVAL_ID" in n for n in report.notes)
+
+
+# ----------------------------------------------------------------------------- a tick the earlier version recorded
+def _earlier_version_tick(store, dry_run, now=T0):
+    """The tick row the actuator wrote before a dry run and an applying run had separate keys: one key per half hour
+    and workspace, with the mode in the row's ``dry_run`` column."""
+    import hashlib
+
+    from nightshift.actuator import _window_start
+    from nightshift.config import Env
+
+    key = hashlib.sha256(f"{_window_start(now).isoformat()}|{Env().workspace_id}".encode("utf-8")).hexdigest()
+    store.run_sql(L.insert_tick(store_ops(), {"tick_id": key, "started_at": now, "finished_at": now, "compute_tier": "low_compute",
+                                              "dry_run": dry_run}, now=now))
+    return key
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_a_tick_the_earlier_version_recorded_this_half_hour_is_not_run_again_in_the_same_mode(dry_run):
+    io, store = FakeIO(), DuckStore(ROW_LOW)
+    _earlier_version_tick(store, dry_run=dry_run)
+
+    report = tick(io, store, now=T0 + timedelta(minutes=4), dry_run=dry_run, kv_store=MemoryKV())
+
+    assert report.tier == "unchanged" and any("already recorded" in n for n in report.notes)
+    assert io.mutations() == []
+    assert store.rows("SELECT COUNT(*) FROM {ops}.ticks") == [(1,)]
+
+
+def test_a_dry_run_the_earlier_version_recorded_does_not_take_the_half_hour_from_the_run_that_applies():
+    io, store = FakeIO(), DuckStore(ROW_LOW)
+    _earlier_version_tick(store, dry_run=True)
+
+    report = tick(io, store, now=T0 + timedelta(minutes=4), dry_run=False, kv_store=MemoryKV())
+
+    assert report.tier == "low_compute"
+    assert store.rows("SELECT COUNT(*) FROM {ops}.ticks") == [(2,)]
+
+
+def test_a_tick_of_the_earlier_version_in_another_half_hour_does_not_count():
+    io, store = FakeIO(), DuckStore(ROW_LOW)
+    _earlier_version_tick(store, dry_run=False, now=T0 - timedelta(minutes=30))
+
+    report = tick(io, store, now=T0, dry_run=False, kv_store=MemoryKV())
+
+    assert report.tier == "low_compute"
+
+
+def test_a_tick_the_earlier_version_recorded_without_a_mode_counts_for_both_modes():
+    io, store = FakeIO(), DuckStore(ROW_LOW)
+    key = _earlier_version_tick(store, dry_run=False)
+    store.con.execute(f"UPDATE nightshift_ops.ticks SET dry_run = NULL WHERE tick_id = '{key}'")
+
+    for dry_run in (True, False):
+        report = tick(io, store, now=T0 + timedelta(minutes=4), dry_run=dry_run, kv_store=MemoryKV())
+        assert report.tier == "unchanged"

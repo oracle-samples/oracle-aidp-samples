@@ -94,7 +94,8 @@ class FakeStore:
         if self.fail_on and self.fail_on in sql:
             raise RuntimeError(f"write failed: {self.fail_on}")
         if f"FROM {OPS}.ticks WHERE tick_id" in sql:
-            return [("seen",)] if self.replayed else []
+            # the row under this run's own key (the first id the statement names), mode not recorded
+            return [(re.search(r"'([0-9a-f]{64})'", sql).group(1), None)] if self.replayed else []
         if "used_ocpu_hours" in sql:
             if self.budget_error:
                 raise self.budget_error
