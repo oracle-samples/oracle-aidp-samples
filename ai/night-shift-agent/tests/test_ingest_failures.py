@@ -6,6 +6,10 @@ import importlib.util
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import pytest
+
+from nightshift.config import Env
+
 ROOT = Path(__file__).resolve().parents[1]
 NOW = datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc)
 OOM = "Job aborted due to stage failure: java.lang.OutOfMemoryError: Java heap space"
@@ -24,11 +28,12 @@ def _failed_run(key: str, started: datetime, job: str = "orders_silver", message
 
 
 def _ingest(mod, ops, con, failures, now=NOW):
-    """One run of the script against the ledger: read what is already ingested, plan, write."""
-    already = mod.ingested_event_ids(lambda q: con.execute(q).fetchall(), ops)
-    statements, _, _ = mod.plan_ingest(failures, ops, now, already)
+    """One run of the script against the ledger: read what is already there, plan, write. Returns the statements."""
+    read = lambda q: con.execute(q).fetchall()  # noqa: E731
+    statements, _, _ = mod.plan_ingest(failures, ops, now, mod.ingested_event_ids(read, ops), mod.incidents_counted_right(read, ops))
     for statement in statements:
         con.execute(statement)
+    return statements
 
 
 def _occurrences(con, ops):
@@ -68,18 +73,229 @@ def test_the_same_run_listed_twice_in_one_ingest_is_counted_once(ops_db):
     assert _occurrences(con, ops) == [1]
 
 
-def test_an_ingest_interrupted_after_an_incident_counts_that_run_once_when_it_runs_again(ops_db):
+def test_an_ingest_that_died_before_its_incident_statement_is_made_good_by_the_next_one(ops_db):
+    """The events of both runs are in, the incident is not. The next run of the script finds no new run, and still
+    writes the incident, with both runs counted."""
     ops, con = ops_db
     mod = _load_script()
     failures = [_failed_run("run-1", NOW - timedelta(hours=2)), _failed_run("run-2", NOW - timedelta(hours=1))]
     statements, _, _ = mod.plan_ingest(failures, ops, NOW)
-    for statement in statements[:3]:   # run-1 whole, run-2's incident; the script dies before run-2's wake event
+    for statement in statements[:2]:
         con.execute(statement)
+    assert _occurrences(con, ops) == []
 
     _ingest(mod, ops, con, failures, now=NOW + timedelta(minutes=5))
 
     assert _occurrences(con, ops) == [2]
     assert con.execute(f"SELECT COUNT(*) FROM {ops}.wake_events").fetchone()[0] == 2
+
+
+def test_an_ingest_with_nothing_new_writes_nothing_when_the_ledger_is_right(ops_db):
+    ops, con = ops_db
+    mod = _load_script()
+    failures = [_failed_run("run-1", NOW - timedelta(hours=2)), _failed_run("run-2", NOW - timedelta(hours=1))]
+    _ingest(mod, ops, con, failures)
+    con.execute(f"UPDATE {ops}.incidents SET status = 'resolved'")
+    before = con.execute(f"SELECT * FROM {ops}.incidents").fetchall()
+
+    assert _ingest(mod, ops, con, failures, now=NOW + timedelta(hours=3)) == []
+    assert _ingest(mod, ops, con, list(reversed(failures)), now=NOW + timedelta(hours=4)) == []
+    assert _ingest(mod, ops, con, failures[:1], now=NOW + timedelta(hours=5)) == []      # run-2 no longer listed
+    assert con.execute(f"SELECT * FROM {ops}.incidents").fetchall() == before
+
+
+def _row(con, ops):
+    return con.execute(f"SELECT occurrences, last_run_key, status, last_seen FROM {ops}.incidents").fetchall()
+
+
+def test_an_ingest_with_no_new_run_repairs_a_count_and_nothing_else(ops_db):
+    """A ledger whose count came from adding one per call (7 for two runs) and whose incident someone closed. An
+    ingest that finds no new run puts the count right. It does not reopen the incident or move its last sighting."""
+    ops, con = ops_db
+    mod = _load_script()
+    failures = [_failed_run("run-1", NOW - timedelta(hours=2)), _failed_run("run-2", NOW - timedelta(hours=1))]
+    _ingest(mod, ops, con, failures)
+    con.execute(f"UPDATE {ops}.incidents SET occurrences = 7, status = 'resolved'")
+    before = _row(con, ops)
+
+    written = _ingest(mod, ops, con, failures, now=NOW + timedelta(days=2))
+
+    assert len(written) == 1 and _row(con, ops) == [(2, *before[0][1:])]
+
+
+def test_a_count_is_never_repaired_down_to_zero(ops_db):
+    """An incident whose wake events do not carry its fingerprint (or were pruned): there is nothing to count it from,
+    so it is left as it is."""
+    ops, con = ops_db
+    mod = _load_script()
+    failures = [_failed_run("run-1", NOW - timedelta(hours=2)), _failed_run("run-2", NOW - timedelta(hours=1))]
+    _ingest(mod, ops, con, failures)
+    con.execute(f"UPDATE {ops}.wake_events SET payload = '{{}}'")
+
+    _ingest(mod, ops, con, failures, now=NOW + timedelta(hours=3))
+
+    assert _occurrences(con, ops) == [2]
+
+
+@pytest.mark.parametrize("newest_listed", ["first", "last"])
+def test_a_new_sighting_is_described_by_the_newest_of_the_new_runs(ops_db, newest_listed):
+    ops, con = ops_db
+    mod = _load_script()
+    old = [_failed_run("run-1", NOW - timedelta(hours=5))]
+    _ingest(mod, ops, con, old)
+    new = [_failed_run("run-2", NOW - timedelta(hours=3)), _failed_run("run-3", NOW - timedelta(hours=1))]
+    listing = [*reversed(new), *old] if newest_listed == "first" else [*old, *new]
+
+    _ingest(mod, ops, con, listing, now=NOW + timedelta(hours=1))
+
+    assert _row(con, ops) == [(3, "run-3", "open", (NOW + timedelta(hours=1)).replace(tzinfo=None))]
+
+
+def test_a_run_that_started_before_a_recorded_one_and_failed_later_is_a_new_sighting(ops_db):
+    """run-B (started 10:00) is in the ledger and its incident was closed. run-A started at 07:00, failed after that
+    ingest, and is listed now. It is a failure nobody has seen yet: the incident is open again and names it."""
+    ops, con = ops_db
+    mod = _load_script()
+    run_b = _failed_run("run-B", NOW - timedelta(hours=2))
+    _ingest(mod, ops, con, [run_b])
+    con.execute(f"UPDATE {ops}.incidents SET status = 'resolved'")
+
+    _ingest(mod, ops, con, [_failed_run("run-A", NOW - timedelta(hours=5)), run_b], now=NOW + timedelta(hours=1))
+
+    assert _row(con, ops) == [(2, "run-A", "open", (NOW + timedelta(hours=1)).replace(tzinfo=None))]
+
+
+def test_start_times_are_read_from_whichever_field_the_listing_carries(ops_db):
+    ops, con = ops_db
+    mod = _load_script()
+    older = {"key": "run-1", "jobName": "orders_silver", "timeStarted": "2026-11-20T08:00:00Z", "state": {"status": "FAILED", "stateMessage": OOM}}
+    newer = {"key": "run-2", "jobName": "orders_silver", "timeStarted": "2026-11-20T11:00:00Z", "state": {"status": "FAILED", "stateMessage": OOM}}
+
+    _ingest(mod, ops, con, [newer, older])
+
+    assert _row(con, ops)[0][:2] == (2, "run-2")
+
+
+def test_of_two_new_runs_with_the_same_start_time_the_last_listed_describes_the_incident(ops_db):
+    ops, con = ops_db
+    mod = _load_script()
+    started = NOW - timedelta(hours=1)
+
+    _ingest(mod, ops, con, [_failed_run("run-1", started), _failed_run("run-2", started)])
+
+    assert _row(con, ops)[0][:2] == (2, "run-2")
+
+
+def test_each_incident_is_written_right_after_its_own_runs(ops_db):
+    """An ingest that dies part way leaves as few runs as possible with an event and no incident: the statement of an
+    incident follows the events of that incident, before the next incident's events."""
+    mod = _load_script()
+    other = "org.apache.spark.sql.AnalysisException: [TABLE_OR_VIEW_NOT_FOUND] The table or view `x` cannot be found"
+    failures = [_failed_run("run-1", NOW - timedelta(hours=3)), _failed_run("run-2", NOW - timedelta(hours=2), message=other),
+                _failed_run("run-3", NOW - timedelta(hours=1))]
+
+    statements, _, _ = mod.plan_ingest(failures, "default.nightshift_ops", NOW)
+
+    assert [s.split(" ", 3)[0] for s in statements] == ["INSERT", "INSERT", "MERGE", "INSERT", "MERGE"]
+
+
+def test_an_ingest_that_died_before_an_existing_incidents_statement_reopens_it_on_the_next_run(ops_db):
+    """The incident exists and was closed. Two new runs are listed; their wake events are written and the script dies
+    before the incident's statement. The next run of the script finds no new run. The incident still has to say that
+    it happened again."""
+    ops, con = ops_db
+    mod = _load_script()
+    _ingest(mod, ops, con, [_failed_run("run-0", NOW - timedelta(hours=9))])
+    con.execute(f"UPDATE {ops}.incidents SET status = 'resolved'")
+    failures = [_failed_run("run-0", NOW - timedelta(hours=9)), _failed_run("run-1", NOW - timedelta(hours=2)),
+                _failed_run("run-2", NOW - timedelta(hours=1))]
+    statements, _, _ = mod.plan_ingest(failures, ops, NOW + timedelta(hours=1), mod.ingested_event_ids(lambda q: con.execute(q).fetchall(), ops))
+    for statement in statements[:2]:
+        con.execute(statement)
+
+    _ingest(mod, ops, con, failures, now=NOW + timedelta(hours=2))
+
+    assert _row(con, ops) == [(3, "run-2", "open", (NOW + timedelta(hours=2)).replace(tzinfo=None))]
+
+
+def test_a_run_the_other_script_recorded_is_not_a_new_sighting_for_the_ingest(ops_db):
+    """record_incident.py and this script give the same run the same wake event. A run recorded by hand, whose
+    incident was then closed, is listed by the next ingest: it is known, and nothing changes."""
+    ops, con = ops_db
+    mod = _load_script()
+    spec = importlib.util.spec_from_file_location("ns_record_incident", ROOT / "scripts" / "record_incident.py")
+    rec = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rec)
+    run_sql = lambda q: (lambda cur: cur.fetchall() if cur.description else [])(con.execute(q))  # noqa: E731
+    assert rec.record_run(run_sql, "orders_silver", "run-1", OOM, ops, NOW) is True
+    con.execute(f"UPDATE {ops}.incidents SET status = 'resolved'")
+    before = con.execute(f"SELECT * FROM {ops}.incidents").fetchall()
+
+    written = _ingest(mod, ops, con, [_failed_run("run-1", NOW - timedelta(hours=1))], now=NOW + timedelta(hours=1))
+
+    assert written == [] and con.execute(f"SELECT * FROM {ops}.incidents").fetchall() == before
+    # and the other way round: a run this script ingested is known to the other one
+    assert rec.record_run(run_sql, "orders_silver", "run-1", OOM, ops, NOW + timedelta(hours=2)) is False
+
+
+def test_an_incident_with_an_event_written_twice_is_counted_right(ops_db):
+    ops, con = ops_db
+    mod = _load_script()
+    failures = [_failed_run("run-1", NOW - timedelta(hours=2)), _failed_run("run-2", NOW - timedelta(hours=1))]
+    _ingest(mod, ops, con, failures)
+    con.execute(f"INSERT INTO {ops}.wake_events SELECT * FROM {ops}.wake_events")
+
+    assert mod.incidents_counted_right(lambda q: con.execute(q).fetchall(), ops) == {r[0] for r in con.execute(f"SELECT incident_key FROM {ops}.incidents").fetchall()}
+    con.execute(f"UPDATE {ops}.incidents SET occurrences = 4")
+    assert mod.incidents_counted_right(lambda q: con.execute(q).fetchall(), ops) == set()
+
+
+class _Ledger:
+    """What main() talks to: the run listing, and the ledger in duckdb. ``refuse`` statements are refused once."""
+
+    def __init__(self, con, failures, refuse=()):
+        self.con, self.failures, self.refuse, self.written, self.closed = con, failures, list(refuse), [], False
+
+    def recent_failures(self, hours):
+        return list(self.failures)
+
+    def run_sql(self, q):
+        for word in self.refuse:
+            if q.startswith(word):
+                self.refuse.remove(word)
+                raise RuntimeError("ConcurrentAppendException")
+        if not q.startswith("SELECT"):
+            self.written.append(q)
+        cur = self.con.execute(q)
+        return cur.fetchall() if cur.description else []
+
+    def close(self):
+        self.closed = True
+
+
+def _main(mod, monkeypatch, ops, ledger_io):
+    import dataclasses
+
+    real = mod.AidpIO
+    fake = type("FakeAidpIO", (), {"run_message": staticmethod(real.run_message), "__new__": lambda cls, env, dry_run=True: ledger_io})
+    monkeypatch.setattr(mod, "AidpIO", fake)
+    monkeypatch.setattr(mod, "Env", lambda: dataclasses.replace(Env(), ops=ops))
+    monkeypatch.setattr("sys.argv", ["ingest_failures.py"])
+    return mod.main()
+
+
+def test_the_script_itself_sends_a_refused_statement_again_and_writes_nothing_when_nothing_is_new(ops_db, monkeypatch, capsys):
+    ops, con = ops_db
+    mod = _load_script()
+    failures = [_failed_run("run-1", NOW - timedelta(hours=2)), _failed_run("run-2", NOW - timedelta(hours=1))]
+
+    first = _Ledger(con, failures, refuse=["INSERT", "MERGE"])
+    assert _main(mod, monkeypatch, ops, first) == 0 and first.closed
+    assert _occurrences(con, ops) == [2] and len(first.written) == 3
+
+    second = _Ledger(con, failures)
+    assert _main(mod, monkeypatch, ops, second) == 0 and second.written == []
+    assert '"new_runs": 0' in capsys.readouterr().out
 
 
 def test_print_only_planning_reads_no_ledger_and_lists_every_run_as_new():
@@ -88,5 +304,8 @@ def test_print_only_planning_reads_no_ledger_and_lists_every_run_as_new():
 
     statements, summary, labels = mod.plan_ingest(failures, "default.nightshift_ops", NOW)
 
-    assert len(statements) == 4 and [row["new"] for row in summary] == [True, True]
+    # two wake events, then one statement for the one incident both runs belong to
+    assert len(statements) == 3 and [row["new"] for row in summary] == [True, True]
+    assert [s.split(" (")[0] for s in statements[:2]] == ["INSERT INTO default.nightshift_ops.wake_events"] * 2
+    assert statements[2].startswith("MERGE INTO default.nightshift_ops.incidents")
     assert dict(labels) == {"OUT_OF_MEMORY": 2}

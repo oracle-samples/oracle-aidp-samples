@@ -28,23 +28,35 @@ SOURCE = "list_job_runs"   # wake_events.source of the events this script writes
 
 
 def ingested_event_ids(run_sql: Callable[[str], list], ops: str) -> set[str]:
-    """Event ids of the failed runs an earlier run of this script already counted."""
-    return {str(r[0]) for r in run_sql(f"SELECT event_id FROM {ops}.wake_events WHERE source = '{SOURCE}'")}
+    """Event ids of the failed runs already in the ledger, whichever script recorded them (record_incident.py gives
+    the same run the same event id)."""
+    return {str(r[0]) for r in run_sql(f"SELECT event_id FROM {ops}.wake_events WHERE reason LIKE 'job_failed:%'")}
 
 
-def plan_ingest(failures: list[dict], ops: str, now: dt.datetime,
-                already_ingested: Collection[str] = ()) -> tuple[list[str], list[dict], Counter]:
-    """The ledger statements for the failed runs not counted yet, a printable row per failed run, and the label counts.
+def incidents_counted_right(run_sql: Callable[[str], list], ops: str) -> set[str]:
+    """Keys of the incidents whose count is the number of their wake events: these need no repair statement."""
+    return {str(r[0]) for r in run_sql(ledger.incidents_counted_right_sql(ops))}
 
-    A run's wake event id is derived from its job and run key. A run whose event is already in the ledger is skipped,
-    so a second run of the script does not raise ``occurrences``. The incident is written before its event, so a run
-    is never left with an event and no incident; if the script dies between the two, the next run writes both again,
-    and the incident's count stays right because it is the number of recorded runs (``ledger.upsert_incident``)."""
+
+def plan_ingest(failures: list[dict], ops: str, now: dt.datetime, already_ingested: Collection[str] = (),
+                counted_right: Collection[str] = ()) -> tuple[list[str], list[dict], Counter]:
+    """The ledger statements for the failed runs in the window, a printable row per failed run, and the label counts.
+
+    A run's wake event id is derived from its job and run key, and a run whose event is already in the ledger gets no
+    second one. An incident's count is the number of its wake events (``ledger.upsert_incident``). For each incident
+    seen in the window, in turn:
+
+    * with new runs: their wake events, then the incident as a new sighting, described by the newest of those runs
+      by start time (the last one listed when start times are equal or missing);
+    * with no new run: nothing when the ledger has the incident with the right count (``counted_right``); else one
+      statement for the newest of its runs. When the incident has events it has not counted (an earlier run of the
+      script died between a run's event and its incident) that is the sighting it did not get to write; when the
+      count is too high it is put right and nothing else changes."""
     inc_cols = {c for c, _ in ledger.COLUMNS["incidents"]}
     ev_cols = {c for c, _ in ledger.COLUMNS["wake_events"]}
     counted = set(already_ingested)
     labels: Counter = Counter()
-    statements: list[str] = []
+    seen: dict[str, dict] = {}          # incident key -> its new events, and the newest new / newest known run
     summary: list[dict] = []
     for r in failures:
         msg = AidpIO.run_message(r)
@@ -56,23 +68,45 @@ def plan_ingest(failures: list[dict], ops: str, now: dt.datetime,
         labels[label] += 1
         summary.append({"job": job, "run": run_key[:8], "label": label, "conf": conf, "new": is_new,
                         "msg": msg[:160].replace("\n", " ")})
-        if not is_new:
-            continue
-        counted.add(event_id)
         incident = {k: v for k, v in {
             "incident_key": ledger.incident_key(key, job), "fingerprint_key": key, "pipeline": job,
             "label": label, "confidence": conf, "sample_error": msg[:2000], "last_run_key": run_key,
             "first_seen": now, "last_seen": now, "status": "open", "occurrences": 1,
         }.items() if k in inc_cols}
+        group = seen.setdefault(incident["incident_key"], {"events": [], "new": None, "known": None})
+        kind, started = ("new" if is_new else "known"), _started(r)
+        if group[kind] is None or started >= group[kind][0]:
+            group[kind] = (started, incident, event_id)
+        if not is_new:
+            continue
+        counted.add(event_id)
         event = {k: v for k, v in {
             "event_id": event_id, "pipeline": job, "source": SOURCE,
             "reason": f"job_failed:{label}",
             "payload": {"run_key": run_key, "label": label, "fingerprint_key": key, "startTime": r.get("startTime")},
             "created_at": now,
         }.items() if k in ev_cols}
-        statements.append(ledger.upsert_incident(ops, incident, now, run_event_id=event_id))
-        statements.append(ledger.insert_wake_event(ops, event, now))
+        group["events"].append(ledger.insert_wake_event(ops, event, now))
+    statements: list[str] = []
+    right = set(counted_right)
+    for incident_key, group in seen.items():
+        if group["new"]:
+            _, incident, event_id = group["new"]
+            statements += group["events"]
+            statements.append(ledger.upsert_incident(ops, incident, now, run_event_id=event_id))
+        elif incident_key not in right:
+            _, incident, event_id = group["known"]
+            statements.append(ledger.upsert_incident(ops, incident, now, run_event_id=event_id, run_is_new=False))
     return statements, summary, labels
+
+
+def _started(run: dict) -> dt.datetime:
+    """A run's start time, from the fields the run listing may carry it in; the earliest possible time when it has
+    none that can be read."""
+    from nightshift.aidp_io import _parse_ts
+
+    ts = _parse_ts(run.get("startTime") or run.get("timeStarted") or run.get("timeCreated") or run.get("endTime"))
+    return ts or dt.datetime.min.replace(tzinfo=dt.timezone.utc)
 
 
 def main() -> int:
@@ -87,15 +121,15 @@ def main() -> int:
         failures = io.recent_failures(args.hours)
         # --print-only reads no ledger, so it lists every failed run in the window as new
         already = set() if args.print_only else ingested_event_ids(io.run_sql, env.ops)
-        sqls, summary, labels = plan_ingest(failures, env.ops, now, already)
+        right = set() if args.print_only else incidents_counted_right(io.run_sql, env.ops)
+        sqls, summary, labels = plan_ingest(failures, env.ops, now, already, right)
         print(json.dumps({"failed_runs": len(failures), "new_runs": sum(1 for row in summary if row["new"]),
                           "labels": dict(labels)}, indent=1))
         for s_ in summary:
             print(" ", s_)
         if args.print_only:
             return 0
-        for s_ in sqls:
-            io.run_sql(s_)
+        ledger.run_statements(io.run_sql, sqls)
         print("incidents:", io.run_sql(f"SELECT pipeline, label, occurrences, status FROM {env.ops}.incidents ORDER BY occurrences DESC"))
         print("unconsumed wake events:", io.run_sql(f"SELECT COUNT(*) FROM {env.ops}.wake_events WHERE consumed_by_tick IS NULL"))
     finally:

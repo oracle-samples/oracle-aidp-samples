@@ -18,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import time
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any, Iterable, Mapping
@@ -707,35 +708,65 @@ def expire_approvals_sql(ops: str, now: datetime | None = None) -> str:
 
 
 def _merge(ops: str, table: str, row: Mapping[str, Any], key: str, update_set: Mapping[str, str],
-           source_exprs: Mapping[str, str] | None = None) -> str:
-    """``source_exprs`` gives a column of the source row as a SQL expression in place of the literal from ``row``."""
+           source_exprs: Mapping[str, str] | None = None, extra_source: Mapping[str, str] | None = None,
+           matched_when: str | None = None, also_matched: Iterable[tuple[str, Mapping[str, str]]] = (),
+           insert_when: str | None = None) -> str:
+    """MERGE one row on ``key``. ``source_exprs`` gives a column of the source row as a SQL expression in place of the
+    literal from ``row``; ``extra_source`` adds source columns the table does not have, for the conditions.
+    ``matched_when`` is a condition on the matched row (``t``) and the source row (``s``) for the UPDATE to run;
+    ``also_matched`` are further ``(condition, update_set)`` clauses, tried in order after it; ``insert_when`` is a
+    condition for the INSERT."""
     pairs = _row_for(table, row)
     exprs = source_exprs or {}
-    src = ", ".join(f"{exprs.get(c) or lit(v)} AS {c}" for c, v in pairs)
+    src = ", ".join([f"{exprs.get(c) or lit(v)} AS {c}" for c, v in pairs]
+                    + [f"{expr} AS {c}" for c, expr in (extra_source or {}).items()])
     cols = ", ".join(c for c, _ in pairs)
     ins = ", ".join(f"s.{c}" for c, _ in pairs)
-    upd = ",\n  ".join(f"{c} = {expr}" for c, expr in update_set.items())
+
+    def matched(cond: str | None, sets: Mapping[str, str]) -> str:
+        upd = ",\n  ".join(f"{c} = {expr}" for c, expr in sets.items())
+        return f"WHEN MATCHED{' AND ' + cond if cond else ''} THEN UPDATE SET\n  {upd}\n"
+
     return (
         f"MERGE INTO {ops}.{table} AS t\n"
         f"USING (SELECT {src}) AS s\n"
         f"ON t.{key} = s.{key}\n"
-        f"WHEN MATCHED THEN UPDATE SET\n  {upd}\n"
-        f"WHEN NOT MATCHED THEN INSERT ({cols}) VALUES ({ins})"
+        + matched(matched_when, update_set)
+        + "".join(matched(cond, sets) for cond, sets in also_matched)
+        + f"WHEN NOT MATCHED{' AND ' + insert_when if insert_when else ''} THEN INSERT ({cols}) VALUES ({ins})"
     )
 
 
+def _incident_events(ops: str, pipeline: str, fingerprint_key: str) -> str:
+    """FROM/WHERE of the wake events that are the recorded runs of one incident (its pipeline and fingerprint)."""
+    return (f"FROM {ops}.wake_events w WHERE w.pipeline = {lit(pipeline)} "
+            f"AND get_json_object(w.payload, '$.fingerprint_key') = {lit(fingerprint_key)}")
+
+
 def upsert_incident(ops: str, incident: Mapping[str, Any], now: datetime | None = None,
-                    run_event_id: str | None = None) -> str:
+                    run_event_id: str | None = None, run_is_new: bool = True) -> str:
     """MERGE on incident_key (= fingerprint_key + pipeline); matched rows bump occurrences and last_seen.
 
     Diagnosis fields (root_cause, fix, runbook_id, verdict, approver) are only overwritten when the
     incoming row carries a non-null value, so a re-sighting never erases an approved diagnosis.
 
-    ``run_event_id`` is the id of the wake event the caller writes for this run, after this statement. With it,
-    ``occurrences`` is not raised by one: it is set to the number of runs recorded for the incident, which is the wake
-    events of its pipeline and fingerprint other than this run's, plus this run. Writing the statement again for the
-    same run then gives the same number, so a caller that died between this statement and the run's wake event can
-    simply run both again.
+    ``run_event_id`` is the id of the wake event of the run the row describes. With it the wake events are what
+    counts a run (one per run, keyed by the run, written by the caller BEFORE this statement), and ``occurrences`` is
+    not raised by one: it is the number of wake events of the incident's pipeline and fingerprint. Whatever order two
+    callers' statements land in, the last one sees every event written before it. ``run_is_new`` says whether the
+    caller found the run's event missing and wrote it, or found it there. What the statement does to a row that
+    exists, first match:
+
+    * the run is a new sighting: the row is rewritten for it (count, last sighting, sample, status). A run is one
+      when its event is one of the incident's events and either the caller has just written that event
+      (``run_is_new``), or the incident has events it has not counted, which is how a run looks whose earlier call
+      wrote the event and died, or was refused, before the incident;
+    * the count is not the number of events: the count alone is put right. Nothing reopens the incident or moves its
+      last sighting, so a call for a run that is already counted changes nothing else.
+
+    A missing row is inserted when the run's event is one of the incident's events, with ``first_seen`` the time of
+    the incident's first event. A run whose event is under another fingerprint (the same run recorded again with
+    another error text) neither creates an incident nor is written onto one, and a count is never set to zero.
     """
     ts = _now(now)
     inc = dict(incident)
@@ -757,14 +788,53 @@ def upsert_incident(ops: str, incident: Mapping[str, Any], now: datetime | None 
         **{c: f"COALESCE(s.{c}, t.{c})" for c in keep_if_null},
         "updated_at": "s.updated_at",
     }
-    source_exprs = None
-    if run_event_id:
-        other_runs = (f"SELECT COUNT(*) FROM {ops}.wake_events WHERE pipeline = {lit(row['pipeline'])} "
-                      f"AND get_json_object(payload, '$.fingerprint_key') = {lit(row['fingerprint_key'])} "
-                      f"AND event_id <> {lit(run_event_id)}")
-        source_exprs = {"occurrences": f"CAST(({other_runs}) + 1 AS INT)"}
-        update_set["occurrences"] = "s.occurrences"
-    return _merge(ops, "incidents", row, "incident_key", update_set, source_exprs)
+    if not run_event_id:
+        return _merge(ops, "incidents", row, "incident_key", update_set)
+    events = _incident_events(ops, row["pipeline"], row["fingerprint_key"])
+    update_set["occurrences"] = "s.occurrences"
+    return _merge(
+        ops, "incidents", row, "incident_key", update_set,
+        source_exprs={"occurrences": f"CAST((SELECT COUNT(DISTINCT w.event_id) {events}) AS INT)",
+                      "first_seen": f"COALESCE((SELECT MIN(w.created_at) {events}), {lit(row['first_seen'])})"},
+        extra_source={"run_is_counted": f"(SELECT COUNT(*) {events} AND w.event_id = {lit(run_event_id)}) > 0"},
+        matched_when="s.run_is_counted" + ("" if run_is_new else " AND s.occurrences > t.occurrences"),
+        also_matched=[("s.occurrences > 0 AND t.occurrences <> s.occurrences",
+                       {"occurrences": "s.occurrences", "updated_at": "s.updated_at"})],
+        insert_when="s.run_is_counted",
+    )
+
+
+def incidents_counted_right_sql(ops: str) -> str:
+    """The incidents whose ``occurrences`` is the number of their wake events, for a caller that writes a statement
+    for a known run (``upsert_incident(run_is_new=False)``) only where one is needed. A join on plain columns, not a
+    correlated subquery, so it does not depend on how the cluster is set to rewrite those. Columns: incident_key."""
+    return (f"SELECT i.incident_key FROM {ops}.incidents i\n"
+            f"LEFT JOIN (SELECT w.pipeline, get_json_object(w.payload, '$.fingerprint_key') AS fingerprint_key,\n"
+            f"                  COUNT(DISTINCT w.event_id) AS runs\n"
+            f"           FROM {ops}.wake_events w\n"
+            f"           GROUP BY w.pipeline, get_json_object(w.payload, '$.fingerprint_key')) e\n"
+            f"  ON e.pipeline = i.pipeline AND e.fingerprint_key = i.fingerprint_key\n"
+            f"WHERE i.occurrences = COALESCE(e.runs, 0)")
+
+
+RETRY_PAUSES_S: tuple[float, ...] = (0.5, 1.5, 3.0)   # waits before the second, third and fourth try of a statement
+
+
+def run_statements(run_sql: Any, statements: Iterable[str]) -> None:
+    """Write ledger statements in order; one the ledger refuses is sent again, up to four times in all, a little
+    later each time. Delta refuses a write when another one commits to the same table at that moment, whatever rows
+    the two touch (an ingest writes one statement per incident, back to back; a tick consumes wake events), and a
+    later try then sees what the other one wrote. Only for statements that can be written twice: a keyed insert, or a
+    MERGE whose values are read from the ledger."""
+    for statement in statements:
+        for pause in (*RETRY_PAUSES_S, None):
+            try:
+                run_sql(statement)
+                break
+            except Exception:  # noqa: BLE001
+                if pause is None:
+                    raise
+                time.sleep(pause)
 
 
 def upsert_runbook(ops: str, runbook: Mapping[str, Any], now: datetime | None = None) -> str:

@@ -1,7 +1,7 @@
-"""Fingerprint an error text and record it live: ops.incidents (MERGE) + ops.wake_events (INSERT).
+"""Fingerprint an error text and record it live: ops.wake_events (INSERT) + ops.incidents (MERGE).
 
 Usage: python scripts/record_incident.py --pipeline orders_silver --run-id drift-1 --error-file err.txt [--print-only]
-A run is counted once: calling the script again with the same --pipeline and --run-id writes nothing, and a call that
+A run is counted once: calling the script again with the same --pipeline and --run-id changes nothing, and a call that
 died half way is completed by calling it again.
 """
 from __future__ import annotations
@@ -22,9 +22,18 @@ from nightshift.aidp_io import AidpIO  # noqa: E402
 from nightshift.config import Env  # noqa: E402
 
 
-def plan_record(pipeline: str, run_id: str, text: str, ops: str, now: dt.datetime) -> tuple[dict, str, list[str]]:
+def event_id_for(pipeline: str, run_id: str) -> str:
+    """The id of a run's wake event: one per pipeline and run id, however often the run is recorded."""
+    return ledger._sha16("failure", pipeline, run_id)
+
+
+def plan_record(pipeline: str, run_id: str, text: str, ops: str, now: dt.datetime,
+                known: bool = False) -> tuple[dict, str, list[str]]:
     """The fingerprint of the error text, the id of the run's wake event, and the ledger statements that record the
-    run: the incident first, then its event."""
+    run. For a run not in the ledger yet: its wake event, then the incident as a new sighting, whose count is the
+    number of the incident's wake events. For a run whose wake event is already there (``known``): one statement for
+    the incident, which changes nothing when the run is counted, and otherwise finishes what an earlier call left
+    undone (``ledger.upsert_incident``)."""
     label, conf, key = fp.incident_fingerprint(text)
     inc_cols = {c for c, _ in ledger.COLUMNS["incidents"]}
     incident = {k: v for k, v in {
@@ -34,7 +43,7 @@ def plan_record(pipeline: str, run_id: str, text: str, ops: str, now: dt.datetim
         "status": "open", "occurrences": 1,
     }.items() if k in inc_cols}
     ev_cols = {c for c, _ in ledger.COLUMNS["wake_events"]}
-    event_id = ledger._sha16("failure", pipeline, run_id)
+    event_id = event_id_for(pipeline, run_id)
     event = {k: v for k, v in {
         "event_id": event_id,
         "pipeline": pipeline, "source": "synthetic_failing_job", "reason": f"job_failed:{label}",
@@ -42,22 +51,24 @@ def plan_record(pipeline: str, run_id: str, text: str, ops: str, now: dt.datetim
         "created_at": now,
     }.items() if k in ev_cols}
     info = {"label": label, "confidence": conf, "fingerprint_key": key, "incident_key": incident["incident_key"]}
-    return info, event_id, [ledger.upsert_incident(ops, incident, now, run_event_id=event_id),
-                            ledger.insert_wake_event(ops, event, now)]
+    if known:
+        return info, event_id, [ledger.upsert_incident(ops, incident, now, run_event_id=event_id, run_is_new=False)]
+    return info, event_id, [ledger.insert_wake_event(ops, event, now),
+                            ledger.upsert_incident(ops, incident, now, run_event_id=event_id)]
 
 
-def record_run(run_sql: Callable[[str], list], statements: list[str], ops: str, event_id: str) -> bool:
-    """Write the statements of one run, unless the run's wake event is already in the ledger; True when written.
+def record_run(run_sql: Callable[[str], list], pipeline: str, run_id: str, text: str, ops: str, now: dt.datetime) -> bool:
+    """Record one failed run; True when the run was not in the ledger yet.
 
-    The event id is derived from the pipeline and the run id, so a second call for the same run finds it and writes
-    nothing. The incident is written before its event, so a run is never left with an event and no incident. A call
-    that died between the two is run again whole: the incident's count is the number of recorded runs (the wake events
-    of the incident, ``ledger.upsert_incident``), so writing it a second time for the same run does not raise it."""
-    if run_sql(f"SELECT event_id FROM {ops}.wake_events WHERE event_id = {ledger.lit(event_id)}"):
-        return False
-    for s in statements:
-        run_sql(s)
-    return True
+    A run is in the ledger when its wake event is. A new run gets its event and then its incident, as a new sighting.
+    A run already there gets no second event; its call changes nothing when the run is counted, and when an earlier
+    call died (or was refused) between the event and the incident, it is the sighting that call did not get to write.
+    The count is the number of wake events of the incident (``ledger.upsert_incident``), so two calls for two runs at
+    the same moment are both counted whatever order their statements land in."""
+    event_id = event_id_for(pipeline, run_id)
+    known = bool(run_sql(f"SELECT event_id FROM {ops}.wake_events WHERE event_id = {ledger.lit(event_id)}"))
+    ledger.run_statements(run_sql, plan_record(pipeline, run_id, text, ops, now, known=known)[2])
+    return not known
 
 
 def main() -> int:
@@ -70,14 +81,14 @@ def main() -> int:
     env = Env()
     text = pathlib.Path(args.error_file).read_text(encoding="utf-8")
     now = dt.datetime.now(dt.timezone.utc)
-    info, event_id, sqls = plan_record(args.pipeline, args.run_id, text, env.ops, now)
+    info, _, sqls = plan_record(args.pipeline, args.run_id, text, env.ops, now)
     print(json.dumps(info, indent=1))
     if args.print_only:
-        print("\n\n".join(sqls))
+        print("\n\n".join(sqls))   # the statements of a run that is not in the ledger yet
         return 0
     io = AidpIO(env, dry_run=True)  # dry_run governs control-plane mutations; ledger writes are SQL
     try:
-        if not record_run(io.run_sql, sqls, env.ops, event_id):
+        if not record_run(io.run_sql, args.pipeline, args.run_id, text, env.ops, now):
             print(f"run {args.run_id} of {args.pipeline} is already recorded; it is not counted again")
         rows = io.run_sql(f"SELECT label, occurrences, status, last_run_key FROM {env.ops}.incidents WHERE pipeline = '{args.pipeline}'")
         print("incidents:", rows)
