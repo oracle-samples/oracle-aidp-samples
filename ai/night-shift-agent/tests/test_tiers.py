@@ -14,6 +14,8 @@ from nightshift.tiers import (
     default_policy_rows,
     policy_for,
     raw_tier,
+    release_resume_lock,
+    stateless_tier,
     worse,
 )
 from nightshift.types import TickContext
@@ -75,6 +77,41 @@ def test_raw_tier_custom_thresholds():
     t = dict(DEFAULT_THRESHOLDS, high_pct=80.0, normal_pct=50.0)
     assert raw_tier(70.0, 0.0, "ledger", t) == "normal"
     assert raw_tier(49.0, 0.0, "ledger", t) == "low_compute"
+
+
+# ---------------------------------------------------------------- stateless_tier: a caller that keeps no state
+
+@pytest.mark.parametrize(
+    "remaining, overrun, source, expected",
+    [
+        (95.0, 0.0, "ledger", "high"),
+        (45.0, 0.0, "ledger", "normal"),
+        (20.0, 0.0, "ledger", "low_compute"),
+        (5.0, 0.0, "ledger", "critical"),
+        (95.0, 25.1, "ledger", "critical"),  # a projected overrun counts as it does in raw_tier
+        (0.0, 0.0, "ledger", "critical"),  # a spent budget stops at critical: paused carries a resume lock
+        (-3.0, 0.0, "ledger", "critical"),
+        (None, None, "unknown", "low_compute"),  # no budget rows
+    ],
+)
+def test_stateless_tier_is_the_reading_and_never_paused(remaining, overrun, source, expected):
+    assert stateless_tier(remaining, overrun, source) == expected
+
+
+def test_stateless_tier_differs_from_raw_tier_only_where_raw_tier_says_paused():
+    readings = [(remaining, overrun, source)
+                for remaining in (None, -1.0, 0.0, 5.0, 9.9, 10.0, 29.9, 30.0, 60.0, 60.01, 100.0)
+                for overrun in (None, 0.0, 10.1, 25.1)
+                for source in ("ledger", "cached", "unknown")]
+    for reading in readings:
+        raw = raw_tier(*reading)
+        assert stateless_tier(*reading) == ("critical" if raw == "paused" else raw), reading
+
+
+def test_stateless_tier_uses_the_given_thresholds():
+    t = dict(DEFAULT_THRESHOLDS, high_pct=80.0, normal_pct=50.0)
+    assert stateless_tier(70.0, 0.0, "ledger", t) == "normal"
+    assert stateless_tier(49.0, 0.0, "ledger", t) == "low_compute"
 
 
 @pytest.mark.parametrize(
@@ -238,6 +275,59 @@ def test_approval_not_consumed_while_still_exhausted():
     tier, upd = compute_tier(ctx(remaining=0.0), "paused", {"resume_approved": True, "exhausted_ticks": 5})
     assert tier == "paused"
     assert "resume_approved" not in upd
+
+
+@pytest.mark.parametrize("prev, reading", [
+    (None, dict(remaining=50.0)),
+    ("normal", dict(remaining=50.0)),
+    ("high", dict(remaining=0.0)),
+])
+def test_an_approval_found_on_a_tick_that_did_not_start_paused_is_dropped(prev, reading):
+    """An approval is for the pause it was given in. Left in the state while the tier is not paused, it would end a
+    later pause with nobody asked."""
+    _, upd = compute_tier(ctx(**reading), prev, {"resume_approved": True})
+    assert upd["resume_approved"] is False
+
+
+def test_a_left_over_approval_does_not_end_the_pause_the_tier_enters_on_that_tick():
+    kv = {"resume_approved": True, "pending_tier": "paused", "pending_ticks": 1, "exhausted_ticks": 1}
+    tiers, kv = run_sequence([dict(remaining=0.0)] + [dict(remaining=90.0)] * 3, prev="critical", kv=kv)
+    assert tiers == ["paused"] * 4 and kv["resume_approved"] is False
+
+
+# ---------------------------------------------------------------- an approval that arrives after the check
+
+def test_release_resume_lock_leaves_for_the_tier_the_check_read_when_only_the_approval_was_missing():
+    tier, upd = release_resume_lock({"resume_approved": True, "pending_tier": "high", "pending_ticks": 2})
+    assert tier == "high"
+    assert upd == {"resume_approved": False, "pending_tier": None, "pending_ticks": 0}
+
+
+@pytest.mark.parametrize("kv", [
+    {"pending_tier": "high", "pending_ticks": 5},                              # no approval
+    {"resume_approved": True, "pending_tier": "high", "pending_ticks": 1},     # one check; a tier change needs two
+    {"resume_approved": True, "pending_tier": None, "pending_ticks": 0},       # the budget still reads spent
+    {"resume_approved": True},
+])
+def test_release_resume_lock_stays_paused_without_an_approval_or_enough_checks(kv):
+    assert release_resume_lock(kv) == (None, {})
+
+
+def test_release_resume_lock_uses_the_given_thresholds():
+    kv = {"resume_approved": True, "pending_tier": "normal", "pending_ticks": 2}
+    assert release_resume_lock(kv, dict(DEFAULT_THRESHOLDS, hysteresis_ticks=3)) == (None, {})
+
+
+def test_an_approval_after_the_check_ends_where_one_before_the_check_would_have():
+    """Two checks read recovered and the lock held. Whether the approval is in the state when the third check is
+    counted (compute_tier) or arrives after it (release_resume_lock), the tier and the state are the same."""
+    _, two_checks = run_sequence([dict(remaining=90.0)] * 2, prev="paused")
+    tier_before, upd_before = compute_tier(ctx(remaining=90.0), "paused", {**two_checks, "resume_approved": True})
+    _, upd_check = compute_tier(ctx(remaining=90.0), "paused", two_checks)
+    three_checks = {**two_checks, **upd_check, "resume_approved": True}
+    tier_after, upd_after = release_resume_lock(three_checks)
+    assert tier_before == tier_after == "high"
+    assert {**two_checks, "resume_approved": True, **upd_before} == {**three_checks, **upd_after}
 
 
 # ---------------------------------------------------------------- determinism
