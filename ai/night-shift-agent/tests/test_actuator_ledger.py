@@ -994,6 +994,59 @@ def test_an_expired_row_under_another_claim_is_not_marked_by_this_one():
     assert _approval_status(store, aid) == "executed"
 
 
+def test_a_preview_by_the_earlier_version_is_this_half_hours_budget_check_for_the_upgraded_run():
+    """The earlier version previewed at 03:07 and counted the first low reading (its state has no ``tier_window``).
+    The upgraded --apply two minutes later reads the same budget: that is the same half hour, not a second check."""
+    io, store = FakeIO(), DuckStore(ROW_LOW)
+    key = _earlier_version_tick(store, dry_run=True)
+    kv = MemoryKV({"prev_tier": "normal", "pending_tier": "low_compute", "pending_ticks": 1, "last_tick_id": key})
+
+    applied = tick(io, store, now=T0 + timedelta(minutes=2), dry_run=False, kv_store=kv)
+
+    assert applied.tier == "normal" and (kv.data["pending_tier"], kv.data["pending_ticks"]) == ("low_compute", 1)
+    assert any("already counted" in n for n in applied.notes)
+    # nor is a third run of that half hour
+    again = tick(io, store, now=T0 + timedelta(minutes=4), dry_run=True, kv_store=kv)
+    assert again.tier == "unchanged"
+    # the next half hour is the second check
+    assert tick(io, store, now=T0 + timedelta(minutes=30), dry_run=False, kv_store=kv).tier == "low_compute"
+
+
+def test_a_state_the_earlier_version_left_in_another_half_hour_is_not_this_half_hours_check():
+    io, store = FakeIO(), DuckStore(ROW_LOW)
+    key = _earlier_version_tick(store, dry_run=True, now=T0 - timedelta(minutes=30))
+    kv = MemoryKV({"prev_tier": "normal", "pending_tier": "low_compute", "pending_ticks": 1, "last_tick_id": key})
+
+    assert tick(io, store, now=T0 + timedelta(minutes=2), dry_run=False, kv_store=kv).tier == "low_compute"
+
+
+def test_the_earlier_versions_state_alone_shows_it_counted_this_half_hour():
+    """The earlier version saved its state and then failed to write its tick row (or the read of ``ticks`` fails now).
+    The state still names that half hour's tick, which is enough: the reading is not counted again."""
+    from nightshift.actuator import legacy_tick_id
+
+    io, store = FakeIO(), DuckStore(ROW_LOW)
+    kv = MemoryKV({"prev_tier": "normal", "pending_tier": "low_compute", "pending_ticks": 1,
+                   "last_tick_id": legacy_tick_id(T0, io.env.workspace_id)})
+
+    applied = tick(io, store, now=T0 + timedelta(minutes=2), dry_run=False, kv_store=kv)
+
+    assert applied.tier == "normal" and kv.data["pending_ticks"] == 1
+
+
+def test_a_starting_state_kept_from_an_older_half_hour_is_not_used_for_the_earlier_versions_tick():
+    from nightshift.actuator import legacy_tick_id
+
+    io, store = FakeIO(), DuckStore(ROW_LOW)
+    kv = MemoryKV({"prev_tier": "normal", "pending_tier": "low_compute", "pending_ticks": 1,
+                   "last_tick_id": legacy_tick_id(T0, io.env.workspace_id), "tier_window_source": "cached",
+                   "tier_window_base": {"prev_tier": "critical", "pending_tier": None, "pending_ticks": 0}})
+
+    applied = tick(io, store, now=T0 + timedelta(minutes=2), dry_run=False, kv_store=kv)
+
+    assert applied.tier == "normal" and (kv.data["pending_tier"], kv.data["pending_ticks"]) == ("low_compute", 1)
+
+
 # ----------------------------------------------------------------------------- holding the state file
 def test_a_run_that_waits_gets_the_state_when_the_other_run_lets_go(tmp_path):
     import threading

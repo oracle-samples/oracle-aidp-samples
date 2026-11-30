@@ -727,8 +727,9 @@ def _tick(io: Any, store: Any, now: datetime | None, dry_run: bool, rules: list[
     # idempotent replay: a recorded tick_id means this 30-minute window already ran in this mode (a dry run and an
     # applying run each have their own key; a tick the earlier version recorded under its one key counts for its mode)
     recorded = f"replay: {'dry-run' if dry_run else 'applying'} tick already recorded for this window"
+    legacy_id = legacy_tick_id(now, env.workspace_id)
     try:
-        if _already_ticked(store, ops, tick_id, legacy_tick_id(now, env.workspace_id), dry_run):
+        if _already_ticked(store, ops, tick_id, legacy_id, dry_run):
             if draft:
                 # the pass does not depend on the window key (the heartbeat it launches salts its own tick id); it
                 # runs at the tier the actuator's last tick ended with
@@ -751,6 +752,11 @@ def _tick(io: Any, store: Any, now: datetime | None, dry_run: bool, rules: list[
     counted = kv.get(KV_TIER_WINDOW) == window and bool(kv.get("prev_tier"))
     counted_source = kv.get(KV_TIER_WINDOW_SOURCE, "ledger")
     base = kv.get(KV_TIER_WINDOW_BASE)
+    if not counted and kv.get("last_tick_id") == legacy_id and kv.get("prev_tier"):
+        # the state is as the earlier version's tick of this half hour left it (it names that tick): that tick counted
+        # this half hour's reading, though it kept no ``tier_window`` to say so and no starting state to recount from
+        counted, counted_source = True, "ledger"    # a ledger reading: nothing read later in the half hour replaces it
+        ctx.kv[KV_TIER_WINDOW], ctx.kv[KV_TIER_WINDOW_SOURCE] = window, counted_source
     # a better reading can take the place of the counted one only when the state says what the half hour started with
     replaces = (counted and isinstance(base, dict)
                 and _SOURCE_RANK.get(ctx.budget_source, 0) > _SOURCE_RANK.get(counted_source, 0))
