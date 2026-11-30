@@ -3,7 +3,8 @@
 # This is the in-cluster half of the agent. Each tick it:
 #   0. derives an idempotent tick id from the 30-minute window and exits if that window already ran; sweeps sandbox
 #      schemas left behind by a run the platform killed (older than SBX_STALE_HOURS);
-#   1. reads the budget ledger and computes the compute tier (hysteresis against the previous tick);
+#   1. reads the budget ledger and takes the compute tier from that one reading (no memory of earlier ticks, never
+#      `paused`), unless the actuator's drafting pass handed over the actuator's tier (NS_TIER);
 #   2. counts the unconsumed wake events (the external actuator is the one that claims and acts on them);
 #   3. records flight-recorder evidence from this cluster's own Spark UI;
 #   4. re-grades every watched production statement with the hazard-replay harness on a SHALLOW CLONE
@@ -40,14 +41,19 @@ if PKG not in sys.path:
     sys.path.insert(0, PKG)
 from nightshift import draft as D  # noqa: E402
 from nightshift import gate, ledger, replay, tiers  # noqa: E402
+from nightshift.config import TIERS, Env  # noqa: E402
 from nightshift.recorder import recorder_cell  # noqa: E402
 from nightshift.drain import drain_approvals  # noqa: E402
 from nightshift.types import Action, TickContext  # noqa: E402
 from nightshift.watch import checked_watch, require_delta, table_columns  # noqa: E402
 
-OPS = os.environ.get("NS_OPS", "default.nightshift_ops")        # ledger location (catalog.schema); the DDL and the approvals notebook use the same value
+LEDGER = Env()                                                  # NS_OPS read and checked the way the gate reads it; a name it refuses stops the run here, before anything is spent
+OPS = LEDGER.ops                                                # ledger location (catalog.schema); the DDL and the approvals notebook use the same value
 SBX_BASE = os.environ.get("NS_SBX", "default.nightshift_sbx")  # per-run schema = <base>_<tick8>_<start minute>
 WATCHED = os.environ.get("NS_WATCHED", "/Workspace/Shared/nightshift/watched_merges.json")  # [{"table","statement","ts","source"?,"key"?,"draft"?}]
+GIVEN_TIER = os.environ.get("NS_TIER") or None                  # the actuator's drafting pass hands over the actuator's tier; unset or empty, the tier is read from the budget
+if GIVEN_TIER is not None and GIVEN_TIER not in TIERS:
+    raise ValueError(f"NS_TIER must be one of {', '.join(TIERS)}, not {GIVEN_TIER!r}")
 DAILY_BUDGET_EST = 20.0                                         # placeholder units; a shape x hours estimate until a metering source is wired in
 HAZARDS = list(replay.HAZARDS)
 JOB_NAME = os.environ.get("NS_JOB_NAME", "nightshift_heartbeat")
@@ -133,7 +139,11 @@ if not ALREADY:
         summary["sandbox_sweep_error"] = err_text(e, 120)
     summary["sandbox_swept"] = swept
 
-    # 1. budget -> tier (previous tick's tier read back from the ledger for hysteresis)
+    # 1. budget -> tier. The job keeps no state between runs, so the tier is what this tick's compute budget says
+    # (tiers.stateless_tier): no hysteresis, and nothing is taken from the last tick row, which may be the actuator's.
+    # LLM spend is not metered here, so it does not lower the tier. A spent budget is `critical`, which stops drafting;
+    # the reading is never `paused`, because `paused` carries a resume lock that only the actuator keeps the state for.
+    # The actuator's drafting pass runs this file at the actuator's own tier (NS_TIER), `paused` included
     month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0).isoformat()
     b = rows(ledger.budget_summary_sql(OPS, month_start))
     used_cost = float(b[0][1] or 0.0) if b else 0.0
@@ -141,13 +151,11 @@ if not ALREADY:
     days = max(1, now.day)
     remaining_pct = max(0.0, 100.0 * (1.0 - used_cost / (DAILY_BUDGET_EST * days))) if last_entry is not None else None
     source = "ledger" if last_entry is not None else "unknown"
-    prev = rows(f"SELECT compute_tier FROM {OPS}.ticks ORDER BY started_at DESC LIMIT 1")
-    prev_tier = prev[0][0] if prev else None
+    tier = GIVEN_TIER or tiers.stateless_tier(remaining_pct, 0.0, source)
     ctx = TickContext(now_utc=now, budget_remaining_pct=remaining_pct, projected_overrun_pct=0.0, llm_remaining_pct=None,
-                      budget_source=source, kv={"tier": None})
-    tier, kv_updates = tiers.compute_tier(ctx, prev_tier, {})
-    ctx.kv["tier"] = tier
-    summary.update({"tier": tier, "prev_tier": prev_tier, "remaining_pct": remaining_pct, "budget_source": source})
+                      budget_source=source, kv={"tier": tier})
+    summary.update({"tier": tier, "tier_from": "NS_TIER" if GIVEN_TIER else "budget", "remaining_pct": remaining_pct,
+                    "budget_source": source})
 
     # 2. wake events are only counted here: the external actuator claims them when it plans on them
     try:
@@ -347,6 +355,28 @@ if not ALREADY:
         return None
 
 
+    def _column_problem(cols, keys, ts_col):
+        """Why no draft for this table could be proven, or None. A column the corrections cannot change keeps every
+        verdict on the table at insufficient_coverage, a draft's included, so a draft could never open an approval."""
+        fixed = replay.spark_unrevised_columns(cols, keys, ts_col)
+        if fixed:
+            return (f"a correction cannot change {', '.join(fixed)} (array, map, struct or binary); "
+                    "no draft can be proven replay_safe on this table")
+        return None
+
+
+    def _prompt_problem(statement, table, source, keys, ts_col, cols, base_verdict):
+        """Why no prompt can be built for this statement, or None. The prompt gives up columns to fit, then shows the
+        statement's long column lists as markers, and never cuts the statement: one that is still too long is not
+        sent, so no model call is made for it."""
+        failed = [h for h, ok in base_verdict["hazards"].items() if not ok]
+        try:
+            D.prompt_and_lists(statement, table, source, keys, ts_col, cols, failed, base_verdict["diffs"])
+        except D.PromptTooLong as e:
+            return str(e)
+        return None
+
+
     def _release_lease(claim_id):
         try:
             run(ledger.claim_release_sql(OPS, claim_id, RUN_NONCE, utcnow()))
@@ -371,7 +401,8 @@ if not ALREADY:
             return out
         if statement_sha in DRAFTING_NOW:
             return skipped("this run is already drafting for this statement (it is listed more than once)")
-        skip = _draft_skip(_draft_counts(statement_sha)) or _size_problem(table_rows(table))
+        skip = (_column_problem(cols, keys, ts_col) or _prompt_problem(statement, table, source, keys, ts_col, cols, base_verdict)
+                or _draft_skip(_draft_counts(statement_sha)) or _size_problem(table_rows(table)))
         if skip:
             return skipped(skip)
         # one runner per statement at a time: a lease row (insert-if-absent, re-armed only when released or stale) whose
@@ -470,7 +501,11 @@ if not ALREADY:
         rec = {"attempt": attempt, "model": model}
         # the prompt's wording rotates with the drafts already made today, not with the position in this run: a run that
         # asks once per tick would otherwise send the identical prompt every time
-        prompt = D.build_prompt(statement, table, source, keys, ts_col, cols, failed, base_verdict["diffs"], job["n_today"] + attempt)
+        # `lists` is empty unless the statement was too long to show whole: then its long column lists are markers in the
+        # prompt, and the statement in the reply gets them back before it is validated, replayed or recorded as the draft
+        prompt, lists = D.prompt_and_lists(statement, table, source, keys, ts_col, cols, failed, base_verdict["diffs"], job["n_today"] + attempt)
+        if lists:
+            rec["markers"] = list(lists)
         row = {"tick_id": tick_id, "incident_key": w.get("incident_key"), "table_name": table, "statement_sha256": statement_sha,
                "model": model, "attempt": attempt, "prompt_sha256": D.sha(prompt), "provenance": JOB_NAME}
         t0 = time.time()
@@ -488,14 +523,22 @@ if not ALREADY:
             return None
         rec["llm_s"] = round(time.time() - t0, 1)
         draft_sql = D.extract_sql(raw)
+        marker_problem = None
+        if draft_sql and lists:
+            try:
+                draft_sql = D.restore_lists(draft_sql, lists)
+            except ValueError as e:   # kept as the model wrote it, markers included, and rejected below
+                marker_problem = str(e)
         draft_sha = D.sha(draft_sql or str(raw))
         draft_id = sha16(tick_id, attempt, statement_sha, draft_sha, model)
         row.update({"draft_id": draft_id, "draft_sql": draft_sql or str(raw)[:4000], "draft_sha256": draft_sha})
         rec["draft_id"] = draft_id
         log("draft_received", table=table, attempt=attempt, model=model, llm_s=rec["llm_s"], draft_id=draft_id,
             draft_sql=(draft_sql or str(raw))[:400])
-        if not draft_sql:
-            row["validation"] = "rejected: no MERGE statement in the reply"
+        if not draft_sql or marker_problem:
+            row["validation"] = f"rejected: {marker_problem or 'no MERGE statement in the reply'}"[:200]
+            if marker_problem:
+                log("draft_rejected", draft_id=draft_id, validation=row["validation"])
             record_draft(row)
             rec["validation"] = row["validation"]
             out["attempts"].append(rec)
@@ -611,7 +654,7 @@ if not ALREADY:
                 parts = table.lower().split(".")
                 if len(parts) != 3:
                     raise ValueError("watched table must be written as catalog.schema.table")
-                if ".".join(parts[:2]) == OPS.lower() or (parts[0] == sbx_catalog.lower() and parts[1].startswith(sbx_schema.lower())):
+                if ".".join(parts[:2]) == LEDGER.ops_qualified.lower() or (parts[0] == sbx_catalog.lower() and parts[1].startswith(sbx_schema.lower())):
                     raise ValueError("the agent's own ledger and sandbox schemas are never watched")
                 require_delta(spark, table)
                 cols = table_columns(spark, table)

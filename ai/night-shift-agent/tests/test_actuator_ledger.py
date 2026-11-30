@@ -137,6 +137,56 @@ def test_dry_run_tick_leaves_the_real_approval_and_an_applying_tick_then_execute
     assert report.approvals_executed == 1 and _resizes(io) == [(io.env.cluster_id, 1, 3, 15)]
 
 
+def test_a_dry_run_does_not_take_the_half_hour_from_the_run_that_applies():
+    """Preview, then --apply two minutes later, inside the same window (T0 is 03:07). They are two ticks: the applying
+    run does what the preview showed. A second run in the same mode finds its own tick recorded and does nothing."""
+    from helpers import ROW_NORMAL
+
+    io, store, kv = FakeIO(), DuckStore(ROW_NORMAL), MemoryKV()
+    preview = tick(io, store, now=T0, dry_run=True, kv_store=kv)
+    applied = tick(io, store, now=T0 + timedelta(minutes=2), dry_run=False, kv_store=kv)
+    assert [a.kind for a in preview.actions] == ["cluster_update"] == [a.kind for a in applied.actions]
+    assert preview.tick_id != applied.tick_id and not any("replay" in n for n in applied.notes)
+    assert [c[-1]["dry_run"] for c in io.mutations("update_cluster_workers")] == [True, False]
+    assert sorted(store.rows("SELECT status FROM {ops}.actions")) == [("applied",), ("dry_run",)]
+    assert sorted(store.rows("SELECT dry_run FROM {ops}.ticks")) == [(False,), (True,)]
+    for dry in (False, True):
+        again = tick(io, store, now=T0 + timedelta(minutes=4), dry_run=dry, kv_store=kv)
+        assert again.actions == [] and any("replay" in n for n in again.notes), dry
+    assert len(io.mutations()) == 2 and store.rows("SELECT COUNT(*) FROM {ops}.ticks") == [(2,)]
+
+
+def test_the_applying_run_does_not_reopen_the_approval_its_preview_opened_in_the_same_window():
+    """The preview quarantines the big resize and opens the approval. The applying run of the same half hour is a tick
+    of its own: it finds that approval open, opens no second one and does not act. Once a person approves, the next
+    applying run executes it once (the approval names the preview's tick and the decision written in it)."""
+    io, store, kv = FakeIO(), DuckStore(ROW_LOW), MemoryKV()
+    preview = tick(io, store, now=T0, dry_run=True, kv_store=kv)
+    assert preview.approvals_opened == 1
+    applied = tick(io, store, now=T0 + timedelta(minutes=2), dry_run=False, kv_store=kv)
+    assert applied.approvals_opened == 0 and any("awaiting approval; not re-planned" in n for n in applied.notes)
+    (aid, status, opened_in), = store.rows("SELECT approval_id, status, tick_id FROM {ops}.approvals")
+    assert status == "pending" and opened_in == preview.tick_id and io.mutations() == []
+    store.run_sql(L.approve_sql(store_ops(), aid, "reviewer", now=T0 + timedelta(minutes=5)))
+    report = _tick(io, store, 1, kv)
+    assert report.approvals_executed == 1 and _resizes(io) == [(io.env.cluster_id, 1, 3, 15)]
+
+
+def test_a_preview_an_approval_and_the_applying_run_fit_in_one_half_hour():
+    """The whole sitting inside one window: the preview opens the approval, a person approves it, and the run with
+    --apply a few minutes later executes it once. The approval was opened in the preview's tick, not in this one."""
+    io, store, kv = FakeIO(), DuckStore(ROW_LOW), MemoryKV()
+    preview = tick(io, store, now=T0, dry_run=True, kv_store=kv)
+    (aid, opened_in), = store.rows("SELECT approval_id, tick_id FROM {ops}.approvals")
+    store.run_sql(L.approve_sql(store_ops(), aid, "reviewer", now=T0 + timedelta(minutes=3)))
+    applied = tick(io, store, now=T0 + timedelta(minutes=10), dry_run=False, kv_store=kv)
+    assert opened_in == preview.tick_id != applied.tick_id
+    assert applied.approvals_executed == 1 and _resizes(io) == [(io.env.cluster_id, 1, 3, 15)]
+    assert store.rows("SELECT status FROM {ops}.approvals") == [("executed",)]
+    again = tick(io, store, now=T0 + timedelta(minutes=12), dry_run=False, kv_store=kv)
+    assert again.approvals_executed == 0 and len(_resizes(io)) == 1
+
+
 def test_applied_resizes_spend_the_daily_quota_and_dry_runs_do_not():
     """The planner's ordinary resize (10 -> 6 at tier normal) applied on real rows: rate.resizes_daily reads the
     applied actions through the real SQL. Dry-run ticks in between write the same allow decisions and spend nothing."""

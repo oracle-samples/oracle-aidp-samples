@@ -68,16 +68,48 @@ def test_first_deny_wins_over_quarantine():
 
 
 def test_loop_guard_stops_third_identical_tick():
+    """The guard counts applying ticks that planned the change. Here it went out twice and is still planned, so a
+    third try is refused."""
     io, kv = FakeIO(), MemoryKV()
-    r1 = run(io, FakeStore(), kv)
-    r2 = run(io, FakeStore(), kv, now=T0 + timedelta(minutes=30))
-    r3 = run(io, FakeStore(), kv, now=T0 + timedelta(minutes=60))
+    r1 = run(io, FakeStore(), kv, dry_run=False)
+    r2 = run(io, FakeStore(), kv, now=T0 + timedelta(minutes=30), dry_run=False)
+    r3 = run(io, FakeStore(), kv, now=T0 + timedelta(minutes=60), dry_run=False)
     assert len(r1.actions) == 1 and len(r2.actions) == 1
     assert r1.actions[0].signature == r2.actions[0].signature
     assert r3.actions == []
     assert any("loop guard" in n for n in r3.notes)
     assert len({r1.tick_id, r2.tick_id, r3.tick_id}) == 3
     assert kv.data["sig_streak"][r1.actions[0].signature] == 3
+    assert len(io.mutations()) == 2
+
+
+def test_dry_runs_do_not_count_toward_the_loop_guard():
+    """A dry run is a preview, not an attempt: two of them in a row must not make the guard refuse the run that
+    applies what they showed."""
+    io, kv = FakeIO(), MemoryKV()
+    p1 = run(io, FakeStore(), kv)
+    p2 = run(io, FakeStore(), kv, now=T0 + timedelta(minutes=30))
+    assert len(p1.actions) == 1 and len(p2.actions) == 1
+    assert not kv.data.get("sig_streak")
+    applied = run(io, FakeStore(), kv, now=T0 + timedelta(minutes=60), dry_run=False)
+    assert not any("loop guard" in n for n in applied.notes)
+    assert io.mutations()[-1] == ("update_cluster_workers", io.env.cluster_id, 1, 6, 30, {"dry_run": False})
+    assert kv.data["sig_streak"] == {applied.actions[0].signature: 1}
+
+
+def test_a_dry_run_shows_the_loop_guard_and_leaves_the_count_as_it_is():
+    """After two ticks applied the same change, a dry run reports what a run with --apply would do (the guard
+    refuses) and neither raises nor clears the count."""
+    io, kv = FakeIO(), MemoryKV()
+    r1 = run(io, FakeStore(), kv, dry_run=False)
+    run(io, FakeStore(), kv, now=T0 + timedelta(minutes=30), dry_run=False)
+    sig = r1.actions[0].signature
+    preview = run(io, FakeStore(), kv, now=T0 + timedelta(minutes=60))
+    assert preview.actions == [] and any("loop guard" in n for n in preview.notes)
+    assert kv.data["sig_streak"] == {sig: 2}
+    refused = run(io, FakeStore(), kv, now=T0 + timedelta(minutes=90), dry_run=False)
+    assert refused.actions == [] and any("loop guard" in n for n in refused.notes)
+    assert len(io.mutations()) == 2
 
 
 def test_unknown_budget_never_plans_paused_action():
@@ -104,6 +136,369 @@ def test_paused_tier_plans_disable_and_stop():
     assert report.outcomes[disable.signature] == {"skipped": "requires_schedule_body"}
     assert io.mutations("stop_cluster") == [("stop_cluster", io.env.cluster_id, {"dry_run": True})]
     assert report.approvals_opened == 1                              # 10 -> 1 workers is a big resize
+
+
+# ----------------------------------------------------------------------------- the agent's own job and cluster
+def test_the_planner_puts_the_job_name_on_a_job_action_so_the_gate_can_know_the_agents_own_job():
+    io = FakeIO(jobs=[{"key": "job-1", "name": "bronze_orders", "schedule": None}])
+    acts = plan_actions(_ctx(io), "paused", tiers.default_policy_rows(), io)
+    job_actions = [a for a in acts if a.kind in ("job_disable", "job_update_schedule")]
+    assert job_actions and all(a.target == "job-1" and a.params["job_name"] == "bronze_orders" for a in job_actions)
+
+
+def test_a_job_action_on_the_agents_own_job_is_denied_whatever_the_job_is_called(monkeypatch):
+    """The planner acts on jobs named bronze, silver, gold or optimize. An agent job with such a name used to be
+    planned for like any pipeline; the gate now knows it by name."""
+    monkeypatch.setenv("NS_JOB_NAME", "gold_night_agent")
+    io = FakeIO(jobs=[{"key": "job-9", "name": "gold_night_agent", "schedule": None},
+                      {"key": "job-1", "name": "bronze_orders", "schedule": None}])
+    report = run(io, FakeStore(), MemoryKV({"prev_tier": "paused"}))
+    by_target = {a.target: d for a, d in zip(report.actions, report.decisions) if a.kind in ("job_disable", "job_update_schedule")}
+    assert (by_target["job-9"].decision, by_target["job-9"].rule_id) == ("deny", "protect.self")
+    assert by_target["job-1"].rule_id != "protect.self"
+    assert any(n.startswith("denied:") and "job-9" in n and "protect.self" in n for n in report.notes)
+
+
+# ----------------------------------------------------------------------------- leaving paused (run_tick --resume)
+ROW_SPENT = (10.0, 5000.0, 0, 0.0, LAST_ENTRY, LAST_ENTRY)       # five times the monthly envelope: 0 % left
+ROW_RECOVERED = (10.0, 10.0, 0, 0.0, LAST_ENTRY, LAST_ENTRY)     # 99 % left, no projected overrun -> high
+
+
+def _tick_at(n: int, kv: MemoryKV, row: tuple, **kw) -> TickReport:
+    """Tick number ``n`` (one per half hour) on one state, with the budget row the ledger shows at that time."""
+    return run(FakeIO(), FakeStore(budget_rows=[row]), kv, now=T0 + timedelta(minutes=30 * n), **kw)
+
+
+def _paused_actuator() -> MemoryKV:
+    """The state of an actuator the budget paused: three spent readings from a fresh start (ticks 0 to 2)."""
+    kv = MemoryKV()
+    assert [_tick_at(n, kv, ROW_SPENT).tier for n in range(3)] == ["critical", "critical", "paused"]
+    return kv
+
+
+def test_a_paused_actuator_on_a_recovered_budget_stays_paused_and_says_how_to_resume():
+    kv = _paused_actuator()
+    reports = [_tick_at(n, kv, ROW_RECOVERED) for n in (3, 4, 5)]
+    assert [r.tier for r in reports] == ["paused"] * 3
+    for r in reports:
+        assert any("resume lock holds" in n and "run_tick.py --resume" in n for n in r.notes)
+    assert any("has read high for 3 checks in a row" in n for n in reports[-1].notes)
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_resume_lets_a_paused_actuator_leave_once_the_budget_has_read_recovered_for_two_ticks(dry_run):
+    """A dry run moves the tier the same way a run with --apply does, into ``paused`` and out of it."""
+    kv = _paused_actuator()
+    for n in (3, 4):
+        _tick_at(n, kv, ROW_RECOVERED, dry_run=dry_run)
+    report = _tick_at(5, kv, ROW_RECOVERED, dry_run=dry_run, resume=True)
+    assert report.tier == "high" and report.prev_tier == "paused"
+    assert "tier edge: paused -> high" in report.notes
+    assert not any("still paused" in n for n in report.notes)
+    assert kv.data["prev_tier"] == "high" and kv.data["resume_approved"] is False
+
+
+def test_a_resume_is_used_once_so_the_next_pause_locks_again():
+    kv = _paused_actuator()
+    for n in (3, 4):
+        _tick_at(n, kv, ROW_RECOVERED)
+    assert _tick_at(5, kv, ROW_RECOVERED, resume=True).tier == "high"
+    assert [_tick_at(n, kv, ROW_SPENT).tier for n in (6, 7)] == ["high", "paused"]
+    assert [_tick_at(n, kv, ROW_RECOVERED).tier for n in (8, 9, 10)] == ["paused"] * 3
+
+
+def test_a_resume_given_while_the_budget_still_reads_spent_is_kept_and_used_when_it_recovers():
+    kv = _paused_actuator()
+    early = _tick_at(3, kv, ROW_SPENT, resume=True)
+    assert early.tier == "paused" and kv.data["resume_approved"] is True
+    assert any("still paused" in n and "still reads spent" in n and "resume is approved" in n for n in early.notes)
+    assert not any("resume lock holds" in n for n in early.notes)
+    first, second = [_tick_at(n, kv, ROW_RECOVERED) for n in (4, 5)]
+    assert first.tier == "paused"                                    # one recovered reading; a tier change needs two
+    assert any("has read high for 1 check in a row (2 needed" in n and "resume is approved" in n for n in first.notes)
+    assert second.tier == "high" and kv.data["resume_approved"] is False
+
+
+@pytest.mark.parametrize("prev_tier, said", [
+    ("normal", "resume: the actuator was not paused before this run (last tier: normal); nothing to resume"),
+    ("critical", "resume: the actuator was not paused before this run (last tier: critical); nothing to resume"),
+    (None, "resume: no tier is recorded for this actuator (no state and no readable tick row); nothing to resume"),
+])
+def test_resume_on_an_actuator_that_is_not_paused_stores_no_approval(prev_tier, said):
+    """An approval kept from a time the actuator was not paused would let it leave a later pause with nobody asked."""
+    kv = MemoryKV({"prev_tier": prev_tier} if prev_tier else {})
+    report = run(FakeIO(), FakeStore(), kv, resume=True)
+    assert report.tier != "paused"
+    assert not kv.data.get("resume_approved")
+    assert said in report.notes
+
+
+def test_resume_on_the_tick_that_enters_paused_is_not_an_approval_for_that_pause():
+    kv = MemoryKV()
+    for n in range(2):
+        _tick_at(n, kv, ROW_SPENT)
+    entering = _tick_at(2, kv, ROW_SPENT, resume=True)
+    assert entering.tier == "paused" and not kv.data.get("resume_approved")
+    assert any("was not paused before this run (last tier: critical)" in n for n in entering.notes)
+    assert [_tick_at(n, kv, ROW_RECOVERED).tier for n in (3, 4, 5)] == ["paused"] * 3
+
+
+def test_the_tick_that_enters_paused_reports_the_edge_and_not_a_pause_that_continues():
+    kv = MemoryKV()
+    reports = [_tick_at(n, kv, ROW_SPENT) for n in range(3)]
+    assert "tier edge: critical -> paused" in reports[-1].notes
+    assert not any("still paused" in n for r in reports for n in r.notes)
+
+
+def test_resume_in_a_window_that_already_ticked_is_stored_for_the_next_tick():
+    kv = _paused_actuator()
+    for n in (3, 4):
+        _tick_at(n, kv, ROW_RECOVERED)
+    store = FakeStore(budget_rows=[ROW_RECOVERED], replayed=True)
+    again = run(FakeIO(), store, kv, now=T0 + timedelta(minutes=30 * 4), resume=True)
+    assert again.tier == "unchanged" and store.count("INSERT") == 0
+    assert kv.data["prev_tier"] == "paused" and kv.data["resume_approved"] is True
+    assert any(n.startswith("resume: approved") for n in again.notes) and any("nothing done" in n for n in again.notes)
+    assert _tick_at(5, kv, ROW_RECOVERED).tier == "high"
+
+
+def test_resume_in_a_window_that_already_ticked_stores_nothing_when_the_actuator_is_not_paused():
+    kv = MemoryKV({"prev_tier": "normal"})
+    again = run(FakeIO(), FakeStore(replayed=True), kv, resume=True)
+    assert again.tier == "unchanged" and kv.data == {"prev_tier": "normal"}
+    assert any("was not paused before this run (last tier: normal)" in n for n in again.notes)
+
+
+class _LastRowStore(FakeStore):
+    """A ledger whose newest tick row carries a given tier."""
+
+    def __init__(self, last_tier: str, **kw: Any) -> None:
+        super().__init__(**kw)
+        self.last_tier = last_tier
+
+    def run_sql(self, sql: str, timeout: int = 300) -> list[tuple]:
+        if sql.startswith("SELECT compute_tier FROM"):
+            self.sql.append(sql)
+            return [(self.last_tier,)]
+        return super().run_sql(sql, timeout)
+
+
+def test_resume_with_no_state_takes_paused_from_the_newest_tick_row():
+    """The state file is gone, so the actuator is paused because its last tick row says so. --resume works there too."""
+    kv = MemoryKV()
+    first = run(FakeIO(), _LastRowStore("paused", budget_rows=[ROW_RECOVERED]), kv, resume=True)
+    assert first.tier == "paused" and kv.data["resume_approved"] is True
+    second = run(FakeIO(), _LastRowStore("paused", budget_rows=[ROW_RECOVERED]), kv, now=T0 + timedelta(minutes=30))
+    assert second.tier == "high"
+
+
+def test_an_approval_does_not_outlive_the_pause_it_was_given_for():
+    """The state is lost, the newest tick row says paused and this window already ticked, so the approval is stored
+    with no tier beside it. By the next tick the scheduled job has written a newer row and the actuator does not start
+    from paused. The approval is dropped there: the next pause is not left with it."""
+    kv = MemoryKV()
+    run(FakeIO(), _LastRowStore("paused", budget_rows=[ROW_RECOVERED], replayed=True), kv, resume=True)
+    assert kv.data == {"resume_approved": True}
+    after = run(FakeIO(), _LastRowStore("high", budget_rows=[ROW_RECOVERED]), kv, now=T0 + timedelta(minutes=30))
+    assert after.tier == "high" and kv.data["resume_approved"] is False
+    assert any(n.startswith("resume: an approval kept from an earlier pause is dropped") for n in after.notes)
+    assert [_tick_at(n, kv, ROW_SPENT).tier for n in (2, 3)] == ["high", "paused"]
+    assert [_tick_at(n, kv, ROW_RECOVERED).tier for n in (4, 5, 6)] == ["paused"] * 3
+
+
+def test_an_unknown_budget_while_paused_names_the_lock_once_and_says_the_budget_is_unknown():
+    report = run(FakeIO(), FakeStore(budget_rows=[ROW_EMPTY_LEDGER]), MemoryKV({"prev_tier": "paused"}))
+    assert report.tier == "paused"
+    assert sum("resume lock holds" in n for n in report.notes) == 1
+    assert any("the budget is unknown, which counts as low_compute, for 1 check in a row" in n for n in report.notes)
+    assert not any("has read low_compute" in n for n in report.notes)
+    assert "tier: budget unknown while paused; no disable actions are planned" in report.notes
+
+
+def test_an_approved_resume_on_a_budget_that_cannot_be_read_leaves_paused_for_low_compute():
+    """An unknown budget counts as low_compute everywhere on the ladder, and here too: with an approval the tier
+    leaves paused for the careful tier after two such ticks. The note says the budget is unknown, not recovered."""
+    kv = MemoryKV({"prev_tier": "paused"})
+    first = run(FakeIO(), FakeStore(budget_rows=[ROW_EMPTY_LEDGER]), kv, resume=True)
+    assert first.tier == "paused"
+    assert any("the budget is unknown, which counts as low_compute, for 1 check in a row" in n and "resume is approved" in n
+               for n in first.notes)
+    second = run(FakeIO(), FakeStore(budget_rows=[ROW_EMPTY_LEDGER]), kv, now=T0 + timedelta(minutes=30))
+    assert second.tier == "low_compute" and kv.data["resume_approved"] is False
+
+
+def test_a_paused_tick_on_a_cached_budget_says_the_reading_is_the_cached_one():
+    kv = _paused_actuator()
+    report = run(FakeIO(), FakeStore(budget_error=RuntimeError("kernel down")), kv, now=T0 + timedelta(minutes=90))
+    assert report.tier == "paused"
+    assert any("the cached budget still reads spent" in n for n in report.notes)
+
+
+# ----------------------------------------------------------------------------- one budget check per half hour
+TIER_STATE = ("prev_tier", "pending_tier", "pending_ticks", "exhausted_ticks", "exhausted_since", "resume_approved",
+              "tier_window", "tier_window_source")
+
+
+def _at(minute: int, kv: MemoryKV, row: tuple, **kw) -> TickReport:
+    """A run ``minute`` minutes after T0 (03:07) on one state. Minutes 0 to 22 are one half hour, 30 to 52 the next."""
+    return run(FakeIO(), FakeStore(budget_rows=[row]), kv, now=T0 + timedelta(minutes=minute), **kw)
+
+
+def _tier_state(kv: MemoryKV) -> dict:
+    return {k: kv.data.get(k) for k in TIER_STATE}
+
+
+@pytest.mark.parametrize("first_is_dry_run", [True, False])
+def test_two_runs_in_one_half_hour_count_as_one_budget_check(first_is_dry_run):
+    """A tier change needs the same reading on two ticks in a row, which means two half hours. A dry run and a run
+    with --apply are two ticks of one half hour: they read the same number minutes apart, and it counts once."""
+    kv = MemoryKV()
+    assert _at(-30, kv, ROW_NORMAL, dry_run=False).tier == "normal"
+    first = _at(0, kv, ROW_LOW, dry_run=first_is_dry_run)
+    counted = _tier_state(kv)
+    second = _at(2, kv, ROW_LOW, dry_run=not first_is_dry_run)
+    assert (first.tier, second.tier) == ("normal", "normal")
+    assert _tier_state(kv) == counted and counted["pending_ticks"] == 1
+    assert any("this half hour's budget check is already counted" in n for n in second.notes)
+    assert not any("already counted" in n for n in first.notes)
+    assert _at(30, kv, ROW_LOW, dry_run=False).tier == "low_compute"
+
+
+def test_the_run_that_applies_plans_what_the_preview_of_the_same_half_hour_showed():
+    """The cluster has the normal profile and the budget drops. The preview counts the first low reading: the tier is
+    still normal and nothing is planned. The run with --apply that follows must not finish the tier change and resize
+    the cluster, which the preview never showed."""
+    io, kv = FakeIO(), MemoryKV()
+    run(io, FakeStore(budget_rows=[ROW_NORMAL]), kv, now=T0 - timedelta(minutes=30), dry_run=False)
+    io.clusters[io.env.cluster_id].update(minWorkers=1, maxWorkers=6, autoStopInMinutes=30)
+    resized = len(io.mutations())
+    preview = run(io, FakeStore(budget_rows=[ROW_LOW]), kv, now=T0)
+    applied = run(io, FakeStore(budget_rows=[ROW_LOW]), kv, now=T0 + timedelta(minutes=2), dry_run=False)
+    assert preview.tier == applied.tier == "normal"
+    assert preview.actions == [] and applied.actions == [] and len(io.mutations()) == resized
+
+
+def test_the_same_clock_time_on_the_next_day_is_a_new_budget_check():
+    kv = MemoryKV()
+    _at(-30, kv, ROW_NORMAL, dry_run=False)
+    assert _at(0, kv, ROW_LOW, dry_run=False).tier == "normal"
+    assert _at(24 * 60, kv, ROW_LOW, dry_run=False).tier == "low_compute"
+
+
+def test_a_run_that_could_not_read_the_budget_does_not_take_the_half_hours_check_from_one_that_can():
+    """The first run of the half hour finds the kernel down and counts the cached budget. A run that reads the ledger
+    later in the same half hour is the better check and is counted: otherwise a failed read would delay the tier by a
+    half hour."""
+    kv = MemoryKV()
+    _at(-30, kv, ROW_NORMAL, dry_run=False)                          # the cached budget reads normal from here on
+    blind = run(FakeIO(), FakeStore(budget_error=RuntimeError("kernel down")), kv, now=T0)
+    seen = _at(3, kv, ROW_SPENT, dry_run=False)
+    assert (blind.tier, seen.tier) == ("normal", "normal")
+    assert (kv.data["pending_tier"], kv.data["pending_ticks"], kv.data["exhausted_ticks"]) == ("paused", 1, 1)
+    assert any("an earlier run this half hour counted a cached budget" in n for n in seen.notes)
+    assert not any("already counted" in n for n in seen.notes)
+    assert _at(30, kv, ROW_SPENT, dry_run=False).tier == "paused"
+
+
+def test_a_budget_with_no_value_counted_first_gives_way_to_a_reading_in_the_same_half_hour():
+    kv = MemoryKV({"prev_tier": "critical"})
+    _at(0, kv, ROW_EMPTY_LEDGER)                                     # unknown counts as low_compute
+    assert (kv.data["pending_tier"], kv.data["tier_window_source"]) == ("low_compute", "unknown")
+    _at(2, kv, ROW_NORMAL, dry_run=False)
+    assert (kv.data["pending_tier"], kv.data["pending_ticks"], kv.data["tier_window_source"]) == ("normal", 1, "ledger")
+
+
+def test_a_run_that_cannot_read_the_budget_after_one_that_did_is_not_a_second_check():
+    kv = MemoryKV()
+    _at(-30, kv, ROW_NORMAL, dry_run=False)
+    _at(0, kv, ROW_LOW)                                              # counted: one low reading from the ledger
+    blind = run(FakeIO(), FakeStore(budget_error=RuntimeError("kernel down")), kv, now=T0 + timedelta(minutes=2), dry_run=False)
+    assert blind.tier == "normal" and kv.data["pending_ticks"] == 1 and kv.data["tier_window_source"] == "ledger"
+
+
+def test_a_preview_and_an_applying_run_in_one_half_hour_do_not_skip_the_grace_before_paused():
+    kv = MemoryKV()
+    _at(-30, kv, ROW_NORMAL, dry_run=False)
+    assert [_at(0, kv, ROW_SPENT).tier, _at(2, kv, ROW_SPENT, dry_run=False).tier] == ["normal", "normal"]
+    assert kv.data["exhausted_ticks"] == 1
+    assert _at(30, kv, ROW_SPENT, dry_run=False).tier == "paused"
+
+
+def _recovered_for_two_checks() -> MemoryKV:
+    """A paused actuator (ticks at 0, 30 and 60 minutes) whose budget then read recovered at 90 and 120 minutes."""
+    kv = _paused_actuator()
+    for minute in (90, 120):
+        assert _at(minute, kv, ROW_RECOVERED).tier == "paused"
+    return kv
+
+
+def test_a_resume_after_a_preview_in_the_same_half_hour_is_used_at_once_when_the_budget_already_allows_it():
+    """The approval is not a budget reading. The half hour's check already found the budget recovered for long enough;
+    only the approval was missing. So the run leaves paused and counts nothing, and it does not stop the cluster the
+    way a paused tick would."""
+    kv, io = _recovered_for_two_checks(), FakeIO()
+    preview = run(io, FakeStore(budget_rows=[ROW_RECOVERED]), kv, now=T0 + timedelta(minutes=150))
+    counted = _tier_state(kv)
+    resumed = run(io, FakeStore(budget_rows=[ROW_RECOVERED]), kv, now=T0 + timedelta(minutes=152), dry_run=False, resume=True)
+    assert (preview.tier, resumed.tier, resumed.prev_tier) == ("paused", "high", "paused")
+    assert "tier edge: paused -> high" in resumed.notes
+    assert not [c for c in io.mutations("stop_cluster") if c[-1] == {"dry_run": False}]
+    assert _tier_state(kv) == {**counted, "prev_tier": "high", "pending_tier": None, "pending_ticks": 0, "resume_approved": False}
+    assert _at(154, kv, ROW_RECOVERED).tier == "high" and _at(180, kv, ROW_RECOVERED).tier == "high"
+
+
+def test_an_approval_stored_by_a_replayed_run_is_used_by_the_next_run_of_the_same_half_hour():
+    kv = _recovered_for_two_checks()
+    _at(150, kv, ROW_RECOVERED)                                      # the preview: paused, says how to resume
+    stored = run(FakeIO(), FakeStore(budget_rows=[ROW_RECOVERED], replayed=True), kv, now=T0 + timedelta(minutes=151), resume=True)
+    assert stored.tier == "unchanged" and kv.data["resume_approved"] is True
+    assert _at(153, kv, ROW_RECOVERED, dry_run=False).tier == "high"
+
+
+def test_a_resume_in_a_counted_half_hour_waits_when_the_budget_has_not_read_recovered_long_enough():
+    kv = _paused_actuator()
+    assert _at(90, kv, ROW_RECOVERED).tier == "paused"               # the first recovered check
+    same_half_hour = _at(92, kv, ROW_RECOVERED, dry_run=False, resume=True)
+    assert same_half_hour.tier == "paused" and kv.data["resume_approved"] is True and kv.data["pending_ticks"] == 1
+    assert any("already counted; this run takes the tier it decided (paused); resume is approved" in n for n in same_half_hour.notes)
+    assert _at(120, kv, ROW_RECOVERED, dry_run=False).tier == "high"
+
+
+def test_the_second_run_of_a_half_hour_says_nothing_about_a_budget_reading_it_did_not_count():
+    """The counted check read spent. The budget recovers before the second run, whose own reading is not counted: its
+    notes must not say the budget still reads spent, nor describe the pause as this run's finding."""
+    kv = _paused_actuator()
+    _at(90, kv, ROW_SPENT)
+    second = _at(92, kv, ROW_RECOVERED, dry_run=False, resume=True)
+    assert second.tier == "paused"
+    assert not any("still reads spent" in n or "still paused" in n for n in second.notes)
+    assert any("this run takes the tier it decided (paused); resume is approved" in n for n in second.notes)
+
+
+def test_a_paused_second_run_without_an_approval_says_how_to_resume():
+    kv = _recovered_for_two_checks()
+    _at(150, kv, ROW_RECOVERED)
+    second = _at(152, kv, ROW_RECOVERED, dry_run=False)
+    assert second.tier == "paused"
+    assert any("this run takes the tier it decided (paused); the resume lock holds until a person runs" in n for n in second.notes)
+
+
+def test_a_run_whose_half_hour_is_counted_neither_drops_an_approval_nor_says_it_did():
+    kv = MemoryKV()
+    _at(0, kv, ROW_NORMAL)
+    kv.data["resume_approved"] = True                        # left in the state by hand, the actuator is not paused
+    second = _at(2, kv, ROW_NORMAL, dry_run=False)
+    assert kv.data["resume_approved"] is True and not any("is dropped" in n for n in second.notes)
+    third = _at(30, kv, ROW_NORMAL, dry_run=False)
+    assert kv.data["resume_approved"] is False and any("is dropped" in n for n in third.notes)
+
+
+def test_a_state_with_a_counted_half_hour_and_no_tier_counts_the_check_again():
+    """Only a tier decided in this half hour is reused. A state that names the half hour but holds no tier (edited by
+    hand, or written by another version) is not a decision."""
+    kv = MemoryKV({"tier_window": T0.replace(minute=0, second=0, microsecond=0).isoformat()})
+    report = run(FakeIO(), FakeStore(budget_rows=[ROW_LOW]), kv)
+    assert report.tier == "low_compute" and not any("already counted" in n for n in report.notes)
 
 
 def test_build_context_unknown_then_cached_budget():
@@ -137,11 +532,13 @@ def test_replay_same_window_is_idempotent():
 
 def test_tick_id_floors_to_30_minutes():
     ws = "ws-1"
-    a = compute_tick_id(datetime(2026, 11, 2, 3, 7, tzinfo=timezone.utc), ws)
-    b = compute_tick_id(datetime(2026, 11, 2, 3, 29, 59, tzinfo=timezone.utc), ws)
-    c = compute_tick_id(datetime(2026, 11, 2, 3, 30, tzinfo=timezone.utc), ws)
+    a = compute_tick_id(datetime(2026, 11, 2, 3, 7, tzinfo=timezone.utc), ws, dry_run=True)
+    b = compute_tick_id(datetime(2026, 11, 2, 3, 29, 59, tzinfo=timezone.utc), ws, dry_run=True)
+    c = compute_tick_id(datetime(2026, 11, 2, 3, 30, tzinfo=timezone.utc), ws, dry_run=True)
     assert a == b != c and len(a) == 64
-    assert compute_tick_id(T0, "ws-2") != a
+    assert compute_tick_id(T0, "ws-2", dry_run=True) != a
+    # the mode is part of the key: a dry run and an applying run of the same window are two ticks
+    assert compute_tick_id(datetime(2026, 11, 2, 3, 7, tzinfo=timezone.utc), ws, dry_run=False) != a
 
 
 def test_wake_events_consumed_before_tick_row():
@@ -204,7 +601,7 @@ def test_cadence_change_marked_requires_schedule_body_and_not_executed():
     acts = plan_actions(_ctx(io), "normal", tiers.default_policy_rows(), io)
     sched = [a for a in acts if a.kind == "job_update_schedule"]
     assert len(sched) == 1 and sched[0].target == "j1"
-    assert sched[0].params == {"cron": "0 * * * *", "enabled": True, "sla_protected": False, "requires_schedule_body": True}
+    assert sched[0].params == {"cron": "0 * * * *", "enabled": True, "sla_protected": False, "requires_schedule_body": True, "job_name": "bronze_orders"}
     report = run(io, FakeStore())
     assert any("schedule body unknown" in n for n in report.notes)
     assert io.mutations("update_job") == []
@@ -581,7 +978,7 @@ def test_pending_signature_does_not_feed_loop_guard_streak():
     io, kv = FakeIO(), MemoryKV()
     a = _quarantined_action(io)
     pending = [("ap-0", a.signature, _action_json(a), T0, T0 + timedelta(hours=24), None)]
-    run(io, ApprovalStore(budget_rows=[ROW_LOW], pending_rows=pending), kv)
+    run(io, ApprovalStore(budget_rows=[ROW_LOW], pending_rows=pending), kv, dry_run=False)   # a dry run counts nothing at all
     assert a.signature not in kv.data.get("sig_streak", {})
 
 

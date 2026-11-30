@@ -1,5 +1,9 @@
 """Run one actuator tick. Default is dry-run (no mutating control-plane calls; ledger rows are still
-written through the kernel and carry dry_run=true). --apply disables dry-run.
+written through the kernel and carry dry_run=true). --apply disables dry-run. A dry run and a run with --apply are
+separate ticks, each recorded at most once per half-hour window: --apply can follow a dry run at once, and a dry run
+does not count toward the loop guard. Two runs in one clock half hour are one budget check for the tier: the first
+counts the reading and the second takes the tier the first decided, so --apply acts at the tier a dry run in the same
+half hour showed (a run that reads the budget ledger is still counted after one that could not).
 
   python scripts/run_tick.py                 # dry-run, prints the TickReport as JSON
   python scripts/run_tick.py --apply         # live actions
@@ -9,6 +13,10 @@ written through the kernel and carry dry_run=true). --apply disables dry-run.
                                              # the silently wrong ones from this session's kernel (useful on instances where
                                              # the scheduled run's principal lacks Generative AI permissions; see README,
                                              # 'Identity of a scheduled run'); watch list = jobs/watched_merges.json
+  python scripts/run_tick.py --resume        # let a paused actuator leave `paused`: a recovered budget alone does not.
+                                             # The tier changes on the first tick where the budget has given the same
+                                             # reading, other than spent, on two checks in a row (one check per half
+                                             # hour); until then the approval is kept in the state file
 """
 from __future__ import annotations
 
@@ -103,6 +111,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--now", default=None, help="ISO timestamp to use as the tick clock (testing)")
     p.add_argument("--draft", action="store_true", help="run the drafting pass through this session's kernel (see module docstring)")
     p.add_argument("--watch-file", default=str(ROOT / "jobs" / "watched_merges.json"), help="watch list for --draft")
+    p.add_argument("--resume", action="store_true",
+                   help="approve leaving the paused tier (kept in the state file until the budget allows the change)")
     p.add_argument("--state-file", default=None,
                    help="kv state JSON (default: $NS_STATE_DIR or ~/.nightshift/kv_<ws>.json; --no-store uses memory)")
     add_env_args(p)
@@ -115,10 +125,13 @@ def main(argv: list[str] | None = None) -> int:
     now = datetime.fromisoformat(args.now) if args.now else datetime.now(timezone.utc)
     if now.tzinfo is None:
         now = now.replace(tzinfo=timezone.utc)
+    now = now.astimezone(timezone.utc)   # one key per half hour, whatever UTC offset --now was written in
     if args.offline and args.apply:
         raise SystemExit("--offline and --apply are mutually exclusive")
     if args.offline:
         args.no_store = True
+    if args.resume and args.no_store and not args.state_file:
+        raise SystemExit("--resume acts on the actuator's state file: not with --offline or --no-store unless --state-file names it")
     io = _OfflineIO(env) if args.offline else AidpIO(env, dry_run=not args.apply)
     store = _MemoryStore() if args.no_store else io
     kv_store = FileKV(args.state_file) if args.state_file else (MemoryKV() if args.no_store else default_kv_store(env))
@@ -128,7 +141,8 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit("--draft needs the kernel: not with --offline or --no-store")
         watched = json.loads(Path(args.watch_file).read_text(encoding="utf-8"))
     try:
-        report = tick(io, store, now=now, dry_run=not args.apply, kv_store=kv_store, draft=args.draft, watched=watched)
+        report = tick(io, store, now=now, dry_run=not args.apply, kv_store=kv_store, draft=args.draft, watched=watched,
+                      resume=args.resume)
     finally:
         io.close()
     out = report.to_dict()

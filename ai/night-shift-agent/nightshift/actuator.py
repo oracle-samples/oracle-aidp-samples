@@ -17,9 +17,13 @@ Runs OUTSIDE the cluster. ``io`` is an ``AidpIO`` (or a fake); ``store`` is anyt
 Sibling modules (tiers, gate, ledger) are imported lazily inside functions.
 
 kv persistence: the ledger has no kv table, so the small per-workspace state the tier ladder and the
-loop guard need (pending_tier, exhausted_ticks, sig_streak, last_known_budget, prev_tier) lives in a
-``KVStore`` (default: a JSON file under ``NS_STATE_DIR`` or ``~/.nightshift``). The tick row in the
-ledger stays the idempotent replay key.
+loop guard need (pending_tier, exhausted_ticks, sig_streak, last_known_budget, prev_tier, resume_approved, tier_window)
+lives in a ``KVStore`` (default: a JSON file under ``NS_STATE_DIR`` or ``~/.nightshift``). The tick row in the
+ledger stays the idempotent replay key, one per half hour and per mode (``compute_tick_id``): a dry run does not take
+the window from a run that applies, and it does not count toward the loop guard either. The two ticks of one half hour
+are one budget check for the tier ladder: the first counts the reading and the second takes the tier it decided
+(``tier_window`` names the half hour last counted, ``tier_window_source`` where that reading came from), so a run that
+applies acts at the tier its preview showed. A run that reads the ledger is counted after one that could not.
 """
 from __future__ import annotations
 
@@ -41,6 +45,10 @@ logger = logging.getLogger(__name__)
 
 LOOP_GUARD_TICKS = 3
 TICK_WINDOW_MINUTES = 30
+KV_TIER_WINDOW = "tier_window"                  # the half hour whose budget reading the tier ladder last counted
+KV_TIER_WINDOW_SOURCE = "tier_window_source"    # where that reading came from (TickContext.budget_source)
+_SOURCE_RANK = {"unknown": 0, "cached": 1, "ledger": 2}   # a reading from a better source is counted after a worse one
+_SOURCE_WORDS = {"unknown": "a budget with no value", "cached": "a cached budget", "ledger": "a ledger reading"}
 PIPELINE_CLASSES = ("bronze", "silver", "gold", "optimize")
 _FAILED_STATES = {"FAILED", "ERROR", "TIMED_OUT", "TIMEOUT", "CANCELED", "CANCELLED", "INTERNAL_ERROR"}
 _RUNNING_STATES = {"RUNNING", "ACTIVE", "IN_PROGRESS", "PENDING", "QUEUED", "STARTING"}
@@ -122,9 +130,17 @@ def default_kv_store(env: Env) -> FileKV:
 
 
 # --------------------------------------------------------------------------- helpers
-def compute_tick_id(now: datetime, workspace: str) -> str:
-    floored = now.replace(minute=(now.minute // TICK_WINDOW_MINUTES) * TICK_WINDOW_MINUTES, second=0, microsecond=0)
-    return hashlib.sha256(f"{floored.isoformat()}|{workspace}".encode("utf-8")).hexdigest()
+def compute_tick_id(now: datetime, workspace: str, *, dry_run: bool) -> str:
+    """The idempotent window key: one tick per half hour, per workspace and per mode. A dry run and a run that applies
+    are two ticks, so a preview does not take the window from the run that applies what it showed; a second run in the
+    same mode finds its own tick recorded and does nothing."""
+    mode = "dry_run" if dry_run else "apply"
+    return hashlib.sha256(f"{_window_start(now).isoformat()}|{workspace}|{mode}".encode("utf-8")).hexdigest()
+
+
+def _window_start(now: datetime) -> datetime:
+    """The start of the half hour ``now`` falls in."""
+    return now.replace(minute=(now.minute // TICK_WINDOW_MINUTES) * TICK_WINDOW_MINUTES, second=0, microsecond=0)
 
 
 def _env_of(io: Any) -> Env:
@@ -384,12 +400,13 @@ def plan_actions(ctx: TickContext, tier: str, policy_rows: list[dict], io: Any) 
         enabled = pol.get("enabled", True)
         if enabled and pol.get("cron") and pol["cron"] != current_cron:
             actions.append(Action("job_update_schedule", key,
-                                  {"cron": pol["cron"], "enabled": True, "sla_protected": sla, "requires_schedule_body": True},
+                                  {"cron": pol["cron"], "enabled": True, "sla_protected": sla, "requires_schedule_body": True,
+                                   "job_name": name},
                                   previous_value={"schedule": j.get("schedule")}, reversible=True))
         if not enabled and tier == "paused" and not budget_unknown:
             actions.append(Action("job_disable", key,
                                   {"enabled": False, "sla_protected": sla, "reason": "tier paused",
-                                   "requires_schedule_body": True},
+                                   "requires_schedule_body": True, "job_name": name},
                                   previous_value={"schedule": j.get("schedule")}, reversible=True))
     return actions
 
@@ -450,7 +467,7 @@ def ledger_mod():
 
 def heartbeat_kernel_code(work: list[dict], sources: dict[str, str] | None = None, job_name: str = "nightshift_actuator",
                           reuse_hours: int = 24, attempts: int = 1, budget_s: int = DRAFT_PASS_TIMEOUT_S,
-                          ops: str | None = None) -> str:
+                          ops: str | None = None, tier: str | None = None) -> str:
     """The cell the actuator runs in the kernel: the heartbeat, in draft-only mode on the pass's watch list, reusing a
     verdict the scheduled job produced inside `reuse_hours`. Same code path as the job, same gate. The heartbeat
     source, the package modules and the watch list all travel inside the cell; the kernel writes them to a private
@@ -458,12 +475,17 @@ def heartbeat_kernel_code(work: list[dict], sources: dict[str, str] | None = Non
 
     The kernel has its own environment, so the settings that decide where the heartbeat writes and whose approvals it
     drains travel with the cell too: `ops` (the ledger this tick used) and the actuator's KERNEL_FORWARDED_ENV. A
-    setting the actuator does not have is left as the kernel has it."""
+    setting the actuator does not have is left as the kernel has it.
+
+    `tier` is the actuator's own tier. The heartbeat keeps no state and would otherwise take its tier from one budget
+    reading, so a pass launched while the actuator is `critical` or `paused` would draft. NS_TIER is always set,
+    because the kernel keeps its environment from one cell to the next: empty means the heartbeat reads the budget."""
     sources = bundle_sources() if sources is None else sources
     if "nightshift_heartbeat.py" not in sources:
         raise ValueError("the source bundle has no heartbeat")
     knobs = {"NS_FORCE_TICK": "1", "NS_DRAFT_ONLY": "1", "NS_REUSE_VERDICT_H": str(reuse_hours),
              "NS_DRAFT_ATTEMPTS": str(attempts), "NS_JOB_NAME": job_name, "NS_TASK_BUDGET_S": str(budget_s),
+             "NS_TIER": tier or "",
              **({"NS_OPS": ops} if ops else {}),
              **{name: os.environ[name] for name in KERNEL_FORWARDED_ENV if os.environ.get(name)}}
     return (
@@ -515,10 +537,11 @@ def parse_heartbeat_output(result: Any) -> tuple[dict | None, list[dict]]:
 
 
 def run_draft_pass(io: Any, store: Any, ops: str, watched: list[dict], now: datetime, notes: list[str],
-                   timeout_s: int = DRAFT_PASS_TIMEOUT_S) -> dict[str, Any]:
+                   timeout_s: int = DRAFT_PASS_TIMEOUT_S, tier: str | None = None) -> dict[str, Any]:
     """Grade what is ungraded and draft what is silently wrong, by running the heartbeat in the actuator's kernel
     session (the session that can call ai_generate). Returns a small report; details go to notes. The heartbeat gets
-    a budget 300 s below the client deadline so it stops starting replays and writes its own tick row in time."""
+    a budget 300 s below the client deadline so it stops starting replays and writes its own tick row in time, and it
+    runs at `tier`, the actuator's (None: it reads the budget itself)."""
     work, sel_notes = select_draft_work(store, ops, watched, now)
     notes.extend(sel_notes)
     report: dict[str, Any] = {"entries": len(work), "tables": [w["table"] for w in work]}
@@ -527,7 +550,8 @@ def run_draft_pass(io: Any, store: Any, ops: str, watched: list[dict], now: date
     sources = bundle_sources()
     report["sources"] = len(sources)
     t0 = time.time()
-    result = io.run_code(heartbeat_kernel_code(work, sources, budget_s=max(600, timeout_s - 300), ops=ops), timeout=timeout_s)
+    result = io.run_code(heartbeat_kernel_code(work, sources, budget_s=max(600, timeout_s - 300), ops=ops, tier=tier),
+                         timeout=timeout_s)
     summary, events = parse_heartbeat_output(result)
     report["seconds"] = round(time.time() - t0, 1)
     report["events"] = [e.get("event") for e in events]
@@ -565,7 +589,8 @@ def run_draft_pass(io: Any, store: Any, ops: str, watched: list[dict], now: date
 
 def tick(io: Any, store: Any, now: datetime | None = None, dry_run: bool = True,
          rules: list[Rule] | None = None, policy_rows: list[dict] | None = None,
-         kv_store: KVStore | None = None, draft: bool = False, watched: list[dict] | None = None) -> TickReport:
+         kv_store: KVStore | None = None, draft: bool = False, watched: list[dict] | None = None,
+         resume: bool = False) -> TickReport:
     from . import gate, ledger, tiers
 
     now = now or datetime.now(timezone.utc)
@@ -574,36 +599,67 @@ def tick(io: Any, store: Any, now: datetime | None = None, dry_run: bool = True,
     if hasattr(io, "dry_run"):
         io.dry_run = dry_run
     kv_store = kv_store or default_kv_store(env)
-    tick_id = compute_tick_id(now, env.workspace_id)
+    tick_id = compute_tick_id(now, env.workspace_id, dry_run=dry_run)
     notes: list[str] = []
+    if resume:
+        # before the replay check: an approval given in a window that already ticked is kept for the next tick
+        _approve_resume(kv_store, store, ops, notes)
 
-    # idempotent replay: a recorded tick_id means this 30-minute window already ran
+    # idempotent replay: a recorded tick_id means this 30-minute window already ran in this mode (a dry run and an
+    # applying run each have their own key)
+    recorded = f"replay: {'dry-run' if dry_run else 'applying'} tick already recorded for this window"
     try:
         if store.run_sql(f"SELECT tick_id FROM {ops}.ticks WHERE tick_id = '{tick_id}'"):
             if draft:
-                # the pass does not depend on the window key (the heartbeat it launches salts its own tick id)
-                notes.append("replay: tick already recorded for this window; drafting pass only")
+                # the pass does not depend on the window key (the heartbeat it launches salts its own tick id); it
+                # runs at the tier the actuator's last tick ended with
+                notes.append(f"{recorded}; drafting pass only")
                 return TickReport(tick_id, "unchanged", None, dry_run=dry_run, notes=notes,
-                                  draft=_safe_draft_pass(io, store, ops, watched or [], now, notes))
+                                  draft=_safe_draft_pass(io, store, ops, watched or [], now, notes,
+                                                         tier=_previous_tier(kv_store.load(), store, ops)))
             return TickReport(tick_id, "unchanged", None, dry_run=dry_run,
-                              notes=["replay: tick already recorded for this window; nothing done"])
+                              notes=[*notes, f"{recorded}; nothing done"])
     except Exception as e:  # noqa: BLE001
         notes.append(f"replay check failed ({type(e).__name__}); continuing")
 
     # 2. context (one budget read) + 3. tier with kv persistence
     kv = kv_store.load()
-    prev_tier = kv.get("prev_tier")
-    if prev_tier is None:
-        try:
-            rows = store.run_sql(f"SELECT compute_tier FROM {ops}.ticks ORDER BY started_at DESC LIMIT 1")
-            prev_tier = _row_get(rows[0], 0, "compute_tier") if rows else None
-        except Exception:  # noqa: BLE001
-            prev_tier = None
+    prev_tier = _previous_tier(kv, store, ops)
     ctx = build_context(io, store, now, kv=kv, notes=notes)
-    tier, kv_updates = tiers.compute_tier(ctx, prev_tier, ctx.kv)
-    ctx.kv.update(kv_updates or {})
+    window = _window_start(now).isoformat()
+    counted = kv.get(KV_TIER_WINDOW) == window and bool(kv.get("prev_tier"))
+    counted_source = kv.get(KV_TIER_WINDOW_SOURCE, "ledger")
+    if counted and _SOURCE_RANK.get(ctx.budget_source, 0) <= _SOURCE_RANK.get(counted_source, 0):
+        # one budget check per half hour: an earlier run (the other mode, or one that records no tick) counted this
+        # half hour's reading, so this run takes the tier that run decided and moves no counter. The two-check rules
+        # then span two half hours whatever the modes, and a run that applies acts at the tier its preview showed.
+        tier = prev_tier
+        took = f"tier: this half hour's budget check is already counted; this run takes the tier it decided ({tier})"
+        if tier == "paused":
+            # an approval is not a budget reading: when the counted check had the budget recovered for long enough
+            # and only the approval was missing, it is used now
+            released, lock_updates = tiers.release_resume_lock(ctx.kv)
+            if released:
+                tier = released
+                ctx.kv.update(lock_updates)
+                took = ("tier: this half hour's budget check is already counted and it allowed leaving paused; "
+                        "the approved resume is used")
+            else:
+                took = f"{took}; {_resume_lock_note(ctx.kv)}"
+        notes.append(took)
+    else:
+        if counted:
+            notes.append(f"tier: an earlier run this half hour counted {_SOURCE_WORDS.get(counted_source, counted_source)}; "
+                         "this run's reading is counted after it")
+        tier, kv_updates = tiers.compute_tier(ctx, prev_tier, ctx.kv)
+        ctx.kv.update(kv_updates or {})
+        ctx.kv[KV_TIER_WINDOW], ctx.kv[KV_TIER_WINDOW_SOURCE] = window, ctx.budget_source
+        if prev_tier != "paused" and kv.get(tiers.KV_RESUME_APPROVED):
+            notes.append("resume: an approval kept from an earlier pause is dropped (the actuator was not paused before this run)")
+        if prev_tier == "paused" and tier == "paused":
+            notes.append(_still_paused_note(ctx.kv, ctx.budget_source))
     if ctx.budget_source == "unknown" and tier == "paused":
-        notes.append("tier: budget unknown while paused; resume lock holds, no disable actions are planned")
+        notes.append("tier: budget unknown while paused; no disable actions are planned")
     llm_tier = tiers.raw_tier(ctx.llm_remaining_pct, None, ctx.budget_source)
     ctx.kv["tier"] = tier
     if prev_tier and prev_tier != tier:
@@ -795,16 +851,19 @@ def tick(io: Any, store: Any, now: datetime | None = None, dry_run: bool = True,
         else:
             candidates.append(a)
 
-    # loop guard: same signature three ticks in a row -> stop re-applying
+    # loop guard: the same signature planned by three applying ticks in a row -> stop re-applying. The count is of
+    # applying ticks that planned it, whatever the gate then decided. A dry run reads the count, so it shows what a
+    # run with --apply would do, and leaves it as it is, because a preview is not an attempt
     streak: dict[str, int] = {k: int(v) for k, v in (ctx.kv.get("sig_streak") or {}).items()}
     gated: list[Action] = []
     for a in candidates:
         if streak.get(a.signature, 0) >= LOOP_GUARD_TICKS - 1:
-            notes.append(f"loop guard: {a.kind} on {a.target} planned {LOOP_GUARD_TICKS} ticks in a row; "
-                         f"not re-applied, incident recommended (sig {a.signature[:12]})")
+            notes.append(f"loop guard: {a.kind} on {a.target} was planned by the last {LOOP_GUARD_TICKS - 1} applying "
+                         f"ticks and is still planned; not re-applied, incident recommended (sig {a.signature[:12]})")
             continue
         gated.append(a)
-    ctx.kv["sig_streak"] = {a.signature: streak.get(a.signature, 0) + 1 for a in candidates}
+    if not dry_run:
+        ctx.kv["sig_streak"] = {a.signature: streak.get(a.signature, 0) + 1 for a in candidates}
     actions.extend(gated)
 
     # 5. gate the planned actions: execute only allow; approvals for quarantine
@@ -860,14 +919,91 @@ def tick(io: Any, store: Any, now: datetime | None = None, dry_run: bool = True,
     # 8. drafting pass (run_tick --draft), after the tick row: grade ungraded watched statements and draft the silently
     #    wrong ones from this session's kernel, which can call ai_generate; the approvals drained above count as live
     #    drafts, and nothing in this tick waits on the pass (it can run for most of an hour)
-    draft_report = _safe_draft_pass(io, store, ops, watched or [], now, notes) if draft else None
+    #    A run that stopped its own cluster leaves the pass out: the stop was the tier's call (the budget is spent),
+    #    and the pass would start on the cluster this run just stopped
+    draft_report = None
+    if draft and _stopped_own_cluster(executed, env.cluster_id, dry_run):
+        why = f"this run stopped cluster {env.cluster_id}, which the pass runs on"
+        notes.append(f"draft pass skipped: {why}")
+        draft_report = {"entries": 0, "tables": [], "skipped": why}
+    elif draft:
+        draft_report = _safe_draft_pass(io, store, ops, watched or [], now, notes, tier=tier)
     return TickReport(tick_id, tier, prev_tier, actions, decisions, approvals, wake_consumed, dry_run, notes, outcomes,
                       approvals_executed=approvals_executed, draft=draft_report)
 
 
-def _safe_draft_pass(io: Any, store: Any, ops: str, watched: list[dict], now: datetime, notes: list[str]) -> dict[str, Any]:
+def _stopped_own_cluster(executed: list[Action], cluster_id: str, dry_run: bool) -> bool:
+    """Whether this tick carried out a stop of the cluster its drafting pass runs on (planned, or drained from an
+    approval). A dry run carries nothing out."""
+    return not dry_run and any(a.kind == "cluster_stop" and a.target == cluster_id for a in executed)
+
+
+def _previous_tier(kv: dict[str, Any], store: Any, ops: str) -> str | None:
+    """The tier the last tick ended with: the actuator's state when it has one, else the newest tick row (which may
+    be the scheduled job's). None when there is neither, or the row cannot be read."""
+    prev_tier = kv.get("prev_tier")
+    if prev_tier is None:
+        try:
+            rows = store.run_sql(f"SELECT compute_tier FROM {ops}.ticks ORDER BY started_at DESC LIMIT 1")
+            prev_tier = _row_get(rows[0], 0, "compute_tier") if rows else None
+        except Exception:  # noqa: BLE001
+            prev_tier = None
+    return prev_tier
+
+
+def _approve_resume(kv_store: KVStore, store: Any, ops: str, notes: list[str]) -> None:
+    """``run_tick.py --resume``: the person running the actuator lets it leave ``paused``. The approval goes into the
+    actuator's state, where ``tiers.compute_tier`` reads it and clears it on the tick the tier leaves ``paused``; until
+    then it is kept. Nothing is stored for an actuator that is not paused: an approval kept from then would let it
+    leave a later pause with nobody asked."""
+    from . import tiers
+
+    kv = kv_store.load()
+    prev_tier = _previous_tier(kv, store, ops)
+    if prev_tier is None:
+        notes.append("resume: no tier is recorded for this actuator (no state and no readable tick row); nothing to resume")
+        return
+    if prev_tier != "paused":
+        notes.append(f"resume: the actuator was not paused before this run (last tier: {prev_tier}); nothing to resume")
+        return
+    kv_store.save({**kv, tiers.KV_RESUME_APPROVED: True})
+    notes.append("resume: approved; kept in the state until the tier can leave paused")
+
+
+def _resume_lock_note(kv: dict[str, Any]) -> str:
+    """What a paused actuator still needs from a person: nothing when a resume is approved, else ``--resume``."""
+    from . import tiers
+
+    if kv.get(tiers.KV_RESUME_APPROVED):
+        return "resume is approved and is used on the first tick where the tier can change"
+    return "the resume lock holds until a person runs `python scripts/run_tick.py --resume`"
+
+
+def _still_paused_note(kv: dict[str, Any], budget_source: str) -> str:
+    """Why a tick that counted this half hour's check started ``paused`` and ends ``paused``, and what ends it, read
+    from the state ``tiers.compute_tier`` left: no pending tier means the budget still reads spent; otherwise the
+    pending tier is what the budget reads and the count is the checks in a row it has read so. The note says when the
+    reading is the cached one, and when there is none (an unknown budget counts as ``low_compute``, which is a reading
+    the tier can change on)."""
+    from . import tiers
+
+    pending, ticks = kv.get(tiers.KV_PENDING_TIER), int(kv.get(tiers.KV_PENDING_TICKS) or 0)
+    needed = int(tiers.DEFAULT_THRESHOLDS["hysteresis_ticks"])
+    which = "the cached budget" if budget_source == "cached" else "the budget"
+    run_of = f"for {ticks} check{'' if ticks == 1 else 's'} in a row ({needed} needed for a tier change)"
+    if pending is None:
+        budget = f"{which} still reads spent"
+    elif budget_source == "unknown":
+        budget = f"the budget is unknown, which counts as {pending}, {run_of}"
+    else:
+        budget = f"{which} has read {pending} {run_of}"
+    return f"tier: still paused; {budget}; {_resume_lock_note(kv)}"
+
+
+def _safe_draft_pass(io: Any, store: Any, ops: str, watched: list[dict], now: datetime, notes: list[str],
+                     tier: str | None = None) -> dict[str, Any]:
     try:
-        return run_draft_pass(io, store, ops, watched, now, notes)
+        return run_draft_pass(io, store, ops, watched, now, notes, tier=tier)
     except Exception as e:  # noqa: BLE001  (drafting is best effort; the tick is already recorded)
         notes.append(f"draft pass failed: {type(e).__name__}: {e}; the kernel session is left open in case the heartbeat is still running")
         try:

@@ -174,7 +174,7 @@ def _run_heartbeat(monkeypatch, capsys, spark, watched: Path, **env):
     monkeypatch.setattr("nightshift.watch.parse_tree", parse_tree)
     for k, v in {"NS_PKG": str(ROOT), "NS_OPS": OPS, "NS_WATCHED": str(watched), "NS_DRAFT_ONLY": "1", **env}.items():
         monkeypatch.setenv(k, v)
-    for k in ("NS_FORCE_TICK", "NS_SBX", "NS_REUSE_VERDICT_H", "NS_DRAFT_ATTEMPTS", "NS_TASK_BUDGET_S", "NS_JOB_NAME"):
+    for k in ("NS_FORCE_TICK", "NS_SBX", "NS_REUSE_VERDICT_H", "NS_DRAFT_ATTEMPTS", "NS_TASK_BUDGET_S", "NS_JOB_NAME", "NS_TIER"):
         if k not in env:
             monkeypatch.delenv(k, raising=False)
     src = (ROOT / "jobs" / "nightshift_heartbeat.py").read_text(encoding="utf-8")
@@ -387,6 +387,106 @@ def test_a_one_row_table_is_not_drafted_for(ledger_db, tmp_path, monkeypatch, ca
     assert spark.events == [] and "no draft can be proven" in summary["replay_verdicts"][0]["drafting"]["skipped"]
 
 
+def test_a_table_with_a_column_a_correction_cannot_change_is_not_drafted_for(ledger_db, tmp_path, monkeypatch, capsys):
+    """Every verdict on a table with an array column is insufficient_coverage, a draft's included, so no draft there can
+    open an approval. Asking would spend a model call, a replay and the daily cap on it, every day."""
+    monkeypatch.setitem(globals(), "COLS", [*COLS, ("tags", "array<string>")])
+    a = _entry(SILVER, BRONZE)
+    _seed_verdict(ledger_db, a["statement"])
+    spark = FakeSpark(ledger_db)
+    summary, _ = _run_heartbeat(monkeypatch, capsys, spark, _watch(tmp_path, [a]))
+    assert spark.events == [] and _drafts(ledger_db) == []
+    skipped = summary["replay_verdicts"][0]["drafting"]["skipped"]
+    assert "a correction cannot change tags" in skipped and "no draft can be proven" in skipped
+
+
+def _prompts(spark):
+    return [q for q in spark.statements if q.startswith("SELECT ai_generate(")]
+
+
+def test_a_wide_table_is_drafted_for_with_the_whole_statement_in_the_prompt(ledger_db, tmp_path, monkeypatch, capsys):
+    """200 more columns than the prompt has room for. The model is still given the statement it must repair and the
+    final instruction; the column list is what is shortened."""
+    wide = [*COLS, *[(f"measurement_value_{i:03d}", "decimal(18,4)") for i in range(200)]]
+    monkeypatch.setitem(globals(), "COLS", wide)
+    a = _entry(SILVER, BRONZE)
+    _seed_verdict(ledger_db, a["statement"])
+    spark = FakeSpark(ledger_db)
+    _run_heartbeat(monkeypatch, capsys, spark, _watch(tmp_path, [a]))
+    (prompt,) = _prompts(spark)
+    assert f"<sql>\n{a['statement']}\n</sql>" in prompt and "Answer with the corrected MERGE statement only." in prompt
+    assert "order_id int" in prompt and "updated_at timestamp" in prompt and "more columns not listed)" in prompt
+
+
+LONG_LIST = INSERT_ONLY.replace("s.amount", "s.amount" + " + 0" * 1500)       # a 6,000-character INSERT list
+MARKED_REPLY = ("MERGE INTO {t} t USING {s} s ON t.order_id = s.order_id WHEN MATCHED AND s.updated_at > t.updated_at THEN "
+                "UPDATE SET * WHEN NOT MATCHED THEN INSERT [[INSERT_LIST_1]]")
+
+
+def _draft_rows(con):
+    return con.execute(f"SELECT validation, draft_sql FROM {OPS}.repair_drafts WHERE validation <> 'claim' ORDER BY created_at").fetchall()
+
+
+def test_a_statement_too_long_for_the_prompt_is_sent_with_markers_and_its_draft_gets_the_lists_back(ledger_db, tmp_path, monkeypatch, capsys):
+    """The statement does not fit even with no column listed. Its long INSERT list is shown as a marker; the model keeps
+    the marker, and the draft that is validated, replayed and offered for approval has the list back in it."""
+    a = _entry(SILVER, BRONZE, statement=LONG_LIST)
+    _seed_verdict(ledger_db, a["statement"])
+    spark = FakeSpark(ledger_db, reply=MARKED_REPLY)
+    _run_heartbeat(monkeypatch, capsys, spark, _watch(tmp_path, [a]))
+    (prompt,) = _prompts(spark)
+    assert "THEN INSERT [[INSERT_LIST_1]]\n</sql>" in prompt and " + 0 + 0" not in prompt
+    assert "[[INSERT_LIST_1]] stands for the whole \"(columns) VALUES (values)\" after INSERT" in prompt
+    ((validation, draft_sql),) = _draft_rows(ledger_db)
+    inserted = a["statement"].split("THEN INSERT ", 1)[1]
+    assert validation == "accepted" and "[[" not in draft_sql
+    assert draft_sql == MARKED_REPLY.format(t=SILVER, s=BRONZE).replace("[[INSERT_LIST_1]]", inserted)
+    assert [e[0] for e in spark.events] == ["model", "replay"] and len(_approvals(ledger_db)) == 1
+
+
+def test_a_reply_with_a_marker_the_prompt_did_not_give_is_rejected_and_not_replayed(ledger_db, tmp_path, monkeypatch, capsys):
+    a = _entry(SILVER, BRONZE, statement=LONG_LIST)
+    _seed_verdict(ledger_db, a["statement"])
+    spark = FakeSpark(ledger_db, reply=MARKED_REPLY.replace("[[INSERT_LIST_1]]", "[[INSERT_LIST_2]]"))
+    summary, _ = _run_heartbeat(monkeypatch, capsys, spark, _watch(tmp_path, [a]), NS_DRAFT_ATTEMPTS="1")
+    ((validation, draft_sql),) = _draft_rows(ledger_db)
+    assert validation.startswith("rejected: ") and "[[INSERT_LIST_2]]" in validation and "[[INSERT_LIST_2]]" in draft_sql
+    assert [e[0] for e in spark.events] == ["model"] and _approvals(ledger_db) == []
+    assert summary["replay_verdicts"][0]["drafting"]["attempts"][0]["validation"] == validation
+
+
+def test_a_statement_whose_prompt_only_just_fits_is_sent_whole_as_before(ledger_db, tmp_path, monkeypatch, capsys):
+    """Four columns, and a statement that fills the prompt to the last character with the first attempt's wording. It
+    was sent whole before; it is not refused because a longer wording would not fit, and it gets no marker."""
+    diffs = {"baseline": 0, "run_twice": 0, **{h: 0 for h in R.DELIVERY_HAZARDS}, "revision": 220}
+
+    def prompt_for(statement):
+        return D.build_prompt(statement, SILVER, BRONZE, ["order_id"], "updated_at", COLS, ["revision"], diffs, 0)
+
+    base = INSERT_ONLY.format(t=SILVER, s=BRONZE)
+    padded = base.replace("s.amount", "s.amount" + " " * (D.PROMPT_MAX_CHARS - len(prompt_for(base))))
+    assert len(prompt_for(padded)) == D.PROMPT_MAX_CHARS
+    a = _entry(SILVER, BRONZE, statement=padded.replace(SILVER, "{t}").replace(BRONZE, "{s}"))
+    _seed_verdict(ledger_db, a["statement"])
+    spark = FakeSpark(ledger_db)
+    summary, _ = _run_heartbeat(monkeypatch, capsys, spark, _watch(tmp_path, [a]), NS_DRAFT_ATTEMPTS="1")
+    attempt = summary["replay_verdicts"][0]["drafting"]["attempts"][0]
+    assert _prompts(spark) == [D.ai_generate_sql(attempt["model"], prompt_for(padded))] and "markers" not in attempt
+
+
+def test_a_statement_too_long_even_with_markers_is_not_sent_to_the_model(ledger_db, tmp_path, monkeypatch, capsys):
+    """Here the length is in the ON condition, which no marker stands for. A cut statement is not a question the model
+    can answer: nothing is asked, no lease is taken, and the summary says why."""
+    long_on = INSERT_ONLY.replace("ON t.order_id = s.order_id", "ON t.order_id = s.order_id" + " AND s.order_id = s.order_id" * 250)
+    a = _entry(SILVER, BRONZE, statement=long_on)
+    _seed_verdict(ledger_db, a["statement"])
+    spark = FakeSpark(ledger_db)
+    summary, _ = _run_heartbeat(monkeypatch, capsys, spark, _watch(tmp_path, [a]))
+    assert spark.events == [] and _drafts(ledger_db) == [] and _leases(ledger_db) == []
+    skipped = summary["replay_verdicts"][0]["drafting"]["skipped"]
+    assert "the drafting prompt cannot hold this statement" in skipped and "the limit is 6000" in skipped
+
+
 def test_no_draft_is_asked_for_when_its_replay_would_not_fit_after_the_queued_ones(ledger_db, tmp_path, monkeypatch, capsys):
     """Three silently-wrong statements whose replays take 400 s each, a task of 1100 s. Two drafts fit; the third is
     not asked for (a reply that cannot be replayed is a model call spent for nothing), and both that were asked are replayed."""
@@ -566,6 +666,27 @@ def test_an_ordering_column_in_the_key_is_rejected_before_any_replay_or_model_ca
     assert summary["replay_verdicts"][0]["verdict"] == "silent_wrong"
 
 
+def test_the_ledger_is_never_watched_also_when_ns_ops_names_no_catalog(ledger_db, tmp_path, monkeypatch, capsys):
+    """NS_OPS here is `nightshift_ops`, the schema alone: the ledger is default.nightshift_ops. A watched table is always
+    written catalog.schema.table, so the job has to compare it with the ledger under its catalog."""
+    a = _entry(f"default.{OPS}.approvals", BRONZE)
+    spark = FakeSpark(ledger_db)
+    summary, _ = _run_heartbeat(monkeypatch, capsys, spark, _watch(tmp_path, [a]))
+    v = summary["replay_verdicts"][0]
+    assert v["verdict"] == "rejected" and "own ledger and sandbox schemas are never watched" in v["error"]
+    assert spark.events == []
+
+
+@pytest.mark.parametrize("bad", ["a.b.c", "lake.night ops", "night_ops\n"])
+def test_a_ledger_name_the_configuration_refuses_stops_the_job_before_it_reads_or_spends_anything(ledger_db, tmp_path, monkeypatch, capsys, bad):
+    """The job and the gate read the same NS_OPS. A value the gate's configuration refuses would otherwise fail every
+    gate check, after the model calls and the replays of the run were already spent."""
+    spark = FakeSpark(ledger_db)
+    with pytest.raises(ValueError, match="NS_OPS must be"):
+        _run_heartbeat(monkeypatch, capsys, spark, _watch(tmp_path, [_entry(SILVER, BRONZE)]), NS_OPS=bad)
+    assert spark.statements == []
+
+
 def test_a_table_with_a_column_a_correction_cannot_change_is_insufficient_coverage_by_name(ledger_db, tmp_path, monkeypatch, capsys):
     """An array column is passed through the corrections unchanged, so an UPDATE that forgets it would look right. The
     plan reports a zero count under the column's name; the verdict is not replay_safe and the ledger row says why."""
@@ -578,3 +699,111 @@ def test_a_table_with_a_column_a_correction_cannot_change_is_insufficient_covera
     assert any("0 AS `revision:tags`" in q for q in spark.statements)
     row = ledger_db.execute(f"SELECT verdict, error FROM {OPS}.replay_verdicts").fetchone()
     assert row[0] == "insufficient_coverage" and "a correction cannot change tags" in row[1] and "no row exercised" not in row[1]
+
+
+# ---------------------------------------------------------------- the job's tier: this tick's budget reading, no memory
+
+DAILY_BUDGET_EST = 20.0   # the job's allowance per day of the month so far (jobs/nightshift_heartbeat.py)
+
+
+def _seed_budget(con, remaining_pct):
+    """One budget row that leaves ``remaining_pct`` of the month's allowance, as the job reads it."""
+    now = datetime.now(timezone.utc)
+    row = {"entry_id": f"seed-{remaining_pct}", "cluster_key": "cluster-1", "category": "compute", "ocpu_hours": 1.0,
+           "est_cost": (1 - remaining_pct / 100.0) * DAILY_BUDGET_EST * now.day, "window_day": now.date().isoformat(),
+           "created_at": now}
+    cols = [c for c, _ in L.COLUMNS["budget_ledger"]]
+    con.execute(_to_duckdb(f"INSERT INTO {OPS}.budget_ledger ({', '.join(cols)}) VALUES ({', '.join(L.lit(row.get(c)) for c in cols)})"))
+
+
+def _seed_tick(con, tier, minutes_ago=40):
+    """A tick row an earlier run left (the job's or the actuator's: the table does not say which)."""
+    at = datetime.now(timezone.utc) - timedelta(minutes=minutes_ago)
+    con.execute(_to_duckdb(L.insert_tick(OPS, {
+        "tick_id": f"earlier-{tier}", "started_at": at, "finished_at": at, "compute_tier": tier, "llm_tier": tier,
+        "remaining_pct": 50.0, "projected_overrun_pct": 0.0, "llm_remaining_pct": None, "budget_source": "ledger",
+        "actions_proposed": 0, "actions_applied": 0, "actions_quarantined": 0, "actions_denied": 0, "dry_run": False}, at)))
+
+
+def _model_calls(spark):
+    return [q for q in spark.statements if q.startswith("SELECT ai_generate(")]
+
+
+def _recorded_tier(con):
+    """The tier in the newest tick row, which is the one the run just wrote."""
+    return con.execute(f"SELECT compute_tier FROM {OPS}.ticks ORDER BY started_at DESC LIMIT 1").fetchone()[0]
+
+
+def _assert_drafting_follows(spark, summary, tier):
+    """One model call with the tier's model, or none and the reason when the tier has no drafting model."""
+    model = D.DRAFT_MODEL_BY_TIER[tier]
+    if model:
+        (call,) = _model_calls(spark)
+        assert call.startswith(f"SELECT ai_generate('{model}'")
+    else:
+        assert _model_calls(spark) == []
+        assert summary["replay_verdicts"][0]["drafting"]["skipped"] == f"no drafting model at tier {tier}"
+
+
+def test_the_job_alone_reaches_the_high_tier_and_drafts_with_its_model(ledger_db, tmp_path, monkeypatch, capsys):
+    """No actuator, no earlier tick, 90 % of the budget left. The job does not meter LLM spend, and that unknown does
+    not hold the tier at low_compute: the draft is asked of the high-tier model."""
+    a = _entry(SILVER, BRONZE)
+    _seed_verdict(ledger_db, a["statement"])
+    _seed_budget(ledger_db, 90.0)
+    spark = FakeSpark(ledger_db)
+    summary, _ = _run_heartbeat(monkeypatch, capsys, spark, _watch(tmp_path, [a]))
+    assert summary["tier"] == "high" and summary["tier_from"] == "budget" and summary["budget_source"] == "ledger"
+    assert _recorded_tier(ledger_db) == "high"
+    _assert_drafting_follows(spark, summary, "high")
+
+
+@pytest.mark.parametrize("last_tick, remaining, expected", [
+    ("critical", 90.0, "high"),        # a budget that recovered is used on the next tick
+    ("high", 5.0, "critical"),         # a budget that is nearly spent stops drafting on the next tick
+    ("normal", 20.0, "low_compute"),
+    ("high", None, "low_compute"),     # no budget rows: unknown, so conservative
+    ("paused", 90.0, "high"),          # the resume lock is the actuator's: a paused row does not lock the job
+    ("paused", 0.0, "critical"),       # a spent budget is critical in the job, never paused
+])
+def test_the_job_tier_is_this_ticks_budget_reading_whatever_the_last_tick_row_says(ledger_db, tmp_path, monkeypatch, capsys,
+                                                                                   last_tick, remaining, expected):
+    a = _entry(SILVER, BRONZE)
+    _seed_verdict(ledger_db, a["statement"])
+    _seed_tick(ledger_db, last_tick)
+    if remaining is not None:
+        _seed_budget(ledger_db, remaining)
+    spark = FakeSpark(ledger_db)
+    summary, _ = _run_heartbeat(monkeypatch, capsys, spark, _watch(tmp_path, [a]))
+    assert summary["tier"] == expected and _recorded_tier(ledger_db) == expected
+    _assert_drafting_follows(spark, summary, expected)
+
+
+@pytest.mark.parametrize("given", ["critical", "paused", "low_compute"])
+def test_a_tier_the_actuator_hands_over_is_used_instead_of_the_budget_reading(ledger_db, tmp_path, monkeypatch, capsys, given):
+    """The actuator's drafting pass runs this file with NS_TIER set to the actuator's own tier. The actuator keeps the
+    state the full rule needs (hysteresis, grace, the resume lock), so its tier stands, `paused` included, although the
+    budget here reads 90 % left."""
+    a = _entry(SILVER, BRONZE)
+    _seed_verdict(ledger_db, a["statement"])
+    _seed_budget(ledger_db, 90.0)
+    spark = FakeSpark(ledger_db)
+    summary, _ = _run_heartbeat(monkeypatch, capsys, spark, _watch(tmp_path, [a]), NS_TIER=given)
+    assert summary["tier"] == given and summary["tier_from"] == "NS_TIER" and _recorded_tier(ledger_db) == given
+    _assert_drafting_follows(spark, summary, given)
+
+
+def test_an_empty_ns_tier_means_the_job_reads_the_budget(ledger_db, tmp_path, monkeypatch, capsys):
+    """The actuator always sets the value in its kernel, empty when it has no tier to hand over."""
+    a = _entry(SILVER, BRONZE)
+    _seed_verdict(ledger_db, a["statement"])
+    _seed_budget(ledger_db, 90.0)
+    summary, _ = _run_heartbeat(monkeypatch, capsys, FakeSpark(ledger_db), _watch(tmp_path, [a]), NS_TIER="")
+    assert summary["tier"] == "high" and summary["tier_from"] == "budget"
+
+
+def test_a_tier_name_the_job_does_not_know_stops_it_before_it_reads_or_spends_anything(ledger_db, tmp_path, monkeypatch, capsys):
+    spark = FakeSpark(ledger_db)
+    with pytest.raises(ValueError, match="NS_TIER must be one of"):
+        _run_heartbeat(monkeypatch, capsys, spark, _watch(tmp_path, [_entry(SILVER, BRONZE)]), NS_TIER="turbo")
+    assert spark.statements == []

@@ -1,0 +1,102 @@
+"""scripts/run_tick.py --resume: the person running the actuator lets it leave ``paused``. Offline runs on a state file
+in a temporary directory. No platform calls."""
+from __future__ import annotations
+
+import importlib.util
+import json
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+NOW = "2026-11-28T03:07:00+00:00"
+NEXT_TICK = "2026-11-28T03:37:00+00:00"
+# an actuator the budget paused, whose budget has since read recovered for three ticks (offline, the budget is the cached one)
+PAUSED_STATE = {
+    "prev_tier": "paused", "pending_tier": "high", "pending_ticks": 3,
+    "last_known_budget": {"remaining_pct": 99.0, "projected_overrun_pct": 0.0, "llm_remaining_pct": 100.0,
+                          "as_of": "2026-11-28T02:30:00+00:00"},
+}
+
+
+def _load_script():
+    spec = importlib.util.spec_from_file_location("ns_run_tick", ROOT / "scripts" / "run_tick.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _state_file(tmp_path: Path, state: dict) -> Path:
+    path = tmp_path / "kv.json"
+    path.write_text(json.dumps(state), encoding="utf-8")
+    return path
+
+
+def _run(capsys, *argv: str, now: str = NOW) -> dict:
+    assert _load_script().main(["--offline", "--now", now, *argv]) == 0
+    return json.loads(capsys.readouterr().out)
+
+
+def test_without_resume_the_paused_actuator_stays_paused_and_the_report_says_how_to_resume(tmp_path, capsys):
+    path = _state_file(tmp_path, PAUSED_STATE)
+
+    report = _run(capsys, "--state-file", str(path))
+
+    assert report["tier"] == "paused"
+    assert any("run_tick.py --resume" in n for n in report["notes"])
+    assert json.loads(path.read_text(encoding="utf-8"))["prev_tier"] == "paused"
+
+
+def test_resume_lets_the_paused_actuator_leave(tmp_path, capsys):
+    path = _state_file(tmp_path, PAUSED_STATE)
+
+    report = _run(capsys, "--state-file", str(path), "--resume")
+
+    assert report["tier"] == "high" and report["prev_tier"] == "paused"
+    state = json.loads(path.read_text(encoding="utf-8"))
+    assert state["prev_tier"] == "high" and state["resume_approved"] is False
+
+
+def test_a_resume_given_one_tick_early_stays_in_the_state_file_and_the_next_run_uses_it(tmp_path, capsys):
+    path = _state_file(tmp_path, {**PAUSED_STATE, "pending_tier": None, "pending_ticks": 0})
+
+    early = _run(capsys, "--state-file", str(path), "--resume")
+    kept = json.loads(path.read_text(encoding="utf-8"))
+    later = _run(capsys, "--state-file", str(path), now=NEXT_TICK)
+
+    assert early["tier"] == "paused" and kept["prev_tier"] == "paused" and kept["resume_approved"] is True
+    assert later["tier"] == "high"
+    assert json.loads(path.read_text(encoding="utf-8"))["resume_approved"] is False
+
+
+def test_offline_runs_on_one_state_file_count_one_budget_check_per_half_hour(tmp_path, capsys):
+    """--offline and --no-store record no tick, so nothing stops a second run in the same half hour. It still counts
+    as one check: the half hour of the last counted check is in the state file."""
+    path = _state_file(tmp_path, {**PAUSED_STATE, "pending_tier": None, "pending_ticks": 0})
+
+    first = _run(capsys, "--state-file", str(path), "--resume")
+    again = _run(capsys, "--state-file", str(path))
+    later = _run(capsys, "--state-file", str(path), now=NEXT_TICK)
+
+    assert [first["tier"], again["tier"], later["tier"]] == ["paused", "paused", "high"]
+    assert any("this half hour's budget check is already counted" in n for n in again["notes"])
+
+
+def test_a_now_given_with_another_utc_offset_is_the_same_half_hour(tmp_path, capsys):
+    path = _state_file(tmp_path, {**PAUSED_STATE, "pending_tier": None, "pending_ticks": 0})
+
+    first = _run(capsys, "--state-file", str(path), "--resume")                          # 03:07 UTC
+    again = _run(capsys, "--state-file", str(path), now="2026-11-28T04:09:00+01:00")     # 03:09 UTC
+
+    assert [first["tier"], again["tier"]] == ["paused", "paused"]
+    assert json.loads(path.read_text(encoding="utf-8"))["tier_window"] == "2026-11-28T03:00:00+00:00"
+
+
+@pytest.mark.parametrize("mode", ["--offline", "--no-store"])
+def test_resume_is_refused_where_the_run_has_no_state_file_to_act_on(mode):
+    """--offline and --no-store keep the state in memory unless --state-file names one: a resume there would say
+    "not paused" about an actuator it never looked at."""
+    with pytest.raises(SystemExit) as stopped:
+        _load_script().main([mode, "--resume"])
+
+    assert "--state-file" in str(stopped.value)
