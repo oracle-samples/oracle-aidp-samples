@@ -3,7 +3,8 @@ written through the kernel and carry dry_run=true). --apply disables dry-run. A 
 separate ticks, each recorded at most once per half-hour window: --apply can follow a dry run at once, and a dry run
 does not count toward the loop guard. Two runs in one clock half hour are one budget check for the tier: the first
 counts the reading and the second takes the tier the first decided, so --apply acts at the tier a dry run in the same
-half hour showed (a run that reads the budget ledger is still counted after one that could not).
+half hour showed (a run that reads the budget ledger after one that could not replaces that run's reading; the two
+are still one check).
 
   python scripts/run_tick.py                 # dry-run, prints the TickReport as JSON
   python scripts/run_tick.py --apply         # live actions

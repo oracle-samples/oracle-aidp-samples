@@ -23,7 +23,9 @@ ledger stays the idempotent replay key, one per half hour and per mode (``comput
 the window from a run that applies, and it does not count toward the loop guard either. The two ticks of one half hour
 are one budget check for the tier ladder: the first counts the reading and the second takes the tier it decided
 (``tier_window`` names the half hour last counted, ``tier_window_source`` where that reading came from), so a run that
-applies acts at the tier its preview showed. A run that reads the ledger is counted after one that could not.
+applies acts at the tier its preview showed. A run that reads the ledger after one that could not is still the half
+hour's one check: its reading replaces the earlier one, counted from the state the half hour started with
+(``tier_window_base``).
 """
 from __future__ import annotations
 
@@ -47,6 +49,7 @@ LOOP_GUARD_TICKS = 3
 TICK_WINDOW_MINUTES = 30
 KV_TIER_WINDOW = "tier_window"                  # the half hour whose budget reading the tier ladder last counted
 KV_TIER_WINDOW_SOURCE = "tier_window_source"    # where that reading came from (TickContext.budget_source)
+KV_TIER_WINDOW_BASE = "tier_window_base"        # the tier state that half hour started with, before its reading
 _SOURCE_RANK = {"unknown": 0, "cached": 1, "ledger": 2}   # a reading from a better source is counted after a worse one
 _SOURCE_WORDS = {"unknown": "a budget with no value", "cached": "a cached budget", "ledger": "a ledger reading"}
 PIPELINE_CLASSES = ("bronze", "silver", "gold", "optimize")
@@ -136,6 +139,10 @@ def compute_tick_id(now: datetime, workspace: str, *, dry_run: bool) -> str:
     same mode finds its own tick recorded and does nothing."""
     mode = "dry_run" if dry_run else "apply"
     return hashlib.sha256(f"{_window_start(now).isoformat()}|{workspace}|{mode}".encode("utf-8")).hexdigest()
+
+
+# what tiers.compute_tier counts from one budget reading to the next
+_TIER_COUNTERS = ("pending_tier", "pending_ticks", "exhausted_ticks", "exhausted_since")
 
 
 def legacy_tick_id(now: datetime, workspace: str) -> str:
@@ -648,7 +655,11 @@ def tick(io: Any, store: Any, now: datetime | None = None, dry_run: bool = True,
     window = _window_start(now).isoformat()
     counted = kv.get(KV_TIER_WINDOW) == window and bool(kv.get("prev_tier"))
     counted_source = kv.get(KV_TIER_WINDOW_SOURCE, "ledger")
-    if counted and _SOURCE_RANK.get(ctx.budget_source, 0) <= _SOURCE_RANK.get(counted_source, 0):
+    base = kv.get(KV_TIER_WINDOW_BASE)
+    # a better reading can take the place of the counted one only when the state says what the half hour started with
+    replaces = (counted and isinstance(base, dict)
+                and _SOURCE_RANK.get(ctx.budget_source, 0) > _SOURCE_RANK.get(counted_source, 0))
+    if counted and not replaces:
         # one budget check per half hour: an earlier run (the other mode, or one that records no tick) counted this
         # half hour's reading, so this run takes the tier that run decided and moves no counter. The two-check rules
         # then span two half hours whatever the modes, and a run that applies acts at the tier its preview showed.
@@ -667,15 +678,28 @@ def tick(io: Any, store: Any, now: datetime | None = None, dry_run: bool = True,
                 took = f"{took}; {_resume_lock_note(ctx.kv)}"
         notes.append(took)
     else:
-        if counted:
+        # the tier this reading is counted from: the last tick's, or, when a better reading replaces the one an earlier
+        # run of this half hour counted, the one the half hour started with
+        start_tier = prev_tier
+        if replaces:
+            # one budget check per half hour here too: the earlier run's reading is taken back (the counters and the
+            # tier return to what the half hour started with) and this one is counted in its place
             notes.append(f"tier: an earlier run this half hour counted {_SOURCE_WORDS.get(counted_source, counted_source)}; "
-                         "this run's reading is counted after it")
-        tier, kv_updates = tiers.compute_tier(ctx, prev_tier, ctx.kv)
+                         "this run's reading replaces it as the half hour's budget check")
+            start_tier = base.get("prev_tier")
+            ctx.kv.update({k: base.get(k) for k in _TIER_COUNTERS})
+            # an approval the earlier run used up is back with the counters; one given since then is kept
+            ctx.kv[tiers.KV_RESUME_APPROVED] = bool(base.get(tiers.KV_RESUME_APPROVED) or kv.get(tiers.KV_RESUME_APPROVED))
+        else:
+            ctx.kv[KV_TIER_WINDOW_BASE] = {"prev_tier": prev_tier, tiers.KV_RESUME_APPROVED: kv.get(tiers.KV_RESUME_APPROVED),
+                                           **{k: kv.get(k) for k in _TIER_COUNTERS}}
+        approval_kept = ctx.kv.get(tiers.KV_RESUME_APPROVED)
+        tier, kv_updates = tiers.compute_tier(ctx, start_tier, ctx.kv)
         ctx.kv.update(kv_updates or {})
         ctx.kv[KV_TIER_WINDOW], ctx.kv[KV_TIER_WINDOW_SOURCE] = window, ctx.budget_source
-        if prev_tier != "paused" and kv.get(tiers.KV_RESUME_APPROVED):
+        if start_tier != "paused" and approval_kept:
             notes.append("resume: an approval kept from an earlier pause is dropped (the actuator was not paused before this run)")
-        if prev_tier == "paused" and tier == "paused":
+        if start_tier == "paused" and tier == "paused":
             notes.append(_still_paused_note(ctx.kv, ctx.budget_source))
     if ctx.budget_source == "unknown" and tier == "paused":
         notes.append("tier: budget unknown while paused; no disable actions are planned")

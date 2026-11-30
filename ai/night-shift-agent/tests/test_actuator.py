@@ -408,6 +408,69 @@ def test_a_budget_with_no_value_counted_first_gives_way_to_a_reading_in_the_same
     assert (kv.data["pending_tier"], kv.data["pending_ticks"], kv.data["tier_window_source"]) == ("normal", 1, "ledger")
 
 
+def test_a_better_reading_of_the_same_half_hour_replaces_the_first_one_and_is_not_a_second_check():
+    """The preview finds no budget at all, which counts as low_compute: one check toward leaving critical. Two minutes
+    later the run with --apply reads the ledger, and it reads low_compute too. That is the same half hour read better,
+    not a second half hour: the tier must not change yet."""
+    kv = MemoryKV({"prev_tier": "critical"})
+    preview = _at(0, kv, ROW_EMPTY_LEDGER)
+    applied = _at(2, kv, ROW_LOW, dry_run=False)
+    assert (preview.tier, applied.tier) == ("critical", "critical")
+    assert (kv.data["pending_tier"], kv.data["pending_ticks"], kv.data["tier_window_source"]) == ("low_compute", 1, "ledger")
+    assert _at(30, kv, ROW_LOW, dry_run=False).tier == "low_compute"
+
+
+def test_a_better_reading_of_the_same_half_hour_does_not_skip_the_grace_before_paused():
+    """The budget is spent. The first run of the half hour cannot reach the kernel and counts the cached budget; the
+    second reads the ledger. Both say spent, and together they are one check: paused needs a second half hour."""
+    kv = MemoryKV()
+    _at(-60, kv, ROW_NORMAL, dry_run=False)
+    assert _at(-30, kv, ROW_SPENT, dry_run=False).tier == "normal"   # first spent check; the cache now reads spent
+    blind = run(FakeIO(), FakeStore(budget_error=RuntimeError("kernel down")), kv, now=T0)
+    assert blind.tier == "paused" and kv.data["exhausted_ticks"] == 2
+    seen = _at(3, kv, ROW_SPENT, dry_run=False)
+    assert seen.tier == "paused" and kv.data["exhausted_ticks"] == 2
+
+
+def test_a_better_reading_that_disagrees_undoes_what_the_first_one_of_the_half_hour_decided():
+    """One low check is pending. The next half hour starts with a run that finds no budget (counted as low_compute),
+    which completes the change. The run that then reads the ledger finds the budget normal: the half hour's check is
+    that reading, so the tier is the one the half hour started with and nothing is pending."""
+    kv = MemoryKV()
+    _at(-60, kv, ROW_NORMAL, dry_run=False)
+    assert _at(-30, kv, ROW_LOW, dry_run=False).tier == "normal"
+    assert _at(0, kv, ROW_EMPTY_LEDGER).tier == "low_compute"
+    corrected = _at(2, kv, ROW_NORMAL, dry_run=False)
+    assert corrected.tier == "normal"
+    assert (kv.data["pending_tier"], kv.data["pending_ticks"]) == (None, 0)
+
+
+def test_a_resume_approval_used_on_a_reading_that_is_then_replaced_is_given_back():
+    """Paused, with a resume approved and one recovered check counted. The next half hour starts with a run that cannot
+    reach the kernel: the cached budget reads recovered, which completes the two checks, and the approval is used.
+    Then a run reads the ledger and finds the budget spent. That reading is the half hour's check, so the actuator is
+    still paused, and the approval was not used: it ends the pause once the budget really has recovered."""
+    kv = _paused_actuator()
+    assert _at(90, kv, ROW_RECOVERED).tier == "paused"
+    assert _at(92, kv, ROW_RECOVERED, dry_run=False, resume=True).tier == "paused"
+    blind = run(FakeIO(), FakeStore(budget_error=RuntimeError("kernel down")), kv, now=T0 + timedelta(minutes=120))
+    assert blind.tier == "high" and not kv.data["resume_approved"]
+    seen = _at(123, kv, ROW_SPENT, dry_run=False)
+    assert seen.tier == "paused" and kv.data["resume_approved"] is True
+    assert [_at(m, kv, ROW_RECOVERED, dry_run=False).tier for m in (150, 180)] == ["paused", "high"]
+
+
+def test_a_state_that_does_not_say_what_the_half_hour_started_with_takes_the_tier_already_decided():
+    """A state file written by the version that counted a half hour without keeping its starting state: a better
+    reading cannot be counted in place of the first one, so it is not counted at all."""
+    kv = MemoryKV({"prev_tier": "critical"})
+    _at(0, kv, ROW_EMPTY_LEDGER)
+    del kv.data["tier_window_base"]
+    applied = _at(2, kv, ROW_LOW, dry_run=False)
+    assert applied.tier == "critical" and (kv.data["pending_tier"], kv.data["pending_ticks"]) == ("low_compute", 1)
+    assert any("already counted" in n for n in applied.notes)
+
+
 def test_a_run_that_cannot_read_the_budget_after_one_that_did_is_not_a_second_check():
     kv = MemoryKV()
     _at(-30, kv, ROW_NORMAL, dry_run=False)
