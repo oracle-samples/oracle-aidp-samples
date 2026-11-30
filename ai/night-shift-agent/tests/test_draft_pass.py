@@ -10,7 +10,6 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from nightshift import actuator as A
-from nightshift.types import Action
 from nightshift import ledger as L
 
 from helpers import OPS, ROW_NORMAL, T0, FakeIO, FakeStore, MemoryKV, run
@@ -366,8 +365,8 @@ def test_a_run_that_stopped_its_cluster_does_not_then_draft_on_it():
     io, rep = _paused_run_with_a_draft_pass(MemoryKV({"prev_tier": "paused"}), dry_run=False)
     assert rep.tier == "paused" and [c for c in io.calls if c[0] == "stop_cluster"] == [("stop_cluster", io.env.cluster_id, {"dry_run": False})]
     assert io.codes == [] and io.saved == []                         # no kernel run, nothing staged for one
-    assert rep.draft == {"entries": 0, "tables": [], "skipped": f"this run stopped cluster {io.env.cluster_id}, which the pass runs on"}
-    assert any(n.startswith("draft pass skipped: this run stopped cluster") for n in rep.notes)
+    assert rep.draft == {"entries": 0, "tables": [], "skipped": f"this run stops cluster {io.env.cluster_id}, which the pass runs on, as its last step"}
+    assert any(n.startswith("draft pass skipped: this run stops cluster") for n in rep.notes)
 
 
 def test_a_dry_run_stops_nothing_so_its_drafting_pass_runs():
@@ -385,17 +384,6 @@ def test_a_run_that_did_not_stop_its_cluster_drafts_on_it():
               dry_run=False, draft=True, watched=[W1])
     assert rep.tier == "paused" and not [c for c in busy.calls if c[0] == "stop_cluster"]
     assert len(busy.codes) == 1 and "skipped" not in rep.draft
-
-
-@pytest.mark.parametrize("executed, dry_run, stopped", [
-    ([Action("cluster_stop", "c1", {})], False, True),               # planned and carried out, or drained from an approval
-    ([Action("cluster_stop", "c1", {})], True, False),               # a dry run carries nothing out
-    ([Action("cluster_stop", "c2", {})], False, False),              # another managed cluster
-    ([Action("cluster_update", "c1", {})], False, False),
-    ([], False, False),
-])
-def test_stopped_own_cluster_is_a_stop_of_the_pass_cluster_that_was_carried_out(executed, dry_run, stopped):
-    assert A._stopped_own_cluster(executed, "c1", dry_run) is stopped
 
 
 def test_a_draft_pass_from_the_second_run_of_a_half_hour_runs_at_the_tier_the_first_run_decided():

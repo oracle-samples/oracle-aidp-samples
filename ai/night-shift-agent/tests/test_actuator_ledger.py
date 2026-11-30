@@ -399,6 +399,325 @@ def test_the_approve_script_says_nothing_changed_for_a_row_someone_else_decided(
     assert code == 1 and "row was not pending (status=rejected); nothing changed" in capsys.readouterr().out
 
 
+# ----------------------------------------------------------------------------- stopping the cluster the ledger is on
+class _LedgerOnTheCluster(DuckStore):
+    """The live setup: the ledger is reached through a kernel on the cluster the actuator manages, so every statement
+    fails once that cluster has been stopped. ``start_cluster()`` is someone starting it again."""
+
+    def __init__(self, io):
+        super().__init__(ROW_LOW)
+        self.io, self.stops_survived = io, 0
+
+    def _stopped(self):
+        stops = [c for c in self.io.calls if c[0] == "stop_cluster" and c[1] == self.io.env.cluster_id and not c[-1]["dry_run"]]
+        return len(stops) > self.stops_survived
+
+    def start_cluster(self):
+        self.stops_survived = sum(1 for c in self.io.calls if c[0] == "stop_cluster" and not c[-1]["dry_run"])
+
+    def run_sql(self, sql, timeout=300):
+        if self._stopped():
+            raise RuntimeError("Cluster is in STOPPED state")
+        return super().run_sql(sql, timeout)
+
+
+def _paused(kv=None):
+    return kv or MemoryKV({"prev_tier": "paused"})
+
+
+def _stop_rows(store):
+    return store.rows("SELECT status, decision_id FROM {ops}.actions WHERE kind = 'cluster_stop' ORDER BY created_at, status DESC")
+
+
+def _stops(io):
+    return [c for c in io.calls if c[0] == "stop_cluster"]
+
+
+def test_a_tick_that_stops_the_ledgers_cluster_has_written_its_records_before_the_stop():
+    """At the paused tier an idle cluster is stopped. The ledger is reached through that cluster, so everything the
+    tick records has to be in the ledger before the stop is asked for: the decision, the action and the tick row."""
+    io = FakeIO()
+    store, kv = _LedgerOnTheCluster(io), _paused()
+
+    report = tick(io, store, now=T0, dry_run=False, kv_store=kv)
+
+    assert _stops(io) == [("stop_cluster", io.env.cluster_id, {"dry_run": False})]
+    store.start_cluster()
+    assert store.rows("SELECT COUNT(*) FROM {ops}.ticks WHERE tick_id = '" + report.tick_id + "'") == [(1,)]
+    (status, did), = _stop_rows(store)
+    assert status == "deferred" and did
+    assert store.rows("SELECT decision FROM {ops}.policy_decisions WHERE decision_id = '" + did + "'") == [("allow",)]
+    assert any("could not be written to the ledger" in n for n in report.notes)
+    assert kv.data["prev_tier"] == "paused" and len(kv.data["unrecorded_outcomes"]) == 1
+
+
+def test_the_outcome_of_a_stop_the_ledger_could_not_take_is_written_by_the_next_tick():
+    io = FakeIO()
+    store, kv = _LedgerOnTheCluster(io), _paused()
+    first = tick(io, store, now=T0, dry_run=False, kv_store=kv)
+    store.start_cluster()
+    io.clusters[io.env.cluster_id]["state"] = "STOPPED"            # nothing to stop on the next tick
+
+    later = tick(io, store, now=T0 + timedelta(minutes=30), dry_run=False, kv_store=kv)
+
+    rows = store.rows("SELECT status, tick_id, applied_at IS NOT NULL FROM {ops}.actions WHERE kind = 'cluster_stop' ORDER BY status")
+    assert rows == [("applied", first.tick_id, True), ("deferred", first.tick_id, False)]
+    assert not kv.data.get("unrecorded_outcomes")
+    assert any("outcome" in n and "written" in n for n in later.notes)
+    # written once, however many ticks follow
+    tick(io, store, now=T0 + timedelta(minutes=60), dry_run=False, kv_store=kv)
+    assert store.rows("SELECT COUNT(*) FROM {ops}.actions WHERE kind = 'cluster_stop' AND status = 'applied'") == [(1,)]
+
+
+def test_a_stop_whose_ledger_stays_reachable_is_recorded_as_applied_in_the_same_tick():
+    """A ledger that is not on the stopped cluster (or a stop that takes a while to bite) takes the outcome at once."""
+    io, store, kv = FakeIO(), DuckStore(ROW_LOW), _paused()
+
+    report = tick(io, store, now=T0, dry_run=False, kv_store=kv)
+
+    assert [r[0] for r in _stop_rows(store)] == ["deferred", "applied"]
+    assert not kv.data.get("unrecorded_outcomes")
+    assert not any("could not be written" in n for n in report.notes)
+    # the stop is the last thing the tick does to the platform or the ledger, bar the outcome row and its read-back
+    assert store.sql[-2].startswith(f"INSERT INTO {store_ops()}.actions") and "'applied'" in store.sql[-2]
+    assert store.sql[-1].startswith(f"SELECT action_id FROM {store_ops()}.actions")
+    assert f"INSERT INTO {store_ops()}.ticks" in store.sql[-3]
+
+
+def test_a_stop_the_platform_refuses_is_recorded_as_failed():
+    class RefusingIO(FakeIO):
+        def stop_cluster(self, key):
+            self.calls.append(("stop_cluster", key, {"dry_run": self.dry_run}))
+            raise RuntimeError("409 cluster is busy")
+
+    io, store, kv = RefusingIO(), DuckStore(ROW_LOW), _paused()
+
+    report = tick(io, store, now=T0, dry_run=False, kv_store=kv)
+
+    assert [r[0] for r in _stop_rows(store)] == ["failed", "deferred"]
+    assert store.rows("SELECT COUNT(*) FROM {ops}.ticks") == [(1,)]
+    assert any("act failed: cluster_stop" in n and "409" in n for n in report.notes)
+    assert not kv.data.get("unrecorded_outcomes")
+
+
+def test_a_dry_run_defers_nothing():
+    io, store = FakeIO(), DuckStore(ROW_LOW)
+
+    tick(io, store, now=T0, dry_run=True, kv_store=_paused())
+
+    assert [r[0] for r in _stop_rows(store)] == ["dry_run"]
+
+
+def test_a_stop_of_another_cluster_is_carried_out_in_place():
+    other = {"key": "c-other", "displayName": "Other", "state": "ACTIVE", "minWorkers": 1, "maxWorkers": 1, "autoStopInMinutes": 5}
+    io = FakeIO()
+    io.clusters = {"c-other": other}
+    store = DuckStore(ROW_LOW)
+
+    tick(io, store, now=T0, dry_run=False, kv_store=MemoryKV({"prev_tier": "paused", "managed_clusters": ["c-other"]}))
+
+    assert store.rows("SELECT status, target FROM {ops}.actions WHERE kind = 'cluster_stop'") == [("applied", "c-other")]
+
+
+def _rules_holding_a_stop_for_approval():
+    from nightshift import gate
+    from nightshift.types import Rule
+
+    return [*gate.default_rules(), Rule("ops.stop_needs_approval", 500, {"kind": "cluster_stop"}, "quarantine")]
+
+
+def _approved_stop(io, store, kv, rules):
+    """Tick 0 opens the approval for the stop; a listed person approves it."""
+    tick(io, store, now=T0, dry_run=False, kv_store=kv, rules=rules)
+    assert _stops(io) == []
+    (aid,), = store.rows("SELECT approval_id FROM {ops}.approvals WHERE action_json LIKE '%cluster_stop%'")
+    store.run_sql(L.approve_sql(store_ops(), aid, "reviewer", now=T0 + timedelta(minutes=5)))
+    return aid
+
+
+def _approval_status(store, aid):
+    return store.rows("SELECT status FROM {ops}.approvals WHERE approval_id = '" + aid + "'")[0][0]
+
+
+def test_an_approved_stop_of_the_ledgers_cluster_is_marked_executed_once_the_stop_is_asked_for():
+    io, store, kv, rules = FakeIO(), DuckStore(ROW_LOW), _paused(), _rules_holding_a_stop_for_approval()
+    aid = _approved_stop(io, store, kv, rules)
+
+    report = tick(io, store, now=T0 + timedelta(minutes=30), dry_run=False, kv_store=kv, rules=rules)
+
+    assert len(_stops(io)) == 1 and report.approvals_executed == 1
+    assert _approval_status(store, aid) == "executed"
+    assert [r[0] for r in _stop_rows(store)] == ["deferred", "applied"]
+
+
+def test_an_approved_stop_whose_outcome_the_ledger_could_not_take_is_marked_by_the_next_tick():
+    io = FakeIO()
+    store, kv, rules = _LedgerOnTheCluster(io), _paused(), _rules_holding_a_stop_for_approval()
+    aid = _approved_stop(io, store, kv, rules)
+
+    tick(io, store, now=T0 + timedelta(minutes=30), dry_run=False, kv_store=kv, rules=rules)
+    store.start_cluster()
+    assert _approval_status(store, aid) == "executing"             # claimed; the stop took the ledger away
+    io.clusters[io.env.cluster_id]["state"] = "STOPPED"
+
+    tick(io, store, now=T0 + timedelta(minutes=60), dry_run=False, kv_store=kv, rules=rules)
+
+    assert _approval_status(store, aid) == "executed" and len(_stops(io)) == 1
+    assert [r[0] for r in _stop_rows(store)] == ["deferred", "applied"]
+    assert not kv.data.get("unrecorded_outcomes")
+
+
+# ----------------------------------------------------------------------------- the deferred stop, when things go wrong
+def _tick_row(store):
+    return store.rows("SELECT actions_proposed, actions_applied FROM {ops}.ticks ORDER BY created_at DESC LIMIT 1")[0]
+
+
+def test_the_tick_row_does_not_count_a_stop_that_is_only_asked_for_after_it():
+    """The tick row is written before the stop is asked for, so it cannot know how the stop went: the stop's own
+    outcome row says that. A stop the platform refuses must not be in the row as an applied action."""
+    class RefusingIO(FakeIO):
+        def stop_cluster(self, key):
+            self.calls.append(("stop_cluster", key, {"dry_run": self.dry_run}))
+            raise RuntimeError("409 cluster is busy")
+
+    store = DuckStore(ROW_LOW)
+    tick(RefusingIO(), store, now=T0, dry_run=False, kv_store=_paused())
+    assert _tick_row(store)[1] == 0
+
+    store = DuckStore(ROW_LOW)
+    tick(FakeIO(), store, now=T0, dry_run=False, kv_store=_paused())
+    assert _tick_row(store)[1] == 0 and [r[0] for r in _stop_rows(store)] == ["deferred", "applied"]
+
+
+def test_a_run_killed_while_it_writes_the_outcome_has_already_put_it_in_its_state():
+    """The outcome insert goes through a kernel on a cluster that is stopping and can hang; the run is interrupted.
+    What the platform answered is in the state file by then, so the next tick writes it."""
+    class Hanging(DuckStore):
+        def run_sql(self, sql, timeout=300):
+            if "'applied'" in sql and sql.startswith("INSERT") and ".actions" in sql and not getattr(self, "up", False):
+                raise KeyboardInterrupt
+            return super().run_sql(sql, timeout)
+
+    io, store, kv = FakeIO(), Hanging(ROW_LOW), _paused()
+    with pytest.raises(KeyboardInterrupt):
+        tick(io, store, now=T0, dry_run=False, kv_store=kv)
+    (kept,) = kv.data["unrecorded_outcomes"]
+    assert kept["status"] == "applied" and len(_stops(io)) == 1
+
+    store.up = True
+    io.clusters[io.env.cluster_id]["state"] = "STOPPED"
+    tick(io, store, now=T0 + timedelta(minutes=30), dry_run=False, kv_store=kv)
+    assert [r[0] for r in _stop_rows(store)] == ["deferred", "applied"] and not kv.data["unrecorded_outcomes"]
+
+
+def test_a_run_killed_as_it_asks_for_the_stop_leaves_a_record_that_says_the_outcome_is_not_known():
+    class KilledIO(FakeIO):
+        def stop_cluster(self, key):
+            raise KeyboardInterrupt
+
+    io, store, kv = KilledIO(), DuckStore(ROW_LOW), _paused()
+    with pytest.raises(KeyboardInterrupt):
+        tick(io, store, now=T0, dry_run=False, kv_store=kv)
+    assert [k["status"] for k in kv.data["unrecorded_outcomes"]] == ["unconfirmed"]
+
+    healthy = FakeIO()
+    healthy.clusters[healthy.env.cluster_id]["state"] = "STOPPED"
+    tick(healthy, store, now=T0 + timedelta(minutes=30), dry_run=False, kv_store=kv)
+    assert [r[0] for r in _stop_rows(store)] == ["unconfirmed", "deferred"]
+    assert store.rows("SELECT COUNT(*) FROM {ops}.actions WHERE status = 'applied'") == [(0,)]
+
+
+def test_an_outcome_is_kept_until_the_ledger_shows_it():
+    """A store that takes every statement and holds nothing (run_tick.py --no-store / --offline, which --resume can
+    use on the real state file) has not written the outcome: it stays in the state for a tick that reaches the ledger."""
+    import importlib.util
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location("ns_run_tick", Path(__file__).resolve().parents[1] / "scripts" / "run_tick.py")
+    run_tick = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(run_tick)
+
+    io = FakeIO()
+    real, kv = _LedgerOnTheCluster(io), _paused()
+    tick(io, real, now=T0, dry_run=False, kv_store=kv)
+    assert len(kv.data["unrecorded_outcomes"]) == 1
+    io.clusters[io.env.cluster_id]["state"] = "STOPPED"
+
+    offline = tick(io, run_tick._MemoryStore(), now=T0 + timedelta(minutes=30), dry_run=True, kv_store=kv)
+
+    assert len(kv.data["unrecorded_outcomes"]) == 1
+    assert not any("now written" in n for n in offline.notes)
+    real.start_cluster()
+    tick(io, real, now=T0 + timedelta(minutes=60), dry_run=False, kv_store=kv)
+    assert not kv.data["unrecorded_outcomes"] and [r[0] for r in _stop_rows(real)] == ["deferred", "applied"]
+
+
+def test_an_approved_stop_is_not_claimed_before_the_tick_has_recorded_itself():
+    """The claim is what makes the approval this tick's to execute. A tick that fails on the way to its end (here its
+    own tick row) must leave the approval as the person left it, for the next tick."""
+    class FailsOnce(DuckStore):
+        arm = False
+
+        def run_sql(self, sql, timeout=300):
+            if self.arm and sql.startswith(f"INSERT INTO {store_ops()}.ticks"):
+                self.arm = False
+                raise RuntimeError("write failed")
+            return super().run_sql(sql, timeout)
+
+    io, store, kv, rules = FakeIO(), FailsOnce(ROW_LOW), _paused(), _rules_holding_a_stop_for_approval()
+    aid = _approved_stop(io, store, kv, rules)
+    store.arm = True
+
+    with pytest.raises(RuntimeError, match="write failed"):
+        tick(io, store, now=T0 + timedelta(minutes=30), dry_run=False, kv_store=kv, rules=rules)
+    assert _stops(io) == [] and _approval_status(store, aid) == "approved"
+
+    report = tick(io, store, now=T0 + timedelta(minutes=60), dry_run=False, kv_store=kv, rules=rules)
+    assert len(_stops(io)) == 1 and _approval_status(store, aid) == "executed" and report.approvals_executed == 1
+
+
+def test_an_approved_stop_the_platform_refuses_marks_the_approval_failed():
+    class RefusingIO(FakeIO):
+        def stop_cluster(self, key):
+            self.calls.append(("stop_cluster", key, {"dry_run": self.dry_run}))
+            if not self.dry_run:
+                raise RuntimeError("409 cluster is busy")
+            return {"dry_run": True}
+
+    io, store, kv, rules = RefusingIO(), DuckStore(ROW_LOW), _paused(), _rules_holding_a_stop_for_approval()
+    aid = _approved_stop(io, store, kv, rules)
+
+    report = tick(io, store, now=T0 + timedelta(minutes=30), dry_run=False, kv_store=kv, rules=rules)
+
+    assert _approval_status(store, aid) == "failed" and report.approvals_executed == 0
+    assert [r[0] for r in _stop_rows(store)] == ["failed", "deferred"]
+
+
+def test_an_approved_stop_another_drainer_claims_first_is_not_carried_out_here():
+    io, kv, rules = FakeIO(), _paused(), _rules_holding_a_stop_for_approval()
+
+    class Raced(DuckStore):
+        """Another drainer takes the approval just before this tick writes its tick row."""
+        aid = None
+
+        def run_sql(self, sql, timeout=300):
+            if self.aid and sql.startswith(f"INSERT INTO {store_ops()}.ticks"):
+                self.con.execute(self._t(L.claim_approval_sql(store_ops(), self.aid, "other-drainer", T0 + timedelta(minutes=31))))
+                self.aid = None
+            return super().run_sql(sql, timeout)
+
+    store = Raced(ROW_LOW)
+    aid = _approved_stop(io, store, kv, rules)
+    store.aid = aid
+
+    report = tick(io, store, now=T0 + timedelta(minutes=30), dry_run=False, kv_store=kv, rules=rules)
+
+    assert _stops(io) == [] and report.approvals_executed == 0
+    assert _approval_status(store, aid) == "executing"              # the other drainer's
+    assert [r[0] for r in _stop_rows(store)] == ["failed", "deferred"]
+    assert any("not executed here" in n for n in report.notes)
+
+
 def test_a_tick_the_earlier_version_recorded_without_a_mode_counts_for_both_modes():
     io, store = FakeIO(), DuckStore(ROW_LOW)
     key = _earlier_version_tick(store, dry_run=False)
@@ -419,3 +738,22 @@ def test_the_approve_script_does_not_take_an_earlier_decision_by_the_same_name_f
     code = _approve_script().main(["approve", aid, "--by", "reviewer"], io=store)
 
     assert code == 1 and "row was not pending (status=rejected); nothing changed" in capsys.readouterr().out
+
+
+def test_the_outcome_write_right_after_the_stop_does_not_wait_long_for_a_ledger_that_is_going_away():
+    """On the platform a statement sent after the stop is accepted is not run: the call waits out its deadline. The
+    writes made right after the stop therefore get a short one; the next tick writes the outcome with the usual one."""
+    class Timed(DuckStore):
+        def __init__(self):
+            super().__init__(ROW_LOW)
+            self.deadlines = []
+
+        def run_sql(self, sql, timeout=300):
+            self.deadlines.append((sql.split(" ", 3)[0] + " " + ("ticks" if ".ticks" in sql else "actions" if ".actions" in sql else "other"), timeout))
+            return super().run_sql(sql, timeout)
+
+    io, store = FakeIO(), Timed()
+    tick(io, store, now=T0, dry_run=False, kv_store=_paused())
+
+    after_tick_row = store.deadlines[store.deadlines.index(("INSERT ticks", 300)) + 1:]
+    assert after_tick_row == [("INSERT actions", 30), ("SELECT actions", 30)]

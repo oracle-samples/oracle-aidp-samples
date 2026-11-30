@@ -104,6 +104,8 @@ class FakeStore:
             return list(self.wake_rows)
         if "COUNT(*) AS n" in sql:
             return [(0,)]
+        if sql.startswith(f"SELECT action_id FROM {OPS}.actions WHERE action_id"):
+            return [("written",)]   # the read-back of a deferred stop's outcome row: this scripted ledger took it
         return []
 
     def idx(self, needle: str) -> int:

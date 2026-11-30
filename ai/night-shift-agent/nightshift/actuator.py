@@ -52,6 +52,10 @@ KV_TIER_WINDOW_SOURCE = "tier_window_source"    # where that reading came from (
 KV_TIER_WINDOW_BASE = "tier_window_base"        # the tier state that half hour started with, before its reading
 _SOURCE_RANK = {"unknown": 0, "cached": 1, "ledger": 2}   # a reading from a better source is counted after a worse one
 _SOURCE_WORDS = {"unknown": "a budget with no value", "cached": "a cached budget", "ledger": "a ledger reading"}
+KV_UNRECORDED_OUTCOMES = "unrecorded_outcomes"  # outcomes of deferred stops the ledger could not take (see tick step 9)
+DEFERRED_STOP = ("the stop is asked for after this tick's records are written, because the ledger is reached through "
+                 "this cluster; its outcome is a second row for the same tick")
+POST_STOP_SQL_TIMEOUT_S = 30                    # deadline of a ledger statement sent right after a stop was asked for
 PIPELINE_CLASSES = ("bronze", "silver", "gold", "optimize")
 _FAILED_STATES = {"FAILED", "ERROR", "TIMED_OUT", "TIMEOUT", "CANCELED", "CANCELLED", "INTERNAL_ERROR"}
 _RUNNING_STATES = {"RUNNING", "ACTIVE", "IN_PROGRESS", "PENDING", "QUEUED", "STARTING"}
@@ -652,6 +656,7 @@ def tick(io: Any, store: Any, now: datetime | None = None, dry_run: bool = True,
     kv = kv_store.load()
     prev_tier = _previous_tier(kv, store, ops)
     ctx = build_context(io, store, now, kv=kv, notes=notes)
+    _write_unrecorded_outcomes(store, ops, ctx.kv, notes)
     window = _window_start(now).isoformat()
     counted = kv.get(KV_TIER_WINDOW) == window and bool(kv.get("prev_tier"))
     counted_source = kv.get(KV_TIER_WINDOW_SOURCE, "ledger")
@@ -746,8 +751,24 @@ def tick(io: Any, store: Any, now: datetime | None = None, dry_run: bool = True,
     executed: list[Action] = []
     outcomes: dict[str, Any] = {}
 
-    def act_and_record(a: Action, did: str | None) -> str:
-        """6. act (dry-run aware through io) + the action row. Returns the recorded status."""
+    deferred: list[dict[str, Any]] = []     # stops of the ledger's own cluster, carried out in step 9
+
+    def act_and_record(a: Action, did: str | None, approval: dict[str, str] | None = None) -> str:
+        """6. act (dry-run aware through io) + the action row. Returns the recorded status.
+
+        A stop of the cluster the ledger is reached through is not carried out here: once that cluster stops, nothing
+        more can be written. Its row is written as ``deferred`` and the stop is asked for in step 9, after the tick
+        row. ``approval`` (id and approver) is the approval the action is drained from; it is claimed and marked there
+        too. A deferred stop is not in ``executed``: the tick row is written before anyone knows how the stop went."""
+        if not dry_run and _is_own_cluster_stop(a, env.cluster_id):
+            outcomes[a.signature] = {"deferred": DEFERRED_STOP}
+            store.run_sql(ledger.insert_action(ops, {
+                "tick_id": tick_id, "action_signature": a.signature, "kind": a.kind, "target": a.target,
+                "params": a.params, "previous_value": a.previous_value, "reversible": a.reversible,
+                "decision_id": did, "status": "deferred", "result": outcomes[a.signature], "applied_at": None,
+            }, now=now))
+            deferred.append({"action": a, "decision_id": did, "approval": approval})
+            return "deferred"
         try:
             if a.kind == "statement_repair":
                 # applying a repair means recording it as an approved runbook for the statement's owner; this is a
@@ -861,6 +882,14 @@ def tick(io: Any, store: Any, now: datetime | None = None, dry_run: bool = True,
             notes.append(f"approval {aid}: re-evaluation denied ({d.rule_id} {d.reason}); left approved, not executed")
             store.run_sql(ledger.mark_approval_sql(ops, aid, "approved", note=f"DENIED_ON_EXECUTE {d.rule_id}: {d.reason}", now=now))
             continue
+        if not dry_run and _is_own_cluster_stop(a, env.cluster_id):
+            # carried out in step 9, and claimed there, right before the stop is asked for: a tick that fails on the
+            # way leaves the approval as the person left it, for the next tick
+            act_and_record(a, decision_ids.get(sig), approval={"id": aid, "by": by})
+            executed_sigs.add(sig)
+            notes.append(f"approval {aid}: {a.kind} on {a.target} is carried out after this tick's records are written "
+                         f"(approved by {by})")
+            continue
         claim = new_claim(tick_id, aid)
         claimed, why = claim_approval(store, ops, aid, claim, now)
         if not claimed:
@@ -962,23 +991,134 @@ def tick(io: Any, store: Any, now: datetime | None = None, dry_run: bool = True,
     # 8. drafting pass (run_tick --draft), after the tick row: grade ungraded watched statements and draft the silently
     #    wrong ones from this session's kernel, which can call ai_generate; the approvals drained above count as live
     #    drafts, and nothing in this tick waits on the pass (it can run for most of an hour)
-    #    A run that stopped its own cluster leaves the pass out: the stop was the tier's call (the budget is spent),
-    #    and the pass would start on the cluster this run just stopped
+    #    A run that stops its own cluster (step 9) leaves the pass out: the stop was the tier's call (the budget is
+    #    spent), and the pass would start on a cluster that is about to stop
     draft_report = None
-    if draft and _stopped_own_cluster(executed, env.cluster_id, dry_run):
-        why = f"this run stopped cluster {env.cluster_id}, which the pass runs on"
+    if draft and deferred:
+        why = f"this run stops cluster {env.cluster_id}, which the pass runs on, as its last step"
         notes.append(f"draft pass skipped: {why}")
         draft_report = {"entries": 0, "tables": [], "skipped": why}
     elif draft:
         draft_report = _safe_draft_pass(io, store, ops, watched or [], now, notes, tier=tier)
+    # 9. the stops deferred in step 6, last: everything this tick records is in the ledger. The outcome is one more
+    #    action row; when the ledger is already out of reach (the stop took effect) it stays in the state file, which
+    #    is not on the cluster, and the next tick that reaches the ledger writes it
+    for item in deferred:
+        approvals_executed += _finish_deferred_stop(io, store, ops, kv_store, ctx.kv, item, tick_id, now, notes, outcomes)
     return TickReport(tick_id, tier, prev_tier, actions, decisions, approvals, wake_consumed, dry_run, notes, outcomes,
                       approvals_executed=approvals_executed, draft=draft_report)
 
 
-def _stopped_own_cluster(executed: list[Action], cluster_id: str, dry_run: bool) -> bool:
-    """Whether this tick carried out a stop of the cluster its drafting pass runs on (planned, or drained from an
-    approval). A dry run carries nothing out."""
-    return not dry_run and any(a.kind == "cluster_stop" and a.target == cluster_id for a in executed)
+def _is_own_cluster_stop(a: Action, cluster_id: str) -> bool:
+    """A stop of the cluster the actuator's ledger connection runs on (``NS_CLUSTER_ID``)."""
+    return a.kind == "cluster_stop" and a.target == cluster_id and not a.params.get("requires_schedule_body")
+
+
+def _finish_deferred_stop(io: Any, store: Any, ops: str, kv_store: KVStore, kv: dict[str, Any], item: dict[str, Any],
+                          tick_id: str, now: datetime, notes: list[str], outcomes: dict[str, Any]) -> int:
+    """Step 9 for one deferred stop: claim its approval (if it has one), ask for the stop, record the outcome.
+    Returns 1 when an approval was executed, else 0.
+
+    The outcome is a record in the state file from before the stop is asked for until the ledger shows its row, so a
+    run that is killed, or whose ledger goes away with the cluster, loses nothing: the next tick writes the record.
+    Until the platform has answered, the record says ``unconfirmed``."""
+    from .drain import claim_approval, new_claim  # local import: drain imports this module
+
+    a: Action = item["action"]
+    approval = item.get("approval")
+    record: dict[str, Any] = json.loads(json.dumps({
+        "tick_id": tick_id, "decision_id": item.get("decision_id"), "at": now.isoformat(), "approval": None,
+        "status": "unconfirmed",
+        "result": {"unconfirmed": "the run ended before it recorded what the platform answered to the stop request"},
+        "action": {"signature": a.signature, "kind": a.kind, "target": a.target, "params": a.params,
+                   "previous_value": a.previous_value, "reversible": a.reversible},
+    }, default=str))
+
+    def settle() -> None:
+        """Write the record to the ledger; it leaves the state only when the ledger shows it."""
+        try:
+            # a short deadline: a statement sent to a cluster that has accepted a stop is not run, and the call
+            # would otherwise wait its full time for nothing
+            _write_stop_outcome(store, ops, record, timeout=POST_STOP_SQL_TIMEOUT_S)
+        except Exception as e:  # noqa: BLE001
+            if not any(r is record for r in kv.get(KV_UNRECORDED_OUTCOMES) or []):
+                kv[KV_UNRECORDED_OUTCOMES] = [*(kv.get(KV_UNRECORDED_OUTCOMES) or []), record]
+            kv_store.save(kv)
+            notes.append(f"{a.kind} on {a.target}: {record['status']}; its outcome could not be written to the ledger "
+                         f"({type(e).__name__}), which is reached through that cluster. It is kept in the actuator's "
+                         "state and written by the next tick that reaches the ledger")
+            return
+        kv[KV_UNRECORDED_OUTCOMES] = [r for r in kv.get(KV_UNRECORDED_OUTCOMES) or [] if r is not record]
+        kv_store.save(kv)
+
+    if approval:
+        claim = new_claim(tick_id, approval["id"])
+        claimed, why = claim_approval(store, ops, approval["id"], claim, now)
+        if not claimed:
+            notes.append(f"approval {approval['id']}: {why}; not executed here")
+            record.update(status="failed", result={"error": f"the approval was not this tick's to execute: {why}"})
+            outcomes[a.signature] = record["result"]
+            settle()
+            return 0
+        record["approval"] = {"id": approval["id"], "claim": claim}
+    kv[KV_UNRECORDED_OUTCOMES] = [*(kv.get(KV_UNRECORDED_OUTCOMES) or []), record]
+    kv_store.save(kv)
+    try:
+        outcome, status = _act(io, a, notes), "applied"
+    except Exception as e:  # noqa: BLE001
+        outcome, status = {"error": f"{type(e).__name__}: {e}"}, "failed"
+        notes.append(f"act failed: {a.kind} {a.target}: {outcome['error']}")
+    outcomes[a.signature] = outcome
+    record.update(status=status, result=json.loads(json.dumps(outcome, default=str)))
+    kv_store.save(kv)
+    settle()
+    if status == "applied" and approval:
+        notes.append(f"approval {approval['id']}: executed {a.kind} on {a.target} (applied, approved by {approval['by']})")
+        return 1
+    return 0
+
+
+def _write_stop_outcome(store: Any, ops: str, record: dict[str, Any], timeout: int = 300) -> None:
+    """The outcome row of a deferred stop (its own action id, beside the ``deferred`` row of the same tick), and the
+    mark on the approval it was drained from. Raises unless the ledger then shows the row: a store that takes a
+    statement and holds nothing (``run_tick.py --no-store``) has not written it. The statements can be run again: the
+    insert is keyed, and the mark matches only the row this drainer still holds."""
+    from . import ledger
+
+    a, at = record["action"], datetime.fromisoformat(record["at"])
+    status = record["status"]
+    action_id = ledger._sha16(record["tick_id"], a["signature"], "outcome")
+    store.run_sql(ledger.insert_action(ops, {
+        "action_id": action_id,
+        "tick_id": record["tick_id"], "action_signature": a["signature"], "kind": a["kind"], "target": a["target"],
+        "params": a["params"], "previous_value": a["previous_value"], "reversible": a["reversible"],
+        "decision_id": record["decision_id"], "status": status, "result": record["result"],
+        "applied_at": at if status == "applied" else None,
+    }, now=at), timeout=timeout)
+    if not store.run_sql(f"SELECT action_id FROM {ops}.actions WHERE action_id = {ledger.lit(action_id)}", timeout=timeout):
+        raise RuntimeError("the ledger does not show the outcome row")
+    approval = record.get("approval")
+    if approval and status in ("applied", "failed"):   # an unconfirmed stop leaves the claimed row to expire
+        note = f"applied by tick {record['tick_id'][:12]}" if status == "applied" else str((record["result"] or {}).get("error"))
+        store.run_sql(ledger.mark_approval_sql(ops, approval["id"], "executed" if status == "applied" else "failed",
+                                               note=note, now=at, claim=approval["claim"]), timeout=timeout)
+
+
+def _write_unrecorded_outcomes(store: Any, ops: str, kv: dict[str, Any], notes: list[str]) -> None:
+    """Write the outcomes an earlier tick could not (its ledger went away with the cluster it stopped, or the run was
+    killed). One the ledger still does not show stays in the state for the next tick."""
+    left: list[dict[str, Any]] = []
+    for record in kv.get(KV_UNRECORDED_OUTCOMES) or []:
+        try:
+            _write_stop_outcome(store, ops, record)
+            notes.append(f"{record['action']['kind']} on {record['action']['target']}: the outcome of tick "
+                         f"{record['tick_id'][:12]} ({record['status']}) is now written to the ledger")
+        except Exception as e:  # noqa: BLE001
+            left.append(record)
+            notes.append(f"{record['action']['kind']} on {record['action']['target']}: the outcome of tick "
+                         f"{record['tick_id'][:12]} is still not written ({type(e).__name__}); kept for the next tick")
+    if kv.get(KV_UNRECORDED_OUTCOMES) is not None:
+        kv[KV_UNRECORDED_OUTCOMES] = left
 
 
 def _previous_tier(kv: dict[str, Any], store: Any, ops: str) -> str | None:
