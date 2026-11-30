@@ -64,7 +64,8 @@ spark.sql(f"SELECT draft_id, model, validation, verdict, draft_sql FROM {ops}.re
 '''
 
 DECIDE = '''# Decide the approval named above. Set DECISION to "approve" or "reject", run the cell.
-# The row is updated only if it is still pending; approved_by is the identity this kernel runs as.
+# The row is updated only if it is still pending and not past its expires_at; approved_by is the identity this kernel
+# runs as.
 DECISION = "approve"
 NOTE = ""
 # A row whose kind is not statement_repair is a control-plane action the external actuator proposed (stop or resize a
@@ -90,11 +91,20 @@ _esc = lambda s: s.replace("\\\\", "\\\\\\\\").replace("'", "\\\\'")  # noqa: E7
 _who_sql = _esc(_who)
 _note_sql = _esc(NOTE)
 print(f"deciding {{APPROVAL_ID}} as {{_who}}")
-_row = spark.sql(f"SELECT status, get_json_object(action_json, '$.kind'), get_json_object(action_json, '$.target') FROM {{_ops}}.approvals WHERE approval_id = '{{APPROVAL_ID}}'").collect()
+# The ledger's clock: UTC wall time as a plain timestamp literal, which is how every writer of this table writes a
+# time. It is this decision's approved_at, and what expires_at is compared with (the tick that executes approvals
+# compares the same way, so the cell and the tick agree on which rows have expired).
+import datetime as _dt
+_at = _dt.datetime.now(_dt.timezone.utc).strftime("TIMESTAMP '%Y-%m-%d %H:%M:%S.%f'")
+_live = f"(expires_at IS NULL OR expires_at > {{_at}})"
+_row = spark.sql(f"SELECT status, get_json_object(action_json, '$.kind'), get_json_object(action_json, '$.target'), {{_live}} FROM {{_ops}}.approvals WHERE approval_id = '{{APPROVAL_ID}}'").collect()
 if not _row:
     raise ValueError(f"no approval {{APPROVAL_ID}}")
 if _row[0][0] != "pending":
     raise ValueError(f"approval {{APPROVAL_ID}} is {{_row[0][0]}}, not pending; nothing changed")
+if not _row[0][3]:
+    # still pending only because no tick has swept it yet; no tick executes a row past its expires_at
+    raise ValueError(f"approval {{APPROVAL_ID}} has expired (it is past its expires_at, and no tick executes it any more); nothing changed")
 _kind, _target = _row[0][1], _row[0][2]
 _is_repair = _kind == "statement_repair"
 print(f"kind: {{_kind}} on {{_target}}")
@@ -106,18 +116,30 @@ if _status == "approved" and not _is_repair and _named != APPROVAL_ID:
                      f"to approve it{{_left}}; nothing changed")
 _suffix = f"{{_status}} by {{_who_sql}}: workbench" + (f"; {{_note_sql}}" if NOTE else "")
 spark.sql(f"""UPDATE {{_ops}}.approvals
-SET status = '{{_status}}', approved_by = '{{_who_sql}}', approved_at = current_timestamp(),
+SET status = '{{_status}}', approved_by = '{{_who_sql}}', approved_at = {{_at}},
     note = CASE WHEN note IS NULL THEN '{{_suffix}}' ELSE CONCAT(note, ' | ', '{{_suffix}}') END
-WHERE approval_id = '{{APPROVAL_ID}}' AND status = 'pending'""")
+WHERE approval_id = '{{APPROVAL_ID}}' AND status = 'pending' AND {{_live}}""")
 spark.sql(f"SELECT approval_id, status, approved_by, approved_at, expires_at FROM {{_ops}}.approvals WHERE approval_id = '{{APPROVAL_ID}}'").show(truncate=False)
-# The UPDATE changes the row only while it is still pending. If it expired, or someone else decided it, between the
-# check above and the write, this cell changed nothing: read the row back before saying what happened.
-_after = spark.sql(f"SELECT status, approved_by FROM {{_ops}}.approvals WHERE approval_id = '{{APPROVAL_ID}}'").collect()
-if not _after or (_after[0][0], _after[0][1]) != (_status, _who):
-    _found = "gone" if not _after else _after[0][0] + (f" by {{_after[0][1]}}" if _after[0][1] else "")
-    raise ValueError(f"approval {{APPROVAL_ID}} is {{_found}}: it stopped being pending while this cell ran; nothing changed")
+# The UPDATE changes the row only while it is still pending and not expired. If it expired, or someone else decided it,
+# between the check above and the write, this cell changed nothing: read the row back before saying what happened.
+# This cell's own decision is known by its approved_by and approved_at, not by the row's status: a tick can pick an
+# approved row up (executing, then executed or failed) before this read, and the approval was still this cell's.
+_mine = spark.sql(f"SELECT status FROM {{_ops}}.approvals WHERE approval_id = '{{APPROVAL_ID}}' AND approved_by = '{{_who_sql}}' AND approved_at = {{_at}}").collect()
+if not _mine:
+    _after = spark.sql(f"SELECT status, approved_by, {{_live}} FROM {{_ops}}.approvals WHERE approval_id = '{{APPROVAL_ID}}'").collect()
+    if not _after:
+        _found, _why = "gone", "it stopped being pending while this cell ran"
+    elif _after[0][0] == "pending":
+        _found, _why = "still pending", ("it expired while this cell ran" if not _after[0][2] else "this cell's update did not match it")
+    else:
+        _found = _after[0][0] + (f" by {{_after[0][1]}}" if _after[0][1] else "")
+        _why = "it stopped being pending while this cell ran"
+    raise ValueError(f"approval {{APPROVAL_ID}} is {{_found}}: {{_why}}; nothing changed")
+_now = _mine[0][0]
 if _status != "approved":
     print("rejected: recorded; the draft is never applied" if _is_repair else f"rejected: recorded; the {{_kind}} is never executed")
+elif _now != "approved":
+    print(f"approved: recorded; a tick has already picked the approval up (the row is {{_now}} now)")
 elif _is_repair:
     print("approved: the next scheduled heartbeat tick (within 30 minutes) re-checks it through the gate and writes the runbook row")
 else:

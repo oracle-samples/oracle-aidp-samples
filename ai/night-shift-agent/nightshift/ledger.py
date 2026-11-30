@@ -540,15 +540,27 @@ def _decide_approval_sql(ops: str, approval_id: str, status: str, approved_by: s
     sets = [f"status = {lit(status)}", f"approved_by = {lit(approved_by)}", f"approved_at = {lit(_now(now))}"]
     if note is not None:
         sets.append(f"note = {_note_append_expr(f'{status} by {approved_by}: {note}')}")
+    # a row past its expires_at stays pending until a tick sweeps it, and no tick executes it (approved_unexecuted_sql):
+    # it is not decided here either
     return (
         f"UPDATE {ops}.approvals SET {', '.join(sets)}\n"
-        f"WHERE approval_id = {lit(approval_id)} AND status = 'pending'"
+        f"WHERE approval_id = {lit(approval_id)} AND status = 'pending' "
+        f"AND (expires_at IS NULL OR expires_at > {lit(_now(now))})"
     )
 
 
+def decided_approval_sql(ops: str, approval_id: str, approved_by: str, now: datetime) -> str:
+    """Read-back for approve_sql / reject_sql called with the same ``approved_by`` and ``now``: the row's status when
+    that statement decided it, no row when it matched nothing. The decision is known by who made it and when, not by
+    the status, because a tick can pick an approved row up (executing, executed, failed) before the read.
+    Columns: status."""
+    return (f"SELECT status FROM {ops}.approvals WHERE approval_id = {lit(approval_id)} "
+            f"AND approved_by = {lit(approved_by)} AND approved_at = {lit(now)}")
+
+
 def approve_sql(ops: str, approval_id: str, approved_by: str, note: str | None = None, now: datetime | None = None) -> str:
-    """pending -> approved. Records approved_by / approved_at; ``note`` (if given) is appended to the
-    existing note so the quarantine reason written by the gate is kept."""
+    """pending -> approved, for a row not past its expires_at. Records approved_by / approved_at; ``note`` (if given)
+    is appended to the existing note so the quarantine reason written by the gate is kept."""
     return _decide_approval_sql(ops, approval_id, "approved", approved_by, note, now)
 
 

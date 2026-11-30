@@ -1189,6 +1189,8 @@ def test_approve_script_runs_against_injected_store(capsys):
             self.sql.append(sql)
             if sql.startswith("SELECT approval_id, status"):
                 return [("ap-1", "approved", "reviewer", T0, "budget.big_resize | approved by reviewer: profile=DEFAULT")]
+            if sql.startswith("SELECT status FROM"):        # the row this call decided
+                return [("approved",)]
             return []
 
         def close(self):
@@ -1200,7 +1202,7 @@ def test_approve_script_runs_against_injected_store(capsys):
     out = capsys.readouterr().out
     assert '"status": "approved"' in out and "next actuator tick" in out
     io2 = Io()
-    io2.run_sql = lambda sql, timeout=300: [("ap-1", "executed", "reviewer", T0, "")] if sql.startswith("SELECT") else []
+    io2.run_sql = lambda sql, timeout=300: [("ap-1", "executed", "reviewer", T0, "")] if sql.startswith("SELECT approval_id") else []
     assert mod.main(["reject", "ap-1", "--by", "reviewer"], io=io2) == 1  # not pending any more
 
 def test_actuator_refuses_service_or_unlisted_approver(monkeypatch):

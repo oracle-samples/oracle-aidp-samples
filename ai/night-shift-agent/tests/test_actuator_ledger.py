@@ -323,6 +323,82 @@ def test_a_tick_of_the_earlier_version_in_another_half_hour_does_not_count():
     assert report.tier == "low_compute"
 
 
+# ----------------------------------------------------------------------------- scripts/approve.py on the real table
+def _approve_script():
+    import importlib.util
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location("ns_approve_script", Path(__file__).resolve().parents[1] / "scripts" / "approve.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class _ScriptStore(DuckStore):
+    """The store the script writes through; ``after_update`` is what a tick does to the row right after its UPDATE."""
+
+    def __init__(self, after_update=None):
+        super().__init__(ROW_LOW)
+        self.after_update = after_update
+
+    def run_sql(self, sql, timeout=300):
+        rows = super().run_sql(sql, timeout)
+        if sql.startswith("UPDATE") and "approved_by" in sql and self.after_update:
+            self.after_update()
+        return rows
+
+
+def _pending_row(store, expires_in=timedelta(hours=24)):
+    """A pending approval opened an hour ago. The script reads the real clock, so does this."""
+    from datetime import datetime, timezone
+
+    now = datetime.now(timezone.utc)
+    store.run_sql(L.insert_approval(store_ops(), {
+        "tick_id": "t1", "action_signature": "sig-1", "decision_id": "d1", "note": "held", "status": "pending",
+        "action_json": {"kind": "cluster_update", "target": "c1", "params": {}}, "expires_at": now + expires_in},
+        now=now - timedelta(hours=1)))
+    return store.rows("SELECT approval_id FROM {ops}.approvals")[0][0]
+
+
+@pytest.mark.parametrize("cmd", ["approve", "reject"])
+def test_the_approve_script_does_not_decide_a_pending_row_that_is_past_its_expiry(cmd, capsys):
+    """A row stays ``pending`` after its expires_at until a tick sweeps it, and no tick executes it any more."""
+    store = _ScriptStore()
+    aid = _pending_row(store, expires_in=-timedelta(hours=1))
+
+    code = _approve_script().main([cmd, aid, "--by", "reviewer"], io=store)
+
+    out = capsys.readouterr().out
+    assert code == 1 and "past its expires_at" in out and "nothing changed" in out and "next actuator tick" not in out
+    assert store.rows("SELECT status, approved_by FROM {ops}.approvals") == [("pending", None)]
+
+
+def test_the_approve_script_reports_its_approval_when_a_tick_picks_the_row_up_before_the_read_back(capsys):
+    from datetime import datetime, timezone
+
+    store = _ScriptStore()
+    aid = _pending_row(store)
+    store.after_update = lambda: store.con.execute(store._t(L.claim_approval_sql(store_ops(), aid, "claim-1", datetime.now(timezone.utc))))
+
+    code = _approve_script().main(["approve", aid, "--by", "reviewer"], io=store)
+
+    out = capsys.readouterr().out
+    assert code == 0 and "approved: recorded" in out and "executing" in out and "nothing changed" not in out
+    assert store.rows("SELECT status, approved_by FROM {ops}.approvals") == [("executing", "reviewer")]
+
+
+def test_the_approve_script_says_nothing_changed_for_a_row_someone_else_decided(capsys):
+    from datetime import datetime, timezone
+
+    store = _ScriptStore()
+    aid = _pending_row(store)
+    store.run_sql(L.reject_sql(store_ops(), aid, "lee", now=datetime.now(timezone.utc)))
+
+    code = _approve_script().main(["approve", aid, "--by", "reviewer"], io=store)
+
+    assert code == 1 and "row was not pending (status=rejected); nothing changed" in capsys.readouterr().out
+
+
 def test_a_tick_the_earlier_version_recorded_without_a_mode_counts_for_both_modes():
     io, store = FakeIO(), DuckStore(ROW_LOW)
     key = _earlier_version_tick(store, dry_run=False)
@@ -331,3 +407,15 @@ def test_a_tick_the_earlier_version_recorded_without_a_mode_counts_for_both_mode
     for dry_run in (True, False):
         report = tick(io, store, now=T0 + timedelta(minutes=4), dry_run=dry_run, kv_store=MemoryKV())
         assert report.tier == "unchanged"
+
+
+def test_the_approve_script_does_not_take_an_earlier_decision_by_the_same_name_for_its_own(capsys):
+    from datetime import datetime, timezone
+
+    store = _ScriptStore()
+    aid = _pending_row(store)
+    store.run_sql(L.reject_sql(store_ops(), aid, "reviewer", now=datetime.now(timezone.utc) - timedelta(minutes=10)))
+
+    code = _approve_script().main(["approve", aid, "--by", "reviewer"], io=store)
+
+    assert code == 1 and "row was not pending (status=rejected); nothing changed" in capsys.readouterr().out

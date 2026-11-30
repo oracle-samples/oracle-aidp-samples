@@ -6,6 +6,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import re
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -28,8 +29,9 @@ def test_committed_notebook_matches_the_generator():
 
 
 class _Spark:
-    """`after` is (status, approved_by) as the cell's read-back finds the row once its UPDATE ran; by default the row
-    is as this cell decided it. Another value stands for an UPDATE that matched no row."""
+    """Scripted answers. `after` is (status, approved_by) as the cell finds the row once its UPDATE ran and matched no
+    row; by default the UPDATE matched, and the row is as this cell decided it. The cell on the real table is further
+    down (``_LedgerSpark``)."""
 
     def __init__(self, who, kind="statement_repair", after=None):
         self.who, self.kind, self.after, self.sql_seen = who, kind, after, []
@@ -42,10 +44,12 @@ class _Spark:
             def collect(self):
                 if q.startswith("SELECT current_user()"):
                     return [(outer.who,)]
-                if q.startswith("SELECT status, approved_by"):
+                if q.startswith("SELECT status FROM"):          # the row this cell decided, by approved_by / approved_at
                     update = next(s for s in outer.sql_seen if s.startswith("UPDATE"))
-                    return [outer.after or (re.search(r"SET status = '(\w+)'", update).group(1), outer.who)]
-                return [("pending", outer.kind, "c1")]
+                    return [] if outer.after else [(re.search(r"SET status = '(\w+)'", update).group(1),)]
+                if q.startswith("SELECT status, approved_by"):  # what the row is, when the UPDATE matched nothing
+                    return [(*outer.after, True)]
+                return [("pending", outer.kind, "c1", True)]
 
             def show(self, *a, **k):
                 return None
@@ -65,7 +69,8 @@ def test_decide_cell_escapes_the_approver_and_the_note_the_way_the_ledger_does(w
     assert "''" not in update.replace("' | ', '", "")                      # no doubled-quote "escape" anywhere
     if note:
         assert L.lit(f"approved by {who}: workbench; {note}") in update
-    assert update.rstrip().endswith("WHERE approval_id = '0123456789abcdef' AND status = 'pending'")
+    assert re.search(r"WHERE approval_id = '0123456789abcdef' AND status = 'pending' AND \(expires_at IS NULL OR "
+                     r"expires_at > TIMESTAMP '[0-9: .-]{26}'\)$", update.rstrip())
 
 
 def _decide(cell_edits=(), kind="statement_repair", after=None):
@@ -167,7 +172,7 @@ def test_the_committed_notebook_approves_a_control_plane_row_only_when_the_switc
     decide, kernel, spark = _run_notebook(typed, 'ALLOW_CONTROL_PLANE_FOR = "fedcba9876543210"')
     exec(compile(decide, "decide_cell", "exec"), kernel)
     update = next(q for q in spark.sql_seen if q.startswith("UPDATE"))
-    assert "status = 'approved'" in update and update.rstrip().endswith("WHERE approval_id = 'fedcba9876543210' AND status = 'pending'")
+    assert "status = 'approved'" in update and "WHERE approval_id = 'fedcba9876543210' AND status = 'pending' AND (expires_at" in update
 
 
 @pytest.mark.parametrize("typed", ["APPROVAL_ID = 1234567890123456", 'APPROVAL_ID = "0123456789ABCDEF"', 'APPROVAL_ID = " 0123456789abcdef"',
@@ -229,3 +234,135 @@ def test_the_notebook_says_which_kinds_it_lists_and_what_approving_each_does():
     decide, spark = _decide()                                  # a statement_repair is decided as before
     exec(compile(decide, "decide_cell", "exec"), {"spark": spark})
     assert any(q.startswith("UPDATE") and "status = 'approved'" in q for q in spark.sql_seen)
+
+
+# ----------------------------------------------------------------------------- the Decide cell on the real table
+class _LedgerSpark:
+    """``spark.sql`` over the real approvals table (the ledger's DDL and statements, in duckdb). Only current_user()
+    is scripted. ``before_update`` / ``after_update`` stand for what someone else does to the row at that moment."""
+
+    def __init__(self, con, who="priya", before_update=None, after_update=None):
+        self.con, self.who, self.before_update, self.after_update = con, who, before_update, after_update
+
+    def sql(self, q):
+        if q.startswith("SELECT current_user()"):
+            rows = [(self.who,)]
+        else:
+            if q.startswith("UPDATE") and self.before_update:
+                self.before_update()
+            cur = self.con.execute(q)
+            rows = cur.fetchall() if cur.description else []
+            if q.startswith("UPDATE") and self.after_update:
+                self.after_update()
+
+        class _R:
+            def collect(self):
+                return rows
+
+            def show(self, *a, **k):
+                return None
+
+        return _R()
+
+
+def _pending(ops, con, expires_in=timedelta(hours=24), kind="statement_repair"):
+    """A pending approval as the gate opens one; returns its id. The cell reads the real clock, so does this."""
+    now = datetime.now(timezone.utc)
+    con.execute(L.insert_approval(ops, {
+        "tick_id": "t1", "action_signature": "sig-1", "decision_id": "d1",
+        "action_json": {"kind": kind, "target": "c1", "params": {}}, "note": "held", "status": "pending",
+        "expires_at": now + expires_in}, now=now - timedelta(hours=1)))
+    return con.execute(f"SELECT approval_id FROM {ops}.approvals").fetchone()[0]
+
+
+def _run_decide(ops, aid, spark, cell_edits=()):
+    decide = next(c["source"] for c in _gen().cells(ops, aid) if c["cell_type"] == "code" and "DECISION = " in c["source"])
+    for old, new in cell_edits:
+        assert old in decide
+        decide = decide.replace(old, new)
+    exec(compile(decide, "decide_cell", "exec"), {"spark": spark})
+
+
+def _row(ops, con):
+    return con.execute(f"SELECT status, approved_by FROM {ops}.approvals").fetchone()
+
+
+def test_the_decide_cell_approves_and_rejects_a_live_pending_row(ops_db, capsys):
+    ops, con = ops_db
+    aid = _pending(ops, con)
+    _run_decide(ops, aid, _LedgerSpark(con))
+    assert _row(ops, con) == ("approved", "priya") and "approved:" in capsys.readouterr().out
+    con.execute(f"DELETE FROM {ops}.approvals")
+    aid = _pending(ops, con)
+    _run_decide(ops, aid, _LedgerSpark(con), [('DECISION = "approve"', 'DECISION = "reject"')])
+    assert _row(ops, con) == ("rejected", "priya")
+
+
+@pytest.mark.parametrize("decision", ["approve", "reject"])
+def test_the_decide_cell_does_not_decide_a_pending_row_that_is_past_its_expiry(ops_db, decision, capsys):
+    """A row stays ``pending`` after its expires_at until a tick sweeps it. No tick executes it any more (the drain
+    reads rows that are not past expires_at), so the cell must not approve it and say a tick will execute it."""
+    ops, con = ops_db
+    aid = _pending(ops, con, expires_in=-timedelta(hours=1))
+    with pytest.raises(ValueError, match="expired.*nothing changed"):
+        _run_decide(ops, aid, _LedgerSpark(con), [('DECISION = "approve"', f'DECISION = "{decision}"')])
+    assert _row(ops, con) == ("pending", None)
+    assert "approved:" not in capsys.readouterr().out
+
+
+def test_the_decide_cell_writes_nothing_when_the_row_expires_between_its_check_and_its_write(ops_db):
+    ops, con = ops_db
+    aid = _pending(ops, con)
+
+    def time_passes():
+        con.execute(f"UPDATE {ops}.approvals SET expires_at = {L.lit(datetime.now(timezone.utc) - timedelta(minutes=1))}")
+
+    with pytest.raises(ValueError, match="still pending: it expired while this cell ran; nothing changed"):
+        _run_decide(ops, aid, _LedgerSpark(con, before_update=time_passes))
+    assert _row(ops, con) == ("pending", None)
+
+
+@pytest.mark.parametrize("outcome", ["executing", "executed", "failed"])
+def test_the_decide_cell_reports_its_approval_when_a_tick_picks_the_row_up_before_the_read_back(ops_db, outcome, capsys):
+    """The drain can claim an approved row (``executing``) and finish it (``executed`` / ``failed``) between the cell's
+    UPDATE and its read-back. The approval was this cell's all the same: it must say so, not "nothing changed"."""
+    ops, con = ops_db
+    aid = _pending(ops, con, kind="statement_repair")
+
+    def a_tick_drains_it():
+        now = datetime.now(timezone.utc)
+        con.execute(L.claim_approval_sql(ops, aid, "claim-1", now))
+        if outcome != "executing":
+            con.execute(L.mark_approval_sql(ops, aid, outcome, note="by tick", now=now, claim="claim-1"))
+
+    _run_decide(ops, aid, _LedgerSpark(con, after_update=a_tick_drains_it))
+
+    assert _row(ops, con) == (outcome, "priya")
+    said = capsys.readouterr().out
+    assert "approved: recorded" in said and outcome in said
+
+
+def test_the_decide_cell_says_so_when_someone_else_decides_the_row_between_its_check_and_its_write(ops_db):
+    ops, con = ops_db
+    aid = _pending(ops, con)
+
+    def lee_approves():
+        con.execute(L.approve_sql(ops, aid, "lee", now=datetime.now(timezone.utc)))
+
+    with pytest.raises(ValueError, match="is approved by lee.*nothing changed"):
+        _run_decide(ops, aid, _LedgerSpark(con, before_update=lee_approves))
+    assert _row(ops, con) == ("approved", "lee")
+
+
+def test_the_decide_cell_does_not_take_an_earlier_decision_by_the_same_person_for_its_own(ops_db):
+    """The same reviewer rejected the row a moment ago (another tab). This cell's UPDATE then matches nothing, and the
+    row carries this reviewer's name all the same: what tells the two decisions apart is when each was made."""
+    ops, con = ops_db
+    aid = _pending(ops, con)
+
+    def priya_rejects_elsewhere():
+        con.execute(L.reject_sql(ops, aid, "priya", now=datetime.now(timezone.utc) - timedelta(seconds=30)))
+
+    with pytest.raises(ValueError, match="is rejected by priya.*nothing changed"):
+        _run_decide(ops, aid, _LedgerSpark(con, before_update=priya_rejects_elsewhere))
+    assert _row(ops, con) == ("rejected", "priya")

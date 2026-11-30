@@ -92,6 +92,9 @@ def main(argv: list[str] | None = None, io: Any | None = None) -> int:
             print(format_pending(io.run_sql(sql)))
             return 0
         io.run_sql(sql)
+        # whether the UPDATE decided the row is read by who decided it and when, not by its status: a tick can pick an
+        # approved row up before this read
+        decided = io.run_sql(ledger.decided_approval_sql(env.ops, args.approval_id, args.by, now))
         rows = io.run_sql(f"SELECT approval_id, status, approved_by, approved_at, note FROM {env.ops}.approvals "
                           f"WHERE approval_id = {ledger.lit(args.approval_id)}")
         if not rows:
@@ -101,10 +104,15 @@ def main(argv: list[str] | None = None, io: Any | None = None) -> int:
         status = row[1]
         print(json.dumps({"approval_id": row[0], "status": status, "approved_by": row[2],
                           "approved_at": str(row[3]), "note": row[4]}, indent=1, default=str))
-        if status != {"approve": "approved", "reject": "rejected"}[args.cmd]:
-            print(f"row was not pending (status={status}); nothing changed")
+        if not decided:
+            if status == "pending":
+                print("row is still pending but past its expires_at (no tick executes it any more); nothing changed")
+            else:
+                print(f"row was not pending (status={status}); nothing changed")
             return 1
-        if args.cmd == "approve":
+        if args.cmd == "approve" and status != "approved":
+            print(f"approved: recorded; a tick has already picked the approval up (status={status})")
+        elif args.cmd == "approve":
             print("approved: the next actuator tick executes it through the gate (python scripts/run_tick.py)")
         return 0
     finally:
