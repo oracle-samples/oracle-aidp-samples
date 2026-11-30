@@ -528,3 +528,226 @@ def test_the_state_is_not_held_while_a_drafting_pass_runs_in_a_half_hour_already
     rep = run(WatchingIO(out), store, kv, draft=True, watched=[W1])
 
     assert rep.tier == "unchanged" and seen == [False]
+
+
+# ----------------------------------------------------------------------------- a stop while a drafting pass runs
+def test_another_run_does_not_stop_the_cluster_while_a_drafting_pass_is_running_on_it():
+    """A preview launches its drafting pass, which runs on the cluster for up to an hour, and lets go of the state so
+    that other runs are not refused meanwhile. A run with --apply that starts during the pass finds the cluster
+    without job runs: it must not take it for idle and stop it under the pass. Once the pass has ended, it may."""
+    out = {"outputs": [{"output_type": "stream", "text": json.dumps(SUMMARY) + "\n"}]}
+    kv, during = MemoryKV({"prev_tier": "paused"}), []
+
+    class PassIO(KernelIO):
+        def run_code(self, code, timeout=300):
+            applying = FakeIO()
+            rep = run(applying, DraftStore(graded=[], needing=[], budget_rows=[ROW_NORMAL]), kv,
+                      now=T0 + timedelta(minutes=5), dry_run=False)
+            during.append(([c[0] for c in applying.calls if c[0] == "stop_cluster"], rep.notes))
+            return super().run_code(code, timeout)
+
+    preview = PassIO(out)
+    run(preview, DraftStore(graded=[SHA["a"]], needing=[SHA["a"]], budget_rows=[ROW_NORMAL]), kv, draft=True, watched=[W1])
+
+    (stops, notes), = during
+    assert stops == [] and any("a drafting pass is running on cluster" in n for n in notes)
+    # the pass has ended: the next applying run stops the idle cluster
+    later = FakeIO()
+    run(later, DraftStore(graded=[], needing=[], budget_rows=[ROW_NORMAL]), kv, now=T0 + timedelta(minutes=35), dry_run=False)
+    assert [c[0] for c in later.calls if c[0] == "stop_cluster"] == ["stop_cluster"]
+    assert not kv.data.get("drafting_passes")
+
+
+def test_a_drafting_pass_whose_run_died_stops_counting_once_its_time_is_up(monkeypatch):
+    """The run that launched the pass is killed, so nobody takes its mark out of the state. The mark says until when
+    the pass can run; after that the cluster is idle again."""
+    out = {"outputs": [{"output_type": "stream", "text": json.dumps(SUMMARY) + "\n"}]}
+    kv = MemoryKV({"prev_tier": "paused"})
+
+    class KilledIO(KernelIO):
+        def run_code(self, code, timeout=300):
+            raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        run(KilledIO(out), DraftStore(graded=[SHA["a"]], needing=[SHA["a"]], budget_rows=[ROW_NORMAL]), kv, draft=True, watched=[W1])
+    assert len(kv.data["drafting_passes"]) == 1
+
+    soon, much_later = FakeIO(), FakeIO()
+    run(soon, DraftStore(graded=[], needing=[], budget_rows=[ROW_NORMAL]), kv, now=T0 + timedelta(minutes=30), dry_run=False)
+    two_hours_on = datetime.now(timezone.utc) + timedelta(hours=2)
+    monkeypatch.setattr(A, "_wall_clock", lambda: two_hours_on)
+    run(much_later, DraftStore(graded=[], needing=[], budget_rows=[ROW_NORMAL]), kv, now=T0 + timedelta(hours=2), dry_run=False)
+
+    assert [c[0] for c in soon.calls if c[0] == "stop_cluster"] == []
+    assert [c[0] for c in much_later.calls if c[0] == "stop_cluster"] == ["stop_cluster"]
+
+
+def test_a_pass_the_client_gave_up_waiting_for_still_counts_until_its_time_is_up():
+    """The client deadline passes and the kernel session is left open so the heartbeat can finish: the pass is still
+    running on the cluster, so its mark stays."""
+    kv = MemoryKV({"prev_tier": "paused"})
+    io = KernelIO({"status": "pending", "outputs": []})
+
+    run(io, DraftStore(graded=[SHA["a"]], needing=[SHA["a"]], budget_rows=[ROW_NORMAL]), kv, draft=True, watched=[W1])
+
+    assert len(kv.data["drafting_passes"]) == 1
+
+
+# ----------------------------------------------------------------------------- the mark a drafting pass leaves
+def _mark(cluster, minutes=60, pass_id="other-pass"):
+    """A mark as a pass in another run left it: live for ``minutes`` more by the wall clock."""
+    return {"id": pass_id, "cluster": cluster, "until": (datetime.now(timezone.utc) + timedelta(minutes=minutes)).isoformat()}
+
+
+def _apply(io, kv, minute, row=ROW_NORMAL):
+    return run(io, DraftStore(graded=[], needing=[], budget_rows=[row]), kv, now=T0 + timedelta(minutes=minute), dry_run=False)
+
+
+def test_a_resize_put_off_while_a_pass_runs_is_carried_out_when_the_pass_has_ended():
+    """A resize the gate refuses because a pass is running is not an attempt that failed: however many applying ticks
+    go by under the pass, the loop guard does not then refuse the resize for good."""
+    from helpers import ROW_LOW
+
+    io = FakeIO()
+    io.clusters[io.env.cluster_id].update(minWorkers=1, maxWorkers=5, autoStopInMinutes=15)   # wants 1..3 at low_compute
+    kv = MemoryKV({"prev_tier": "low_compute", "drafting_passes": [_mark(io.env.cluster_id)]})
+
+    for minute in (0, 30, 60):
+        report = _apply(io, kv, minute, ROW_LOW)
+        assert any("safety.active_runs" in n for n in report.notes) and io.mutations("update_cluster_workers") == []
+    kv.data["drafting_passes"] = []
+
+    _apply(io, kv, 90, ROW_LOW)
+    assert [c[1:4] for c in io.mutations("update_cluster_workers")] == [(io.env.cluster_id, 1, 3)]
+
+
+def test_a_pass_launched_in_a_half_hour_already_recorded_leaves_its_mark_too():
+    out = {"outputs": [{"output_type": "stream", "text": json.dumps(SUMMARY) + "\n"}]}
+    kv, during = MemoryKV({"prev_tier": "paused"}), []
+
+    class PassIO(KernelIO):
+        def run_code(self, code, timeout=300):
+            applying = FakeIO()
+            _apply(applying, kv, 5)
+            during.append([c[0] for c in applying.calls if c[0] == "stop_cluster"])
+            return super().run_code(code, timeout)
+
+    store = DraftStore(graded=[SHA["a"]], needing=[SHA["a"]], budget_rows=[ROW_NORMAL], replayed=True)
+    rep = run(PassIO(out), store, kv, draft=True, watched=[W1])
+
+    assert rep.tier == "unchanged" and during == [[]] and not kv.data.get("drafting_passes")
+
+
+def test_a_pass_on_one_cluster_does_not_keep_another_cluster_running():
+    io = FakeIO()
+    own = io.env.cluster_id
+    io.clusters["c-other"] = {"key": "c-other", "displayName": "Other", "state": "ACTIVE", "minWorkers": 1, "maxWorkers": 1,
+                              "autoStopInMinutes": 5, "workerShape": "amd.generic"}
+    kv = MemoryKV({"prev_tier": "paused", "managed_clusters": [own, "c-other"], "drafting_passes": [_mark(own)]})
+
+    _apply(io, kv, 0)
+
+    assert [c[1] for c in io.calls if c[0] == "stop_cluster"] == ["c-other"]
+
+
+def test_each_pass_has_its_own_mark():
+    out = {"outputs": [{"output_type": "stream", "text": json.dumps(SUMMARY) + "\n"}]}
+    other = _mark("cluster-elsewhere")
+    kv, during = MemoryKV({"prev_tier": "normal", "drafting_passes": [other]}), []
+
+    class PassIO(KernelIO):
+        def run_code(self, code, timeout=300):
+            during.append(list(kv.data["drafting_passes"]))
+            return super().run_code(code, timeout)
+
+    run(PassIO(out), DraftStore(graded=[SHA["a"]], needing=[SHA["a"]], budget_rows=[ROW_NORMAL]), kv, draft=True, watched=[W1])
+
+    assert len(during[0]) == 2 and other in during[0]          # this pass's mark beside the other one
+    assert kv.data["drafting_passes"] == [other]               # and only its own is taken out
+
+
+def test_a_mark_whose_time_is_up_is_dropped_from_the_state():
+    io = FakeIO()
+    kv = MemoryKV({"prev_tier": "normal", "drafting_passes": [_mark(io.env.cluster_id, minutes=-1)]})
+
+    _apply(io, kv, 0)
+
+    assert kv.data["drafting_passes"] == []
+
+
+def test_the_mark_is_written_and_taken_out_while_the_state_is_held():
+    import contextlib
+
+    class WatchedKV(MemoryKV):
+        held, log = False, None
+
+        @contextlib.contextmanager
+        def hold(self):
+            self.held = True
+            try:
+                yield
+            finally:
+                self.held = False
+
+        def save(self, kv):
+            before, after = len(self.data.get("drafting_passes") or []), len(kv.get("drafting_passes") or [])
+            if before != after:
+                self.log.append((after - before, self.held))
+            super().save(kv)
+
+    kv = WatchedKV({"prev_tier": "normal"})
+    kv.log = []
+    out = {"outputs": [{"output_type": "stream", "text": json.dumps(SUMMARY) + "\n"}]}
+
+    run(KernelIO(out), DraftStore(graded=[SHA["a"]], needing=[SHA["a"]], budget_rows=[ROW_NORMAL]), kv, draft=True, watched=[W1])
+
+    assert kv.log == [(1, True), (-1, True)]
+
+
+def test_a_pass_that_never_reached_the_kernel_leaves_no_mark():
+    """The pass fails before anything runs on the cluster (here the read of what to grade). Nothing is running, so
+    nothing keeps the cluster from being stopped for the next hour."""
+    class NoWorkList(DraftStore):
+        def run_sql(self, sql, timeout=300):
+            if ") g" in sql and "WHERE verdict IN" in sql:
+                raise RuntimeError("kernel error: the read of graded statements failed")
+            return super().run_sql(sql, timeout)
+
+    io = KernelIO({"outputs": []})
+    kv = MemoryKV({"prev_tier": "normal"})
+    store = NoWorkList(graded=[], needing=[], budget_rows=[ROW_NORMAL])
+
+    rep = run(io, store, kv, draft=True, watched=[W1])
+
+    assert io.codes == [] and "error" in rep.draft and not kv.data.get("drafting_passes")
+
+
+def test_a_mark_is_kept_by_the_wall_clock_whatever_time_a_run_is_told_it_is(monkeypatch):
+    """--now is for replaying a half hour. A run told it is three hours later must not take a running pass's mark for
+    expired; when the wall clock says the pass's time is up, it is."""
+    io = FakeIO()
+    kv = MemoryKV({"prev_tier": "paused", "drafting_passes": [_mark(io.env.cluster_id, minutes=30)]})
+
+    _apply(io, kv, 180)
+    assert [c[0] for c in io.calls if c[0] == "stop_cluster"] == [] and len(kv.data["drafting_passes"]) == 1
+
+    later = datetime.now(timezone.utc) + timedelta(minutes=31)
+    monkeypatch.setattr(A, "_wall_clock", lambda: later)
+    _apply(io, kv, 210)
+    assert [c[0] for c in io.calls if c[0] == "stop_cluster"] == ["stop_cluster"]
+
+
+def test_a_state_that_cannot_be_written_for_the_pass_does_not_make_the_half_hour_tick_again():
+    """The half hour is already recorded and only the drafting pass is asked for. Its mark cannot be saved: the run
+    fails there. It must not go on to plan and act a second time in a half hour that already ticked."""
+    class FullDisk(MemoryKV):
+        def save(self, kv):
+            raise OSError("No space left on device")
+
+    io = KernelIO({"outputs": []}, dry_run=False)
+    store = DraftStore(graded=[SHA["a"]], needing=[SHA["a"]], budget_rows=[ROW_NORMAL], replayed=True)
+
+    with pytest.raises(OSError, match="No space left"):
+        run(io, store, FullDisk({"prev_tier": "paused"}), dry_run=False, draft=True, watched=[W1])
+    assert io.mutations() == [] and io.codes == []
+    assert not any(q.startswith("INSERT") for q in store.sql)          # no decision, action or tick row either

@@ -57,6 +57,9 @@ KV_TIER_WINDOW_SOURCE = "tier_window_source"    # where that reading came from (
 KV_TIER_WINDOW_BASE = "tier_window_base"        # the tier state that half hour started with, before its reading
 _SOURCE_RANK = {"unknown": 0, "cached": 1, "ledger": 2}   # a reading from a better source is counted after a worse one
 _SOURCE_WORDS = {"unknown": "a budget with no value", "cached": "a cached budget", "ledger": "a ledger reading"}
+KV_DRAFTING_PASSES = "drafting_passes"          # drafting passes that may be running: the cluster and until when
+DRAFT_PASS_GRACE_S = 900                        # how long past its deadline a pass's mark still counts (a replay
+                                                # the heartbeat began just inside its budget is still running)
 KV_UNRECORDED_OUTCOMES = "unrecorded_outcomes"  # outcomes of deferred stops the ledger could not take (see tick step 9)
 DEFERRED_STOP = ("the stop is asked for after this tick's records are written, because the ledger is reached through "
                  "this cluster; its outcome is a second row for the same tick")
@@ -445,12 +448,22 @@ def build_context(io: Any, store: Any, now: datetime, kv: dict | None = None, no
                     counts[k] = counts.get(k, 0) + 1
         if unrecognised:
             notes.append(f"runs: state(s) {sorted(unrecognised)} not recognised; counted as active")
+        # a drafting pass runs in a kernel session, which is not a job run: the run that launched it left a mark in
+        # the state, and while that mark is live the pass counts as a run on its cluster
+        for p in _live_draft_passes(kv):
+            if str(p.get("cluster")) in counts:
+                counts[str(p["cluster"])] += 1
+                notes.append(f"runs: a drafting pass is running on cluster {p['cluster']} (its mark counts until "
+                             f"{str(p.get('until'))[:16]}); it counts as an active run, so the cluster is not stopped or "
+                             "resized under it")
         active_runs = counts
     except Exception as e:  # noqa: BLE001
         active_runs = {}
         notes.append(f"runs: run list read failed ({type(e).__name__}); active runs unknown, "
                      "no cluster is treated as idle this tick")
     kv["active_runs"] = active_runs
+    if kv.get(KV_DRAFTING_PASSES) is not None:
+        kv[KV_DRAFTING_PASSES] = _live_draft_passes(kv)          # marks whose time is up go
 
     wake: list[dict] = []
     try:
@@ -674,6 +687,10 @@ def run_draft_pass(io: Any, store: Any, ops: str, watched: list[dict], now: date
     sources = bundle_sources()
     report["sources"] = len(sources)
     t0 = time.time()
+    try:
+        io.draft_kernel_entered = True      # from here on something may be running on the cluster
+    except Exception:  # noqa: BLE001
+        pass
     result = io.run_code(heartbeat_kernel_code(work, sources, budget_s=max(600, timeout_s - 300), ops=ops, tier=tier),
                          timeout=timeout_s)
     summary, events = parse_heartbeat_output(result)
@@ -751,20 +768,23 @@ def _tick(io: Any, store: Any, now: datetime | None, dry_run: bool, rules: list[
     # applying run each have their own key; a tick the earlier version recorded under its one key counts for its mode)
     recorded = f"replay: {'dry-run' if dry_run else 'applying'} tick already recorded for this window"
     legacy_id = legacy_tick_id(now, env.workspace_id)
+    already = False
     try:
-        if _already_ticked(store, ops, tick_id, legacy_id, dry_run):
-            if draft:
-                # the pass does not depend on the window key (the heartbeat it launches salts its own tick id); it
-                # runs at the tier the actuator's last tick ended with
-                notes.append(f"{recorded}; drafting pass only")
-                last_tier = _previous_tier(kv_store.load(), store, ops)
-                release()
-                return TickReport(tick_id, "unchanged", None, dry_run=dry_run, notes=notes,
-                                  draft=_safe_draft_pass(io, store, ops, watched or [], now, notes, tier=last_tier))
-            return TickReport(tick_id, "unchanged", None, dry_run=dry_run,
-                              notes=[*notes, f"{recorded}; nothing done"])
+        already = _already_ticked(store, ops, tick_id, legacy_id, dry_run)
     except Exception as e:  # noqa: BLE001
         notes.append(f"replay check failed ({type(e).__name__}); continuing")
+    if already and draft:
+        # the pass does not depend on the window key (the heartbeat it launches salts its own tick id); it runs at
+        # the tier the actuator's last tick ended with. Outside the check above: a failure here must not be taken
+        # for a failed check and let the half hour tick a second time
+        notes.append(f"{recorded}; drafting pass only")
+        state = kv_store.load()
+        last_tier = _previous_tier(state, store, ops)
+        return TickReport(tick_id, "unchanged", None, dry_run=dry_run, notes=notes,
+                          draft=_marked_draft_pass(io, store, ops, watched or [], now, notes, last_tier,
+                                                   kv_store, state, env.cluster_id, release))
+    if already:
+        return TickReport(tick_id, "unchanged", None, dry_run=dry_run, notes=[*notes, f"{recorded}; nothing done"])
 
     # 2. context (one budget read) + 3. tier with kv persistence
     kv = kv_store.load()
@@ -1043,7 +1063,8 @@ def _tick(io: Any, store: Any, now: datetime | None, dry_run: bool, rules: list[
             candidates.append(a)
 
     # loop guard: the same signature planned by three applying ticks in a row -> stop re-applying. The count is of
-    # applying ticks that planned it, whatever the gate then decided. A dry run reads the count, so it shows what a
+    # applying ticks that planned it, whatever the gate then decided, except a refusal because the cluster is busy
+    # (safety.active_runs, step 5): that tick waited, it did not try. A dry run reads the count, so it shows what a
     # run with --apply would do, and leaves it as it is, because a preview is not an attempt
     streak: dict[str, int] = {k: int(v) for k, v in (ctx.kv.get("sig_streak") or {}).items()}
     gated: list[Action] = []
@@ -1080,6 +1101,15 @@ def _tick(io: Any, store: Any, now: datetime | None, dry_run: bool, rules: list[
         if d.decision != "allow":
             denied += 1
             notes.append(f"denied: {a.kind} {a.target}: {d.rule_id} {d.reason}")
+            if d.rule_id == "safety.active_runs" and not dry_run:
+                # runs (or a drafting pass) on the cluster: the action waits for them. Waiting is not one of the
+                # attempts the loop guard counts, or the guard would refuse the action once the cluster is free
+                waited = dict(ctx.kv.get("sig_streak") or {})
+                if streak.get(a.signature, 0):
+                    waited[a.signature] = streak[a.signature]
+                else:
+                    waited.pop(a.signature, None)
+                ctx.kv["sig_streak"] = waited
             continue
         act_and_record(a, did)
 
@@ -1118,8 +1148,8 @@ def _tick(io: Any, store: Any, now: datetime | None, dry_run: bool, rules: list[
         notes.append(f"draft pass skipped: {why}")
         draft_report = {"entries": 0, "tables": [], "skipped": why}
     elif draft:
-        release()
-        draft_report = _safe_draft_pass(io, store, ops, watched or [], now, notes, tier=tier)
+        draft_report = _marked_draft_pass(io, store, ops, watched or [], now, notes, tier, kv_store, ctx.kv,
+                                          env.cluster_id, release)
     # 9. the stops deferred in step 6, last: everything this tick records is in the ledger. The outcome is one more
     #    action row; when the ledger is already out of reach (the stop took effect) it stays in the state file, which
     #    is not on the cluster, and the next tick that reaches the ledger writes it
@@ -1342,6 +1372,54 @@ def _still_paused_note(kv: dict[str, Any], budget_source: str) -> str:
     else:
         budget = f"{which} has read {pending} {run_of}"
     return f"tier: still paused; {budget}; {_resume_lock_note(kv)}"
+
+
+def _wall_clock() -> datetime:
+    """The time it is, whatever ``--now`` a run was given. What a drafting pass's mark is stamped and read with: the
+    pass runs in real time, and a run replaying another half hour must neither expire a live mark nor leave one that
+    is dead, or one that lives for days."""
+    return datetime.now(timezone.utc)
+
+
+def _live_draft_passes(kv: dict[str, Any]) -> list[dict[str, Any]]:
+    """The drafting-pass marks in the state whose time is not up yet."""
+    live, at = [], _wall_clock()
+    for p in kv.get(KV_DRAFTING_PASSES) or []:
+        try:
+            if datetime.fromisoformat(str(p["until"])) > at:
+                live.append(p)
+        except (KeyError, TypeError, ValueError):
+            continue
+    return live
+
+
+def _marked_draft_pass(io: Any, store: Any, ops: str, watched: list[dict], now: datetime, notes: list[str],
+                       tier: str | None, kv_store: KVStore, kv: dict[str, Any], cluster_id: str,
+                       release: Callable[[], None]) -> dict[str, Any]:
+    """The drafting pass, with the state let go of while it runs (it can run for most of an hour and touches no
+    state) and a mark left in the state instead: the cluster and until when the pass can be running on it. A run
+    that starts meanwhile counts the pass as an active run, so it does not stop or resize the cluster under it
+    (``build_context``). The mark is taken out when the pass has ended; when the pass may still be running (the
+    client gave up waiting on a kernel run it started, or this run dies) it stays until its time is up, which is
+    counted from the start of the pass by the wall clock."""
+    pass_id = hashlib.sha256(f"{cluster_id}|{now.isoformat()}|{os.getpid()}|{time.time_ns()}".encode()).hexdigest()[:16]
+    until = _wall_clock() + timedelta(seconds=DRAFT_PASS_TIMEOUT_S + DRAFT_PASS_GRACE_S)
+    kv[KV_DRAFTING_PASSES] = [*_live_draft_passes(kv), {"id": pass_id, "cluster": cluster_id, "until": until.isoformat()}]
+    kv_store.save(kv)
+    release()
+    report = _safe_draft_pass(io, store, ops, watched, now, notes, tier=tier)
+    if getattr(io, "keep_session", False) and getattr(io, "draft_kernel_entered", False):
+        return report               # the heartbeat may still be running in the session that was left open
+    hold = getattr(kv_store, "hold", None)
+    try:
+        with hold() if hold is not None else contextlib.nullcontext():
+            state = kv_store.load()
+            state[KV_DRAFTING_PASSES] = [p for p in state.get(KV_DRAFTING_PASSES) or [] if p.get("id") != pass_id]
+            kv_store.save(state)
+    except Exception as e:  # noqa: BLE001
+        notes.append(f"draft pass: its mark in the state could not be taken out ({type(e).__name__}); it stops counting "
+                     f"at {until.isoformat()[:16]}")
+    return report
 
 
 def _safe_draft_pass(io: Any, store: Any, ops: str, watched: list[dict], now: datetime, notes: list[str],

@@ -1333,3 +1333,24 @@ def test_only_off_takes_the_lock_out(tmp_path, monkeypatch, value):
         with pytest.raises(StateBusy):
             with FileKV(tmp_path / "kv.json", wait_s=0).hold():
                 pass
+
+
+def test_an_approved_stop_waits_for_a_drafting_pass_and_is_executed_after_it():
+    """A stop a person approved is not carried out under a running drafting pass either: the gate refuses it while the
+    pass counts as a run, the approval stays approved, and the tick after the pass executes it."""
+    from datetime import datetime, timezone
+
+    io, store, kv, rules = FakeIO(), DuckStore(ROW_LOW), _paused(), _rules_holding_a_stop_for_approval()
+    aid = _approved_stop(io, store, kv, rules)
+    live = {"id": "p1", "cluster": io.env.cluster_id, "until": (datetime.now(timezone.utc) + timedelta(minutes=40)).isoformat()}
+    state = kv.load()
+    kv.save({**state, "drafting_passes": [live]})
+
+    during = tick(io, store, now=T0 + timedelta(minutes=30), dry_run=False, kv_store=kv, rules=rules)
+    assert _stops(io) == [] and _approval_status(store, aid) == "approved"
+    assert any("safety.active_runs" in n and "left approved" in n for n in during.notes)
+
+    state = kv.load()
+    kv.save({**state, "drafting_passes": []})
+    after = tick(io, store, now=T0 + timedelta(minutes=60), dry_run=False, kv_store=kv, rules=rules)
+    assert len(_stops(io)) == 1 and _approval_status(store, aid) == "executed" and after.approvals_executed == 1
