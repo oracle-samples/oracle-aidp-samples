@@ -32,6 +32,7 @@ from datetime import datetime, timezone
 
 # --- env plumbing (shared shape across scripts; no secrets, auth via the OCI profile) ---------------
 ROOT = Path(__file__).resolve().parents[1]
+NOT_RUN = 75   # exit status when another run holds the state file (EX_TEMPFAIL): nothing was read or written
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from nightshift.config import Env  # noqa: E402
@@ -120,13 +121,17 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(argv)
     env = env_from_args(args)
 
-    from nightshift.actuator import FileKV, MemoryKV, default_kv_store, tick
+    from nightshift.actuator import FileKV, MemoryKV, StateBusy, default_kv_store, tick
     from nightshift.aidp_io import AidpIO
 
-    now = datetime.fromisoformat(args.now) if args.now else datetime.now(timezone.utc)
-    if now.tzinfo is None:
-        now = now.replace(tzinfo=timezone.utc)
-    now = now.astimezone(timezone.utc)   # one key per half hour, whatever UTC offset --now was written in
+    # without --now the tick reads the clock itself, once it holds the state: a run that waited for another one
+    # ticks the half hour it starts in, not the one it was launched in
+    now = None
+    if args.now:
+        now = datetime.fromisoformat(args.now)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        now = now.astimezone(timezone.utc)   # one key per half hour, whatever UTC offset --now was written in
     if args.offline and args.apply:
         raise SystemExit("--offline and --apply are mutually exclusive")
     if args.offline:
@@ -144,6 +149,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         report = tick(io, store, now=now, dry_run=not args.apply, kv_store=kv_store, draft=args.draft, watched=watched,
                       resume=args.resume)
+    except StateBusy as e:
+        # two runs on one state file do not overlap: nothing was read or written by this one. Its own exit status
+        # (EX_TEMPFAIL), so a scheduler can tell "try again" from a failed tick
+        print(f"not run: {e}", file=sys.stderr)
+        return NOT_RUN
     finally:
         io.close()
     out = report.to_dict()

@@ -18,7 +18,8 @@ Sibling modules (tiers, gate, ledger) are imported lazily inside functions.
 
 kv persistence: the ledger has no kv table, so the small per-workspace state the tier ladder and the
 loop guard need (pending_tier, exhausted_ticks, sig_streak, last_known_budget, prev_tier, resume_approved, tier_window)
-lives in a ``KVStore`` (default: a JSON file under ``NS_STATE_DIR`` or ``~/.nightshift``). The tick row in the
+lives in a ``KVStore`` (default: a JSON file under ``NS_STATE_DIR`` or ``~/.nightshift``). A run holds that state from
+start to end, so two runs never overlap on it (``FileKV.hold``). The tick row in the
 ledger stays the idempotent replay key, one per half hour and per mode (``compute_tick_id``): a dry run does not take
 the window from a run that applies, and it does not count toward the loop guard either. The two ticks of one half hour
 are one budget check for the tier ladder: the first counts the reading and the second takes the tier it decided
@@ -30,14 +31,18 @@ hour's one check: its reading replaces the earlier one, counted from the state t
 from __future__ import annotations
 
 import calendar
+import contextlib
+import errno
 import hashlib
 import json
 import logging
+import math
 import os
 import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from collections.abc import Iterator
 from typing import Any, Callable, Protocol
 
 from .config import Env
@@ -55,6 +60,7 @@ _SOURCE_WORDS = {"unknown": "a budget with no value", "cached": "a cached budget
 KV_UNRECORDED_OUTCOMES = "unrecorded_outcomes"  # outcomes of deferred stops the ledger could not take (see tick step 9)
 DEFERRED_STOP = ("the stop is asked for after this tick's records are written, because the ledger is reached through "
                  "this cluster; its outcome is a second row for the same tick")
+STATE_WAIT_S = 600                              # how long a run waits for another run to let go of the state file
 POST_STOP_SQL_TIMEOUT_S = 30                    # deadline of a ledger statement sent right after a stop was asked for
 PIPELINE_CLASSES = ("bronze", "silver", "gold", "optimize")
 _FAILED_STATES = {"FAILED", "ERROR", "TIMED_OUT", "TIMEOUT", "CANCELED", "CANCELLED", "INTERNAL_ERROR"}
@@ -98,6 +104,10 @@ class TickReport:
 
 
 # --------------------------------------------------------------------------- kv persistence
+class StateBusy(RuntimeError):
+    """Another actuator run holds the state this run would use."""
+
+
 class KVStore(Protocol):
     def load(self) -> dict[str, Any]: ...
     def save(self, kv: dict[str, Any]) -> None: ...
@@ -106,6 +116,7 @@ class KVStore(Protocol):
 class MemoryKV:
     def __init__(self, initial: dict[str, Any] | None = None) -> None:
         self.data: dict[str, Any] = dict(initial or {})
+        self._held = False
 
     def load(self) -> dict[str, Any]:
         return dict(self.data)
@@ -113,10 +124,33 @@ class MemoryKV:
     def save(self, kv: dict[str, Any]) -> None:
         self.data = json.loads(json.dumps(kv, default=str))
 
+    @contextlib.contextmanager
+    def hold(self) -> Iterator[None]:
+        """One run at a time (see ``FileKV.hold``); a second one is refused at once."""
+        if self._held:
+            raise StateBusy("another actuator run holds this state; run again when it has finished")
+        self._held = True
+        try:
+            yield
+        finally:
+            self._held = False
+
 
 class FileKV:
-    def __init__(self, path: str | Path) -> None:
+    """The state as one JSON file. ``wait_s`` is how long ``hold`` waits for another run to finish (default: the
+    seconds in ``NS_STATE_WAIT_S``, else ``STATE_WAIT_S``)."""
+
+    def __init__(self, path: str | Path, wait_s: float | None = None) -> None:
         self.path = Path(path)
+        if wait_s is None:
+            raw = os.environ.get("NS_STATE_WAIT_S") or STATE_WAIT_S
+            try:
+                wait_s = float(raw)
+            except ValueError:
+                wait_s = float("nan")
+            if not (math.isfinite(wait_s) and wait_s >= 0):
+                raise ValueError(f"NS_STATE_WAIT_S must be a number of seconds, got {raw!r}")
+        self.wait_s = wait_s
 
     def load(self) -> dict[str, Any]:
         try:
@@ -129,6 +163,45 @@ class FileKV:
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(kv, indent=2, sort_keys=True, default=str), encoding="utf-8")
         tmp.replace(self.path)
+
+    @contextlib.contextmanager
+    def hold(self) -> Iterator[None]:
+        """Hold the state for one run: a lock on ``<state file>.lock``, released when the run ends or its process
+        dies. Two runs that both load the state and each save their own copy would lose what the other wrote (a
+        preview saving after the run that applies wipes out the stop outcome that run kept), so the second run waits
+        up to ``wait_s`` for the first and is then refused. Where the file cannot be locked at all (no ``fcntl``, or
+        a filesystem without locks), runs are not serialised."""
+        try:
+            import fcntl
+        except ImportError:
+            yield
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        # a file of its own, opened for reading: the lock needs no write access and never touches the state file
+        fd = os.open(self.path.with_name(self.path.name + ".lock"), os.O_RDONLY | os.O_CREAT, 0o644)
+        locked = False
+        try:
+            deadline = time.monotonic() + self.wait_s
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                    break
+                except OSError as e:
+                    if e.errno not in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES):
+                        logger.warning("state file %s cannot be locked (%s); this run is not serialised with others", self.path, e)
+                        break
+                    if time.monotonic() >= deadline:
+                        raise StateBusy(f"another actuator run holds the state file {self.path} (waited {self.wait_s:g} s); "
+                                        "run again when it has finished") from None
+                    time.sleep(0.5)
+            yield
+        finally:
+            try:
+                if locked:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)        # closing lets go of the lock too, should the unlock itself fail
 
 
 def default_kv_store(env: Env) -> FileKV:
@@ -621,6 +694,23 @@ def tick(io: Any, store: Any, now: datetime | None = None, dry_run: bool = True,
          rules: list[Rule] | None = None, policy_rows: list[dict] | None = None,
          kv_store: KVStore | None = None, draft: bool = False, watched: list[dict] | None = None,
          resume: bool = False) -> TickReport:
+    """One actuator tick. The run holds its state store from start to end (``hold``, when the store has one), so two
+    runs on one state never overlap; ``StateBusy`` when another run has it. The hold ends before the drafting pass,
+    which can run for most of an hour and touches no state."""
+    kv_store = kv_store or default_kv_store(_env_of(io))
+    held = contextlib.ExitStack()
+    hold = getattr(kv_store, "hold", None)
+    if hold is not None:
+        held.enter_context(hold())
+    try:
+        return _tick(io, store, now, dry_run, rules, policy_rows, kv_store, draft, watched, resume, held.close)
+    finally:
+        held.close()
+
+
+def _tick(io: Any, store: Any, now: datetime | None, dry_run: bool, rules: list[Rule] | None,
+          policy_rows: list[dict] | None, kv_store: KVStore, draft: bool, watched: list[dict] | None,
+          resume: bool, release: Callable[[], None]) -> TickReport:
     from . import gate, ledger, tiers
 
     now = now or datetime.now(timezone.utc)
@@ -628,7 +718,6 @@ def tick(io: Any, store: Any, now: datetime | None = None, dry_run: bool = True,
     ops = env.ops
     if hasattr(io, "dry_run"):
         io.dry_run = dry_run
-    kv_store = kv_store or default_kv_store(env)
     tick_id = compute_tick_id(now, env.workspace_id, dry_run=dry_run)
     notes: list[str] = []
     if resume:
@@ -644,9 +733,10 @@ def tick(io: Any, store: Any, now: datetime | None = None, dry_run: bool = True,
                 # the pass does not depend on the window key (the heartbeat it launches salts its own tick id); it
                 # runs at the tier the actuator's last tick ended with
                 notes.append(f"{recorded}; drafting pass only")
+                last_tier = _previous_tier(kv_store.load(), store, ops)
+                release()
                 return TickReport(tick_id, "unchanged", None, dry_run=dry_run, notes=notes,
-                                  draft=_safe_draft_pass(io, store, ops, watched or [], now, notes,
-                                                         tier=_previous_tier(kv_store.load(), store, ops)))
+                                  draft=_safe_draft_pass(io, store, ops, watched or [], now, notes, tier=last_tier))
             return TickReport(tick_id, "unchanged", None, dry_run=dry_run,
                               notes=[*notes, f"{recorded}; nothing done"])
     except Exception as e:  # noqa: BLE001
@@ -656,7 +746,7 @@ def tick(io: Any, store: Any, now: datetime | None = None, dry_run: bool = True,
     kv = kv_store.load()
     prev_tier = _previous_tier(kv, store, ops)
     ctx = build_context(io, store, now, kv=kv, notes=notes)
-    _write_unrecorded_outcomes(store, ops, ctx.kv, notes)
+    _write_unrecorded_outcomes(store, ops, env.ops_qualified, env.workspace_id, ctx.kv, notes)
     window = _window_start(now).isoformat()
     counted = kv.get(KV_TIER_WINDOW) == window and bool(kv.get("prev_tier"))
     counted_source = kv.get(KV_TIER_WINDOW_SOURCE, "ledger")
@@ -999,12 +1089,13 @@ def tick(io: Any, store: Any, now: datetime | None = None, dry_run: bool = True,
         notes.append(f"draft pass skipped: {why}")
         draft_report = {"entries": 0, "tables": [], "skipped": why}
     elif draft:
+        release()
         draft_report = _safe_draft_pass(io, store, ops, watched or [], now, notes, tier=tier)
     # 9. the stops deferred in step 6, last: everything this tick records is in the ledger. The outcome is one more
     #    action row; when the ledger is already out of reach (the stop took effect) it stays in the state file, which
     #    is not on the cluster, and the next tick that reaches the ledger writes it
     for item in deferred:
-        approvals_executed += _finish_deferred_stop(io, store, ops, kv_store, ctx.kv, item, tick_id, now, notes, outcomes)
+        approvals_executed += _finish_deferred_stop(io, store, env, kv_store, ctx.kv, item, tick_id, now, notes, outcomes)
     return TickReport(tick_id, tier, prev_tier, actions, decisions, approvals, wake_consumed, dry_run, notes, outcomes,
                       approvals_executed=approvals_executed, draft=draft_report)
 
@@ -1014,20 +1105,22 @@ def _is_own_cluster_stop(a: Action, cluster_id: str) -> bool:
     return a.kind == "cluster_stop" and a.target == cluster_id and not a.params.get("requires_schedule_body")
 
 
-def _finish_deferred_stop(io: Any, store: Any, ops: str, kv_store: KVStore, kv: dict[str, Any], item: dict[str, Any],
+def _finish_deferred_stop(io: Any, store: Any, env: Env, kv_store: KVStore, kv: dict[str, Any], item: dict[str, Any],
                           tick_id: str, now: datetime, notes: list[str], outcomes: dict[str, Any]) -> int:
     """Step 9 for one deferred stop: claim its approval (if it has one), ask for the stop, record the outcome.
     Returns 1 when an approval was executed, else 0.
 
     The outcome is a record in the state file from before the stop is asked for until the ledger shows its row, so a
     run that is killed, or whose ledger goes away with the cluster, loses nothing: the next tick writes the record.
-    Until the platform has answered, the record says ``unconfirmed``."""
+    Until the platform has answered, the record says ``unconfirmed``. The record names the ledger it belongs to (the
+    workspace and the qualified schema), because the state file is per workspace and the schema is a setting."""
     from .drain import claim_approval, new_claim  # local import: drain imports this module
 
     a: Action = item["action"]
     approval = item.get("approval")
+    ops = env.ops
     record: dict[str, Any] = json.loads(json.dumps({
-        "tick_id": tick_id, "decision_id": item.get("decision_id"), "at": now.isoformat(), "approval": None,
+        "workspace": env.workspace_id, "ops": env.ops_qualified, "tick_id": tick_id, "decision_id": item.get("decision_id"), "at": now.isoformat(), "approval": None,
         "status": "unconfirmed",
         "result": {"unconfirmed": "the run ended before it recorded what the platform answered to the stop request"},
         "action": {"signature": a.signature, "kind": a.kind, "target": a.target, "params": a.params,
@@ -1039,7 +1132,9 @@ def _finish_deferred_stop(io: Any, store: Any, ops: str, kv_store: KVStore, kv: 
         try:
             # a short deadline: a statement sent to a cluster that has accepted a stop is not run, and the call
             # would otherwise wait its full time for nothing
-            _write_stop_outcome(store, ops, record, timeout=POST_STOP_SQL_TIMEOUT_S)
+            said = _write_stop_outcome(store, ops, record, timeout=POST_STOP_SQL_TIMEOUT_S)
+            if said:
+                notes.append(said)
         except Exception as e:  # noqa: BLE001
             if not any(r is record for r in kv.get(KV_UNRECORDED_OUTCOMES) or []):
                 kv[KV_UNRECORDED_OUTCOMES] = [*(kv.get(KV_UNRECORDED_OUTCOMES) or []), record]
@@ -1078,16 +1173,21 @@ def _finish_deferred_stop(io: Any, store: Any, ops: str, kv_store: KVStore, kv: 
     return 0
 
 
-def _write_stop_outcome(store: Any, ops: str, record: dict[str, Any], timeout: int = 300) -> None:
-    """The outcome row of a deferred stop (its own action id, beside the ``deferred`` row of the same tick), and the
-    mark on the approval it was drained from. Raises unless the ledger then shows the row: a store that takes a
-    statement and holds nothing (``run_tick.py --no-store``) has not written it. The statements can be run again: the
-    insert is keyed, and the mark matches only the row this drainer still holds."""
+def _write_stop_outcome(store: Any, ops: str, record: dict[str, Any], timeout: int = 300) -> str | None:
+    """The outcome row of a deferred stop, beside the ``deferred`` row of the same tick, and the mark on the approval
+    it was drained from. Raises unless the ledger then shows what it wrote, so the caller keeps the record until it
+    does. Returns a note when the approval was left as it is, else None.
+
+    The row's id includes the status. ``actions`` is append-only, so an ``unconfirmed`` row written before the
+    platform's answer was known cannot be rewritten: the confirmed outcome is a row of its own, and it is that row,
+    with that status, the read-back asks for. A store that takes a statement and holds nothing
+    (``run_tick.py --no-store``) shows no row either. The statements can be run again: the insert is keyed, and the
+    mark matches only the approval row that carries this record's claim."""
     from . import ledger
 
     a, at = record["action"], datetime.fromisoformat(record["at"])
     status = record["status"]
-    action_id = ledger._sha16(record["tick_id"], a["signature"], "outcome")
+    action_id = ledger._sha16(record["tick_id"], a["signature"], "outcome", status)
     store.run_sql(ledger.insert_action(ops, {
         "action_id": action_id,
         "tick_id": record["tick_id"], "action_signature": a["signature"], "kind": a["kind"], "target": a["target"],
@@ -1095,28 +1195,60 @@ def _write_stop_outcome(store: Any, ops: str, record: dict[str, Any], timeout: i
         "decision_id": record["decision_id"], "status": status, "result": record["result"],
         "applied_at": at if status == "applied" else None,
     }, now=at), timeout=timeout)
-    if not store.run_sql(f"SELECT action_id FROM {ops}.actions WHERE action_id = {ledger.lit(action_id)}", timeout=timeout):
+    shown = store.run_sql(f"SELECT status FROM {ops}.actions WHERE action_id = {ledger.lit(action_id)}", timeout=timeout)
+    if not any(str(_row_get(r, 0, "status")) == status for r in shown):
         raise RuntimeError("the ledger does not show the outcome row")
     approval = record.get("approval")
-    if approval and status in ("applied", "failed"):   # an unconfirmed stop leaves the claimed row to expire
-        note = f"applied by tick {record['tick_id'][:12]}" if status == "applied" else str((record["result"] or {}).get("error"))
-        store.run_sql(ledger.mark_approval_sql(ops, approval["id"], "executed" if status == "applied" else "failed",
-                                               note=note, now=at, claim=approval["claim"]), timeout=timeout)
+    if not approval or status not in ("applied", "failed"):   # an unconfirmed stop leaves the claimed row to expire
+        return None
+    mark = "executed" if status == "applied" else "failed"
+    note = f"applied by tick {record['tick_id'][:12]}" if status == "applied" else str((record["result"] or {}).get("error"))
+    # the row is this record's while its note carries the claim, also when a sweep has turned it ``expired`` in the
+    # meantime (the ledger was out of reach for longer than the approval had left)
+    store.run_sql(ledger.mark_approval_sql(ops, approval["id"], mark, note=note, now=at, claim=approval["claim"],
+                                           or_expired=True), timeout=timeout)
+    tag = ledger.APPROVAL_CLAIM_TAG + approval["claim"]
+    rows = [(str(_row_get(r, 0, "status")), str(_row_get(r, 1, "note") or ""))
+            for r in store.run_sql(ledger.approval_claim_sql(ops, approval["id"]), timeout=timeout)]
+    if any(state == mark and tag in text for state, text in rows):
+        return None
+    # what the mark statement can still match: the claimed row, its note ending with the claim (mark_approval_sql)
+    if not any(state in ("executing", "expired") and text.endswith(tag) for state, text in rows):
+        # the row is gone, or someone rewrote it: nothing is left for this record to mark, and waiting would keep it
+        # in the state for ever
+        return (f"approval {approval['id']} no longer carries this run's claim (removed or rewritten); it is left as it is, "
+                f"the outcome of the {a['kind']} is in the ledger")
+    raise RuntimeError(f"the ledger does not show approval {approval['id']} as {mark}")
 
 
-def _write_unrecorded_outcomes(store: Any, ops: str, kv: dict[str, Any], notes: list[str]) -> None:
+def _write_unrecorded_outcomes(store: Any, ops: str, ops_qualified: str, workspace: str, kv: dict[str, Any],
+                               notes: list[str]) -> None:
     """Write the outcomes an earlier tick could not (its ledger went away with the cluster it stopped, or the run was
-    killed). One the ledger still does not show stays in the state for the next tick."""
+    killed). One the ledger still does not show stays in the state for the next tick, and so does one that belongs to
+    another ledger: the state file is per workspace and the schema is a setting, so a run on another schema (or a
+    state file copied to another workspace) must not take it. Names are compared the way Spark compares them, without
+    case. A record that does not say where it belongs is written nowhere and dropped, with a note."""
     left: list[dict[str, Any]] = []
+    here = (workspace, ops_qualified.casefold())
     for record in kv.get(KV_UNRECORDED_OUTCOMES) or []:
+        what = f"{record['action']['kind']} on {record['action']['target']}: the outcome of tick {record['tick_id'][:12]}"
+        if not record.get("workspace") or not record.get("ops"):
+            notes.append(f"{what} ({record['status']}) does not say which ledger it belongs to (it was kept by an earlier "
+                         "version); it is written nowhere and dropped")
+            continue
+        if (record["workspace"], str(record["ops"]).casefold()) != here:
+            left.append(record)
+            notes.append(f"{what} belongs to another ledger ({record['ops']} in workspace {record['workspace']}); "
+                         "kept for a run on that one")
+            continue
         try:
-            _write_stop_outcome(store, ops, record)
-            notes.append(f"{record['action']['kind']} on {record['action']['target']}: the outcome of tick "
-                         f"{record['tick_id'][:12]} ({record['status']}) is now written to the ledger")
+            said = _write_stop_outcome(store, ops, record)
+            notes.append(f"{what} ({record['status']}) is now written to the ledger")
+            if said:
+                notes.append(said)
         except Exception as e:  # noqa: BLE001
             left.append(record)
-            notes.append(f"{record['action']['kind']} on {record['action']['target']}: the outcome of tick "
-                         f"{record['tick_id'][:12]} is still not written ({type(e).__name__}); kept for the next tick")
+            notes.append(f"{what} is still not written ({type(e).__name__}: {str(e)[:120]}); kept for the next tick")
     if kv.get(KV_UNRECORDED_OUTCOMES) is not None:
         kv[KV_UNRECORDED_OUTCOMES] = left
 

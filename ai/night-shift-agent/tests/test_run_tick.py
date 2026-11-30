@@ -100,3 +100,39 @@ def test_resume_is_refused_where_the_run_has_no_state_file_to_act_on(mode):
         _load_script().main([mode, "--resume"])
 
     assert "--state-file" in str(stopped.value)
+
+
+def test_a_run_is_refused_while_another_run_holds_the_state_file(tmp_path, monkeypatch, capsys):
+    """Two runs on one state file do not overlap. The second waits (NS_STATE_WAIT_S, here no time at all) and is then
+    refused, having read and written nothing."""
+    from nightshift.actuator import FileKV
+
+    monkeypatch.setenv("NS_STATE_WAIT_S", "0")
+    path = _state_file(tmp_path, PAUSED_STATE)
+    before = path.read_text(encoding="utf-8")
+
+    with FileKV(path).hold():
+        code = _load_script().main(["--offline", "--now", NOW, "--state-file", str(path)])
+
+    said = capsys.readouterr()
+    assert code == 75 and said.out == "" and "not run: another actuator run holds the state file" in said.err
+    assert path.read_text(encoding="utf-8") == before
+    assert _load_script().main(["--offline", "--now", NOW, "--state-file", str(path)]) == 0
+
+
+def test_the_script_leaves_the_clock_to_the_tick_unless_now_is_given(tmp_path, monkeypatch, capsys):
+    """A run that waits for another one to let go of the state must tick the half hour it starts in. The tick reads
+    the clock once it holds the state, so the script passes no time of its own."""
+    from datetime import datetime, timezone
+
+    from nightshift import actuator
+
+    seen, real = [], actuator.tick
+    monkeypatch.setattr(actuator, "tick", lambda *a, **kw: (seen.append(kw["now"]), real(*a, **kw))[1])
+    path = _state_file(tmp_path, PAUSED_STATE)
+
+    assert _load_script().main(["--offline", "--state-file", str(path)]) == 0
+    assert _load_script().main(["--offline", "--state-file", str(path), "--now", NOW]) == 0
+    capsys.readouterr()
+
+    assert seen == [None, datetime(2026, 11, 28, 3, 7, tzinfo=timezone.utc)]

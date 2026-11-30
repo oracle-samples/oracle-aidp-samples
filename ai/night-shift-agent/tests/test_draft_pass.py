@@ -467,3 +467,64 @@ def test_tick_draft_pass_runs_after_the_tick_row():
     tick_at = store.idx(f"INSERT INTO {OPS}.ticks")
     select_at = store.idx(") g")
     assert select_at > tick_at
+
+
+def test_the_state_is_not_held_while_the_drafting_pass_runs():
+    """A run holds the actuator's state so that two runs do not overlap. The drafting pass can run for most of an hour
+    and touches no state: the hold ends before it starts, or the next half hour's run would be refused."""
+    import contextlib
+
+    class WatchedKV(MemoryKV):
+        held = False
+
+        @contextlib.contextmanager
+        def hold(self):
+            self.held = True
+            try:
+                yield
+            finally:
+                self.held = False
+
+    kv, seen = WatchedKV({"prev_tier": "normal"}), []
+
+    class WatchingIO(KernelIO):
+        def run_code(self, code, timeout=300):
+            seen.append(kv.held)
+            return super().run_code(code, timeout)
+
+        def get_cluster(self, key):
+            seen.append(("planning", kv.held))
+            return super().get_cluster(key)
+
+    out = {"outputs": [{"output_type": "stream", "text": json.dumps(SUMMARY) + "\n"}]}
+    run(WatchingIO(out), DraftStore(graded=[SHA["a"]], needing=[SHA["a"]], budget_rows=[ROW_NORMAL]), kv, draft=True, watched=[W1])
+
+    assert ("planning", True) in seen and seen[-1] is False
+
+
+def test_the_state_is_not_held_while_a_drafting_pass_runs_in_a_half_hour_already_recorded():
+    import contextlib
+
+    class WatchedKV(MemoryKV):
+        held = False
+
+        @contextlib.contextmanager
+        def hold(self):
+            self.held = True
+            try:
+                yield
+            finally:
+                self.held = False
+
+    kv, seen = WatchedKV({"prev_tier": "normal"}), []
+
+    class WatchingIO(KernelIO):
+        def run_code(self, code, timeout=300):
+            seen.append(kv.held)
+            return super().run_code(code, timeout)
+
+    out = {"outputs": [{"output_type": "stream", "text": json.dumps(SUMMARY) + "\n"}]}
+    store = DraftStore(graded=[SHA["a"]], needing=[SHA["a"]], budget_rows=[ROW_NORMAL], replayed=True)
+    rep = run(WatchingIO(out), store, kv, draft=True, watched=[W1])
+
+    assert rep.tier == "unchanged" and seen == [False]

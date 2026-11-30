@@ -480,7 +480,7 @@ def test_a_stop_whose_ledger_stays_reachable_is_recorded_as_applied_in_the_same_
     assert not any("could not be written" in n for n in report.notes)
     # the stop is the last thing the tick does to the platform or the ledger, bar the outcome row and its read-back
     assert store.sql[-2].startswith(f"INSERT INTO {store_ops()}.actions") and "'applied'" in store.sql[-2]
-    assert store.sql[-1].startswith(f"SELECT action_id FROM {store_ops()}.actions")
+    assert store.sql[-1].startswith(f"SELECT status FROM {store_ops()}.actions WHERE action_id")
     assert f"INSERT INTO {store_ops()}.ticks" in store.sql[-3]
 
 
@@ -757,3 +757,391 @@ def test_the_outcome_write_right_after_the_stop_does_not_wait_long_for_a_ledger_
 
     after_tick_row = store.deadlines[store.deadlines.index(("INSERT ticks", 300)) + 1:]
     assert after_tick_row == [("INSERT actions", 30), ("SELECT actions", 30)]
+
+
+# ----------------------------------------------------------------------------- second review of the deferred stop
+def test_a_preview_cannot_run_while_the_applying_tick_is_asking_for_the_stop():
+    """The state is one file, and the applying tick keeps its stop's outcome in it. A second run that loaded that
+    state and saved its own copy later would wipe the outcome out, so the second run is refused while the first holds
+    the state. The applying tick then records the stop as usual."""
+    from nightshift.actuator import StateBusy
+
+    store, kv, refused = DuckStore(ROW_LOW), _paused(), []
+
+    class PreviewDuringStop(FakeIO):
+        def stop_cluster(self, key):
+            if not self.dry_run:
+                try:
+                    tick(FakeIO(), store, now=T0 + timedelta(minutes=1), dry_run=True, kv_store=kv)
+                except StateBusy as e:
+                    refused.append(str(e))
+            return super().stop_cluster(key)
+
+    tick(PreviewDuringStop(), store, now=T0, dry_run=False, kv_store=kv)
+
+    assert len(refused) == 1 and "another actuator run" in refused[0]
+    assert [r[0] for r in _stop_rows(store)] == ["deferred", "applied"] and not kv.data.get("unrecorded_outcomes")
+    # and the state is free again afterwards
+    assert tick(FakeIO(), store, now=T0 + timedelta(minutes=2), dry_run=True, kv_store=kv).tier == "paused"
+
+
+def test_two_runs_on_one_state_file_do_not_overlap(tmp_path):
+    from nightshift.actuator import FileKV, StateBusy
+
+    first, second = FileKV(tmp_path / "kv.json", wait_s=0), FileKV(tmp_path / "kv.json", wait_s=0)
+    store = DuckStore(ROW_LOW)
+    with first.hold():
+        with pytest.raises(StateBusy, match="another actuator run"):
+            tick(FakeIO(), store, now=T0, dry_run=True, kv_store=second)
+        assert store.rows("SELECT COUNT(*) FROM {ops}.ticks") == [(0,)] and not (tmp_path / "kv.json").exists()
+    assert tick(FakeIO(), store, now=T0, dry_run=True, kv_store=second).tier == "low_compute"
+    assert first.load()["prev_tier"] == "low_compute"
+
+
+def test_a_confirmed_outcome_is_a_row_of_its_own_beside_an_unconfirmed_one():
+    """``actions`` is append-only. A run on another copy of the state (another machine) may have written the stop as
+    ``unconfirmed`` before the answer was known; the confirmed outcome must still reach the ledger."""
+    from nightshift import actuator as A
+
+    io = FakeIO()
+    store, kv = _LedgerOnTheCluster(io), _paused()
+    tick(io, store, now=T0, dry_run=False, kv_store=kv)
+    store.start_cluster()
+    (kept,) = kv.data["unrecorded_outcomes"]
+
+    A._write_stop_outcome(store, store_ops(), {**kept, "status": "unconfirmed", "result": {"unconfirmed": "x"}})
+    A._write_stop_outcome(store, store_ops(), kept)
+
+    assert sorted(r[0] for r in _stop_rows(store)) == ["applied", "deferred", "unconfirmed"]
+
+
+def test_a_kept_outcome_is_written_only_to_the_ledger_it_came_from():
+    """The state file is per workspace, the ledger schema is a setting (NS_OPS). An outcome kept by a run on one
+    schema must not be written into another one by a later run with another setting."""
+    from nightshift import actuator as A
+
+    io = FakeIO()
+    store, kv = _LedgerOnTheCluster(io), _paused()
+    tick(io, store, now=T0, dry_run=False, kv_store=kv)
+    (kept,) = kv.data["unrecorded_outcomes"]
+    assert kept["ops"] == io.env.ops_qualified and kept["workspace"] == io.env.workspace_id
+
+    class Recording:
+        sql = []
+
+        def run_sql(self, sql, timeout=300):
+            self.sql.append(sql)
+            return [("x",)]
+
+    state, notes = {"unrecorded_outcomes": [dict(kept)]}, []
+    A._write_unrecorded_outcomes(Recording(), "default.another_ops", "default.another_ops", io.env.workspace_id, state, notes)
+    assert Recording.sql == [] and state["unrecorded_outcomes"] == [kept]
+    assert any("another ledger" in n for n in notes)
+
+    A._write_unrecorded_outcomes(Recording(), io.env.ops, io.env.ops_qualified, "another-workspace", state, notes)
+    assert Recording.sql == [] and state["unrecorded_outcomes"] == [kept]
+
+
+def _stopped_under_approval(io, store, kv, rules):
+    """An approved stop carried out by a tick whose ledger went away with the cluster: the approval is left claimed."""
+    aid = _approved_stop(io, store, kv, rules)
+    tick(io, store, now=T0 + timedelta(minutes=30), dry_run=False, kv_store=kv, rules=rules)
+    store.start_cluster()
+    assert _approval_status(store, aid) == "executing" and len(kv.data["unrecorded_outcomes"]) == 1
+    io.clusters[io.env.cluster_id]["state"] = "STOPPED"
+    return aid
+
+
+def test_an_applied_stop_whose_approval_was_swept_as_expired_is_still_marked_executed():
+    """The cluster stays down for more than a day. When it is back, another drainer's sweep runs before the actuator
+    does and turns the claimed row ``expired``. The stop was applied under this actuator's claim: the row says so."""
+    io = FakeIO()
+    store, kv, rules = _LedgerOnTheCluster(io), _paused(), _rules_holding_a_stop_for_approval()
+    aid = _stopped_under_approval(io, store, kv, rules)
+    store.run_sql(L.expire_approvals_sql(store_ops(), T0 + timedelta(hours=30)))
+    assert _approval_status(store, aid) == "expired"
+
+    tick(io, store, now=T0 + timedelta(hours=31), dry_run=False, kv_store=kv, rules=rules)
+
+    assert _approval_status(store, aid) == "executed"
+    assert [r[0] for r in _stop_rows(store)] == ["deferred", "applied"] and not kv.data["unrecorded_outcomes"]
+
+
+def test_a_kept_outcome_stays_while_its_approval_cannot_be_marked():
+    """The outcome row is written, the mark on the approval fails once: the record is not thrown away as if everything
+    had been recorded. The next tick marks it."""
+    io = FakeIO()
+    store, kv, rules = _LedgerOnTheCluster(io), _paused(), _rules_holding_a_stop_for_approval()
+    aid = _stopped_under_approval(io, store, kv, rules)
+    inner, failed = store.run_sql, []
+
+    def flaky(sql, timeout=300):
+        if sql.startswith(f"UPDATE {store_ops()}.approvals SET status = 'executed'") and not failed:
+            failed.append(sql)
+            raise RuntimeError("write failed")
+        return inner(sql, timeout)
+
+    store.run_sql = flaky
+    report = tick(io, store, now=T0 + timedelta(minutes=60), dry_run=True, kv_store=kv, rules=rules)
+    assert len(kv.data["unrecorded_outcomes"]) == 1 and any("still not written" in n for n in report.notes)
+    assert _approval_status(store, aid) == "executing"
+
+    tick(io, store, now=T0 + timedelta(minutes=90), dry_run=True, kv_store=kv, rules=rules)
+    assert _approval_status(store, aid) == "executed" and not kv.data["unrecorded_outcomes"]
+    assert [r[0] for r in _stop_rows(store)] == ["deferred", "applied"]
+
+
+@pytest.mark.parametrize("what", ["rewritten", "deleted"])
+def test_a_kept_outcome_does_not_wait_for_an_approval_that_no_longer_carries_its_claim(what):
+    """Someone rewrote the approval row by hand, or it is gone. There is nothing left for this record to mark: the
+    outcome row is written, the approval is left as it is, and the record does not stay in the state for ever."""
+    io = FakeIO()
+    store, kv, rules = _LedgerOnTheCluster(io), _paused(), _rules_holding_a_stop_for_approval()
+    aid = _stopped_under_approval(io, store, kv, rules)
+    if what == "rewritten":
+        store.con.execute(f"UPDATE nightshift_ops.approvals SET status = 'rejected', note = 'rewritten' WHERE approval_id = '{aid}'")
+    else:
+        store.con.execute(f"DELETE FROM nightshift_ops.approvals WHERE approval_id = '{aid}'")
+
+    report = tick(io, store, now=T0 + timedelta(minutes=60), dry_run=True, kv_store=kv, rules=rules)
+
+    assert not kv.data["unrecorded_outcomes"] and [r[0] for r in _stop_rows(store)] == ["deferred", "applied"]
+    assert any("no longer carries this run's claim" in n for n in report.notes)
+    if what == "rewritten":
+        assert _approval_status(store, aid) == "rejected"
+
+
+def test_a_stop_whose_answer_is_not_known_leaves_its_approval_claimed():
+    """The run is killed as it asks for the stop. Nobody knows whether the action ran, so the approval is neither
+    ``executed`` nor ``failed``: it stays claimed and expires."""
+    class KilledIO(FakeIO):
+        def stop_cluster(self, key):
+            if not self.dry_run:
+                raise KeyboardInterrupt
+            return super().stop_cluster(key)
+
+    io, store, kv, rules = KilledIO(), DuckStore(ROW_LOW), _paused(), _rules_holding_a_stop_for_approval()
+    aid = _approved_stop(io, store, kv, rules)
+    with pytest.raises(KeyboardInterrupt):
+        tick(io, store, now=T0 + timedelta(minutes=30), dry_run=False, kv_store=kv, rules=rules)
+    healthy = FakeIO()
+    healthy.clusters[healthy.env.cluster_id]["state"] = "STOPPED"
+
+    tick(healthy, store, now=T0 + timedelta(minutes=60), dry_run=False, kv_store=kv, rules=rules)
+
+    assert _approval_status(store, aid) == "executing" and not kv.data["unrecorded_outcomes"]
+    assert [r[0] for r in _stop_rows(store)] == ["unconfirmed", "deferred"]
+
+
+def test_the_ledger_a_kept_outcome_names_is_compared_the_way_spark_compares_names():
+    from nightshift import actuator as A
+
+    io = FakeIO()
+    store, kv = _LedgerOnTheCluster(io), _paused()
+    tick(io, store, now=T0, dry_run=False, kv_store=kv)
+    store.start_cluster()
+    state, notes = {"unrecorded_outcomes": [dict(kv.data["unrecorded_outcomes"][0])]}, []
+
+    A._write_unrecorded_outcomes(store, store_ops(), io.env.ops_qualified.upper(), io.env.workspace_id, state, notes)
+
+    assert state["unrecorded_outcomes"] == [] and [r[0] for r in _stop_rows(store)] == ["deferred", "applied"]
+
+
+def test_a_kept_outcome_that_does_not_name_its_ledger_is_not_written_anywhere():
+    """A record kept by the version before records named their ledger: it cannot be told which ledger it belongs to,
+    so it is not written to the one this run happens to use. It is dropped, and the tick says so."""
+    from nightshift import actuator as A
+
+    io = FakeIO()
+    store, kv = _LedgerOnTheCluster(io), _paused()
+    tick(io, store, now=T0, dry_run=False, kv_store=kv)
+    store.start_cluster()
+    homeless = {k: v for k, v in kv.data["unrecorded_outcomes"][0].items() if k not in ("ops", "workspace")}
+    state, notes = {"unrecorded_outcomes": [homeless]}, []
+
+    A._write_unrecorded_outcomes(store, store_ops(), io.env.ops_qualified, io.env.workspace_id, state, notes)
+
+    assert state["unrecorded_outcomes"] == [] and [r[0] for r in _stop_rows(store)] == ["deferred"]
+    assert any("does not say which ledger" in n and "applied" in n for n in notes)
+
+
+def test_a_run_on_another_ledger_schema_leaves_a_kept_outcome_where_it_is():
+    import dataclasses
+
+    from helpers import FakeStore
+
+    io = FakeIO()
+    store, kv = _LedgerOnTheCluster(io), _paused()
+    tick(io, store, now=T0, dry_run=False, kv_store=kv)
+    elsewhere = FakeIO()
+    elsewhere.env = dataclasses.replace(elsewhere.env, ops="default.another_ops")
+    other_ledger = FakeStore()
+
+    report = tick(elsewhere, other_ledger, now=T0 + timedelta(minutes=30), dry_run=True, kv_store=kv)
+
+    assert len(kv.data["unrecorded_outcomes"]) == 1 and any("another ledger" in n for n in report.notes)
+    assert not any(q.startswith("INSERT") and ".actions" in q and "cluster_stop" in q and "'applied'" in q for q in other_ledger.sql)
+
+
+def test_an_expired_row_under_another_claim_is_not_marked_by_this_one():
+    store = DuckStore(ROW_LOW)
+    aid = _pending_row(store)
+    store.con.execute(f"UPDATE nightshift_ops.approvals SET status = 'expired', note = 'executing 2026 claim:theirs' WHERE approval_id = '{aid}'")
+
+    store.run_sql(L.mark_approval_sql(store_ops(), aid, "executed", note="x", now=T0, claim="mine", or_expired=True))
+    assert _approval_status(store, aid) == "expired"
+    store.run_sql(L.mark_approval_sql(store_ops(), aid, "executed", note="x", now=T0, claim="theirs", or_expired=True))
+    assert _approval_status(store, aid) == "executed"
+
+
+# ----------------------------------------------------------------------------- holding the state file
+def test_a_run_that_waits_gets_the_state_when_the_other_run_lets_go(tmp_path):
+    import threading
+    import time
+
+    from nightshift.actuator import FileKV
+
+    first, second = FileKV(tmp_path / "kv.json", wait_s=0), FileKV(tmp_path / "kv.json", wait_s=10)
+    got = []
+
+    def waiter():
+        with second.hold():
+            got.append(time.monotonic())
+
+    with first.hold():
+        t = threading.Thread(target=waiter)
+        t.start()
+        time.sleep(0.3)
+        assert got == []                 # still waiting while the first run holds the state
+        released = time.monotonic()
+    t.join(timeout=10)
+    assert len(got) == 1 and got[0] >= released
+
+
+def test_the_lock_is_a_file_of_its_own_beside_the_state_file(tmp_path):
+    from nightshift.actuator import FileKV
+
+    state = tmp_path / "kv_ws.lock"      # even a state file with this name is not the lock, and is not emptied
+    kv = FileKV(state, wait_s=0)
+    kv.save({"prev_tier": "normal"})
+    with kv.hold():
+        assert (tmp_path / "kv_ws.lock.lock").exists()
+    assert kv.load() == {"prev_tier": "normal"}
+
+
+def test_a_platform_that_cannot_lock_the_file_does_not_refuse_every_run(tmp_path, monkeypatch):
+    """Where locking fails for a reason other than "another run has it" (a filesystem without locks), runs are not
+    serialised; they are not refused for ever either."""
+    import errno
+    import fcntl
+
+    from nightshift.actuator import FileKV
+
+    def no_locks(fh, op):
+        raise OSError(errno.ENOLCK, "No locks available")
+
+    monkeypatch.setattr(fcntl, "flock", no_locks)
+    store = DuckStore(ROW_LOW)
+
+    assert tick(FakeIO(), store, now=T0, dry_run=True, kv_store=FileKV(tmp_path / "kv.json", wait_s=0)).tier == "low_compute"
+
+
+def test_the_wait_for_the_state_file_is_a_number_of_seconds(tmp_path, monkeypatch):
+    from nightshift.actuator import FileKV
+
+    monkeypatch.setenv("NS_STATE_WAIT_S", "2m")
+    with pytest.raises(ValueError, match="NS_STATE_WAIT_S must be a number of seconds"):
+        FileKV(tmp_path / "kv.json")
+    monkeypatch.setenv("NS_STATE_WAIT_S", "45")
+    assert FileKV(tmp_path / "kv.json").wait_s == 45.0
+
+
+def test_a_tick_that_waited_for_the_state_reads_the_clock_after_the_wait():
+    """A run that waits for another one must not tick the half hour that ended while it waited."""
+    import contextlib
+    from datetime import datetime, timezone
+
+    class SlowKV(MemoryKV):
+        @contextlib.contextmanager
+        def hold(self):
+            self.granted_at = datetime.now(timezone.utc)
+            yield
+
+    kv, store = SlowKV(), DuckStore(ROW_LOW)
+    tick(FakeIO(), store, dry_run=True, kv_store=kv)
+    (started_at,) = store.rows("SELECT started_at FROM {ops}.ticks")[0]
+    assert started_at >= kv.granted_at.replace(tzinfo=None)
+
+
+def test_a_kept_outcome_stays_while_the_approval_is_still_claimed_and_not_marked():
+    """The mark statement goes through and changes nothing (the ledger took it and lost it). The row is still this
+    record's, claimed: the record stays for the next tick."""
+    io = FakeIO()
+    store, kv, rules = _LedgerOnTheCluster(io), _paused(), _rules_holding_a_stop_for_approval()
+    aid = _stopped_under_approval(io, store, kv, rules)
+    inner = store.run_sql
+    store.run_sql = lambda sql, timeout=300: [] if sql.startswith(f"UPDATE {store_ops()}.approvals SET status = 'executed'") else inner(sql, timeout)
+
+    report = tick(io, store, now=T0 + timedelta(minutes=60), dry_run=True, kv_store=kv, rules=rules)
+
+    assert len(kv.data["unrecorded_outcomes"]) == 1 and _approval_status(store, aid) == "executing"
+    assert any("still not written" in n and "does not show approval" in n for n in report.notes)
+
+
+def test_a_kept_outcome_does_not_wait_for_an_approval_whose_note_someone_appended_to():
+    """The mark needs the note to end with the claim. A row someone appended to by hand can never be marked, so the
+    record is not kept waiting for it."""
+    io = FakeIO()
+    store, kv, rules = _LedgerOnTheCluster(io), _paused(), _rules_holding_a_stop_for_approval()
+    aid = _stopped_under_approval(io, store, kv, rules)
+    store.con.execute(f"UPDATE nightshift_ops.approvals SET note = note || ' | looked at by ops' WHERE approval_id = '{aid}'")
+
+    report = tick(io, store, now=T0 + timedelta(minutes=60), dry_run=True, kv_store=kv, rules=rules)
+
+    assert not kv.data["unrecorded_outcomes"] and any("no longer carries this run's claim" in n for n in report.notes)
+
+
+def test_a_lock_another_run_holds_is_busy_under_either_error_the_platform_reports(tmp_path, monkeypatch):
+    import errno
+    import fcntl
+
+    from nightshift.actuator import FileKV, StateBusy
+
+    for code in (errno.EWOULDBLOCK, errno.EACCES):
+        monkeypatch.setattr(fcntl, "flock", lambda fd, op, code=code: (_ for _ in ()).throw(OSError(code, "held")) if op & fcntl.LOCK_NB else None)
+        with pytest.raises(StateBusy):
+            with FileKV(tmp_path / "kv.json", wait_s=0).hold():
+                pass
+
+
+def test_the_lock_file_is_closed_even_when_letting_go_of_the_lock_fails(tmp_path, monkeypatch):
+    import fcntl
+    import os
+
+    from nightshift.actuator import FileKV
+
+    closed, real_close, real_flock = [], os.close, fcntl.flock
+
+    def flock(fd, op):
+        if op == fcntl.LOCK_UN:
+            raise OSError("unlock failed")
+        return real_flock(fd, op)
+
+    monkeypatch.setattr(fcntl, "flock", flock)
+    monkeypatch.setattr(os, "close", lambda fd: (closed.append(fd), real_close(fd))[1])
+    with pytest.raises(OSError, match="unlock failed"):
+        with FileKV(tmp_path / "kv.json", wait_s=0).hold():
+            pass
+    assert len(closed) == 1
+    monkeypatch.undo()
+    with FileKV(tmp_path / "kv.json", wait_s=0).hold():      # closing let go of the lock
+        pass
+
+
+@pytest.mark.parametrize("raw", ["nan", "inf", "-1"])
+def test_a_wait_that_is_not_a_length_of_time_is_refused(tmp_path, monkeypatch, raw):
+    from nightshift.actuator import FileKV
+
+    monkeypatch.setenv("NS_STATE_WAIT_S", raw)
+    with pytest.raises(ValueError, match="NS_STATE_WAIT_S must be a number of seconds"):
+        FileKV(tmp_path / "kv.json")

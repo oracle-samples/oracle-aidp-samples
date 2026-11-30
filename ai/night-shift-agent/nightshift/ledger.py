@@ -664,7 +664,7 @@ def release_claim_sql(ops: str, approval_id: str, claim: str, now: datetime | No
 
 
 def mark_approval_sql(ops: str, approval_id: str, status: str, note: str | None = None, now: datetime | None = None,
-                      claim: str | None = None) -> str:
+                      claim: str | None = None, or_expired: bool = False) -> str:
     """A drainer's write on an approval row: ``executed`` / ``failed`` / ``expired``, or ``approved`` as a note-only
     update (the row stays approved and is retried next tick). The appended note carries the status and the tick clock,
     since the table has no executed_at column.
@@ -676,7 +676,9 @@ def mark_approval_sql(ops: str, approval_id: str, status: str, note: str | None 
       it would otherwise put that row back to ``approved`` while its action is being applied, and it would be
       claimed and applied a second time. It never matches ``pending`` either: a drainer only ever reads approved rows;
     * with ``claim`` (every write made AFTER this drainer's claim: the outcome, or handing a planned-only action back)
-      it matches the ``executing`` row whose note ends with this drainer's own claim, and nothing else."""
+      it matches the ``executing`` row whose note ends with this drainer's own claim, and nothing else. With
+      ``or_expired`` it also matches that row after a sweep turned it ``expired``: for an outcome recorded late (the
+      actuator's ledger was out of reach), where the claim in the note is what shows this drainer applied the action."""
     if not approval_id:
         raise ValueError("approval_id is required")
     if status not in ("approved", "executed", "failed", "expired"):
@@ -686,7 +688,8 @@ def mark_approval_sql(ops: str, approval_id: str, status: str, note: str | None 
         ts = ts.astimezone(timezone.utc).replace(tzinfo=None)
     suffix = f"{status} {ts.strftime('%Y-%m-%dT%H:%M:%SZ')}" + (f": {note}" if note else "")
     if claim:
-        held = f"status = 'executing' AND note LIKE {lit('%' + APPROVAL_CLAIM_TAG + claim)}"
+        statuses = "status IN ('executing', 'expired')" if or_expired else "status = 'executing'"
+        held = f"{statuses} AND note LIKE {lit('%' + APPROVAL_CLAIM_TAG + claim)}"
     else:
         held = "status = 'approved'"
     return (
