@@ -694,9 +694,12 @@ def expire_approvals_sql(ops: str, now: datetime | None = None) -> str:
     )
 
 
-def _merge(ops: str, table: str, row: Mapping[str, Any], key: str, update_set: Mapping[str, str]) -> str:
+def _merge(ops: str, table: str, row: Mapping[str, Any], key: str, update_set: Mapping[str, str],
+           source_exprs: Mapping[str, str] | None = None) -> str:
+    """``source_exprs`` gives a column of the source row as a SQL expression in place of the literal from ``row``."""
     pairs = _row_for(table, row)
-    src = ", ".join(f"{lit(v)} AS {c}" for c, v in pairs)
+    exprs = source_exprs or {}
+    src = ", ".join(f"{exprs.get(c) or lit(v)} AS {c}" for c, v in pairs)
     cols = ", ".join(c for c, _ in pairs)
     ins = ", ".join(f"s.{c}" for c, _ in pairs)
     upd = ",\n  ".join(f"{c} = {expr}" for c, expr in update_set.items())
@@ -709,11 +712,18 @@ def _merge(ops: str, table: str, row: Mapping[str, Any], key: str, update_set: M
     )
 
 
-def upsert_incident(ops: str, incident: Mapping[str, Any], now: datetime | None = None) -> str:
+def upsert_incident(ops: str, incident: Mapping[str, Any], now: datetime | None = None,
+                    run_event_id: str | None = None) -> str:
     """MERGE on incident_key (= fingerprint_key + pipeline); matched rows bump occurrences and last_seen.
 
     Diagnosis fields (root_cause, fix, runbook_id, verdict, approver) are only overwritten when the
     incoming row carries a non-null value, so a re-sighting never erases an approved diagnosis.
+
+    ``run_event_id`` is the id of the wake event the caller writes for this run, after this statement. With it,
+    ``occurrences`` is not raised by one: it is set to the number of runs recorded for the incident, which is the wake
+    events of its pipeline and fingerprint other than this run's, plus this run. Writing the statement again for the
+    same run then gives the same number, so a caller that died between this statement and the run's wake event can
+    simply run both again.
     """
     ts = _now(now)
     inc = dict(incident)
@@ -735,7 +745,14 @@ def upsert_incident(ops: str, incident: Mapping[str, Any], now: datetime | None 
         **{c: f"COALESCE(s.{c}, t.{c})" for c in keep_if_null},
         "updated_at": "s.updated_at",
     }
-    return _merge(ops, "incidents", row, "incident_key", update_set)
+    source_exprs = None
+    if run_event_id:
+        other_runs = (f"SELECT COUNT(*) FROM {ops}.wake_events WHERE pipeline = {lit(row['pipeline'])} "
+                      f"AND get_json_object(payload, '$.fingerprint_key') = {lit(row['fingerprint_key'])} "
+                      f"AND event_id <> {lit(run_event_id)}")
+        source_exprs = {"occurrences": f"CAST(({other_runs}) + 1 AS INT)"}
+        update_set["occurrences"] = "s.occurrences"
+    return _merge(ops, "incidents", row, "incident_key", update_set, source_exprs)
 
 
 def upsert_runbook(ops: str, runbook: Mapping[str, Any], now: datetime | None = None) -> str:

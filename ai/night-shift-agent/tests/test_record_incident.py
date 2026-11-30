@@ -64,6 +64,69 @@ def test_the_same_run_id_on_another_pipeline_is_another_run(ops_db):
     assert _occurrences(con, ops) == {"orders_silver": 1, "returns_silver": 1}
 
 
+def _run_sql(con):
+    def run_sql(q):
+        cur = con.execute(q)
+        return cur.fetchall() if cur.description else []
+    return run_sql
+
+
+def _events(con, ops):
+    return con.execute(f"SELECT COUNT(*) FROM {ops}.wake_events").fetchone()[0]
+
+
+def test_a_run_interrupted_after_its_incident_is_counted_once_when_retried(ops_db):
+    ops, con = ops_db
+    mod = _load_script()
+    _, _, statements = mod.plan_record("orders_silver", "drift-1", OOM, ops, NOW)
+    _run_sql(con)(statements[0])   # the incident is written; the call dies before the run's wake event
+
+    retried = _record(mod, ops, con, "orders_silver", "drift-1", now=NOW + timedelta(minutes=5))
+
+    assert retried is True
+    assert _occurrences(con, ops) == {"orders_silver": 1}
+    assert _events(con, ops) == 1
+
+
+def test_an_interrupted_run_retried_after_another_run_is_still_counted_once(ops_db):
+    ops, con = ops_db
+    mod = _load_script()
+    _, _, statements = mod.plan_record("orders_silver", "drift-1", OOM, ops, NOW)
+    _run_sql(con)(statements[0])   # drift-1: incident written, no wake event
+
+    _record(mod, ops, con, "orders_silver", "drift-2", now=NOW + timedelta(minutes=5))
+    _record(mod, ops, con, "orders_silver", "drift-1", now=NOW + timedelta(minutes=10))
+
+    assert _occurrences(con, ops) == {"orders_silver": 2}
+    assert _events(con, ops) == 2
+
+
+def test_the_count_is_the_number_of_recorded_runs_of_that_incident_only(ops_db):
+    ops, con = ops_db
+    mod = _load_script()
+    other_error = "org.apache.spark.sql.AnalysisException: [TABLE_OR_VIEW_NOT_FOUND] The table or view `x` cannot be found"
+
+    _record(mod, ops, con, "orders_silver", "drift-1")
+    _record(mod, ops, con, "orders_silver", "drift-2", now=NOW + timedelta(minutes=5))
+    _, event_id, statements = mod.plan_record("orders_silver", "drift-3", other_error, ops, NOW + timedelta(minutes=9))
+    mod.record_run(_run_sql(con), statements, ops, event_id)
+
+    counts = sorted(r[0] for r in con.execute(f"SELECT occurrences FROM {ops}.incidents").fetchall())
+    assert counts == [1, 2]
+
+
+def test_writing_the_incident_again_for_a_run_that_is_already_recorded_does_not_count_it_twice(ops_db):
+    """The run's own wake event is not one of the "other runs" the count starts from."""
+    ops, con = ops_db
+    mod = _load_script()
+    _record(mod, ops, con, "orders_silver", "drift-1")
+    _, _, statements = mod.plan_record("orders_silver", "drift-1", OOM, ops, NOW + timedelta(minutes=5))
+
+    _run_sql(con)(statements[0])
+
+    assert _occurrences(con, ops) == {"orders_silver": 1}
+
+
 def test_print_only_planning_reads_no_ledger():
     mod = _load_script()
 

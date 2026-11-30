@@ -1,7 +1,8 @@
 """Fingerprint an error text and record it live: ops.incidents (MERGE) + ops.wake_events (INSERT).
 
 Usage: python scripts/record_incident.py --pipeline orders_silver --run-id drift-1 --error-file err.txt [--print-only]
-A run is counted once: calling the script again with the same --pipeline and --run-id writes nothing.
+A run is counted once: calling the script again with the same --pipeline and --run-id writes nothing, and a call that
+died half way is completed by calling it again.
 """
 from __future__ import annotations
 
@@ -41,15 +42,17 @@ def plan_record(pipeline: str, run_id: str, text: str, ops: str, now: dt.datetim
         "created_at": now,
     }.items() if k in ev_cols}
     info = {"label": label, "confidence": conf, "fingerprint_key": key, "incident_key": incident["incident_key"]}
-    return info, event_id, [ledger.upsert_incident(ops, incident, now), ledger.insert_wake_event(ops, event, now)]
+    return info, event_id, [ledger.upsert_incident(ops, incident, now, run_event_id=event_id),
+                            ledger.insert_wake_event(ops, event, now)]
 
 
 def record_run(run_sql: Callable[[str], list], statements: list[str], ops: str, event_id: str) -> bool:
     """Write the statements of one run, unless the run's wake event is already in the ledger; True when written.
 
-    The event id is derived from the pipeline and the run id, so a second call for the same run finds it and does not
-    raise ``occurrences`` again. The incident is written before its event: if the event insert fails, the run is
-    counted again next time rather than left without an incident."""
+    The event id is derived from the pipeline and the run id, so a second call for the same run finds it and writes
+    nothing. The incident is written before its event, so a run is never left with an event and no incident. A call
+    that died between the two is run again whole: the incident's count is the number of recorded runs (the wake events
+    of the incident, ``ledger.upsert_incident``), so writing it a second time for the same run does not raise it."""
     if run_sql(f"SELECT event_id FROM {ops}.wake_events WHERE event_id = {ledger.lit(event_id)}"):
         return False
     for s in statements:

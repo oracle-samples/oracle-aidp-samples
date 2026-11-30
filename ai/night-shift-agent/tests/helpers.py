@@ -222,6 +222,7 @@ def _to_duckdb(sql: str) -> str:
     sql = re.sub(r"\nTBLPROPERTIES \([^)]*\)", "", sql)
     sql = re.sub(r"\bSTRING\b", "VARCHAR", sql)
     sql = sql.replace("current_timestamp()", "current_timestamp")
+    sql = sql.replace("get_json_object(", "json_extract_string(")
     # Spark string escapes (\\ and \') -> duckdb standard strings (literal backslash, doubled quote)
     return sql.replace("\\\\", "\x00").replace("\\'", "''").replace("\x00", "\\")
 

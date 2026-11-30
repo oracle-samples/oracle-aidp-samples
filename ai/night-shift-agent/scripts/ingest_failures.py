@@ -37,8 +37,9 @@ def plan_ingest(failures: list[dict], ops: str, now: dt.datetime,
     """The ledger statements for the failed runs not counted yet, a printable row per failed run, and the label counts.
 
     A run's wake event id is derived from its job and run key. A run whose event is already in the ledger is skipped,
-    so a second run of the script does not raise ``occurrences``. The incident is written before its event: if the
-    event insert fails, the run is counted again next time rather than left without an incident."""
+    so a second run of the script does not raise ``occurrences``. The incident is written before its event, so a run
+    is never left with an event and no incident; if the script dies between the two, the next run writes both again,
+    and the incident's count stays right because it is the number of recorded runs (``ledger.upsert_incident``)."""
     inc_cols = {c for c, _ in ledger.COLUMNS["incidents"]}
     ev_cols = {c for c, _ in ledger.COLUMNS["wake_events"]}
     counted = set(already_ingested)
@@ -69,7 +70,7 @@ def plan_ingest(failures: list[dict], ops: str, now: dt.datetime,
             "payload": {"run_key": run_key, "label": label, "fingerprint_key": key, "startTime": r.get("startTime")},
             "created_at": now,
         }.items() if k in ev_cols}
-        statements.append(ledger.upsert_incident(ops, incident, now))
+        statements.append(ledger.upsert_incident(ops, incident, now, run_event_id=event_id))
         statements.append(ledger.insert_wake_event(ops, event, now))
     return statements, summary, labels
 

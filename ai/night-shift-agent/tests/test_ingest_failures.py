@@ -68,6 +68,20 @@ def test_the_same_run_listed_twice_in_one_ingest_is_counted_once(ops_db):
     assert _occurrences(con, ops) == [1]
 
 
+def test_an_ingest_interrupted_after_an_incident_counts_that_run_once_when_it_runs_again(ops_db):
+    ops, con = ops_db
+    mod = _load_script()
+    failures = [_failed_run("run-1", NOW - timedelta(hours=2)), _failed_run("run-2", NOW - timedelta(hours=1))]
+    statements, _, _ = mod.plan_ingest(failures, ops, NOW)
+    for statement in statements[:3]:   # run-1 whole, run-2's incident; the script dies before run-2's wake event
+        con.execute(statement)
+
+    _ingest(mod, ops, con, failures, now=NOW + timedelta(minutes=5))
+
+    assert _occurrences(con, ops) == [2]
+    assert con.execute(f"SELECT COUNT(*) FROM {ops}.wake_events").fetchone()[0] == 2
+
+
 def test_print_only_planning_reads_no_ledger_and_lists_every_run_as_new():
     mod = _load_script()
     failures = [_failed_run(f"run-{n}", NOW - timedelta(hours=n)) for n in (1, 2)]
