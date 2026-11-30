@@ -8,6 +8,7 @@ write denies, and a rate rule with no counter denies with ``DB_UNAVAILABLE``.
 """
 from __future__ import annotations
 
+import os
 import time
 from collections.abc import Callable, Iterable
 from typing import Any
@@ -266,16 +267,41 @@ def check_sla(rule: Rule, action: Action, ctx: TickContext, counter: Counter | N
     return True, "SLA_PROTECTED"
 
 
+def _covers(prefix: str, name: str) -> bool:
+    """Whether a dotted name is the prefix or sits under it, compared name part by name part: `main.ops` covers
+    `main.ops.ticks` but not `main.ops_sales.orders`. A one-part prefix is a schema name, so it covers `ops.ticks`
+    but not `ops.sales.orders`, where `ops` is a catalog."""
+    p, n = prefix.split("."), name.split(".")
+    return n[:len(p)] == p and (len(p) > 1 or len(n) <= 2)
+
+
+OWN_JOB_DEFAULT = "nightshift_heartbeat"   # what the README calls the scheduled job
+
+
+def _own_jobs() -> set[str]:
+    """The names the agent's own job is known by: the default, and NS_JOB_NAME where the job is called otherwise. The
+    default stays in, because NS_JOB_NAME is also the label a runner writes as provenance."""
+    return {OWN_JOB_DEFAULT, (os.environ.get("NS_JOB_NAME") or "").strip().lower()} - {""}
+
+
 @register_check("protect.self")
 def check_self(rule: Rule, action: Action, ctx: TickContext, counter: Counter | None) -> tuple[bool, str]:
-    """Deny anything aimed at the steward itself or the ops schema tables."""
-    prefixes = tuple(rule.params.get("target_prefixes", ("steward",)))
-    if action.target.startswith(prefixes):
-        return True, f"SELF_PROTECT: target {action.target}"
+    """Deny what is aimed at the agent itself: a schedule change or disable of its own job, and anything on the
+    tables of its ledger.
+
+    The job is known by name (``_own_jobs``). A job action's target is the job's key, so the planner puts the name in
+    ``params['job_name']``; a target that is the name itself counts too. The cluster is not this rule's: the actuator
+    stops an idle cluster on purpose, and a run that stopped its cluster leaves out its drafting pass (``tick``).
+    """
+    if action.kind in ("job_update_schedule", "job_disable"):
+        named = {str(action.params.get("job_name") or "").strip().lower(), str(action.target or "").strip().lower()}
+        own = sorted(named & _own_jobs())
+        if own:
+            return True, f"SELF_PROTECT: job {own[0]} is the agent's own job"
     env = Env()   # the ledger named by NS_OPS: the same schema the job and the actuator write
-    table_prefixes = tuple(str(p).lower() for p in rule.params.get("table_prefixes", (env.ops_schema, env.ops)))
+    table_prefixes = tuple(str(p).lower() for p in rule.params.get("table_prefixes", (env.ops_schema, env.ops_qualified)))
     table = action.params.get("table")
-    if isinstance(table, str) and table.lower().startswith(table_prefixes):   # Spark resolves names without case
+    if isinstance(table, str) and any(_covers(p, table.lower()) for p in table_prefixes):   # Spark resolves names without case
         return True, f"SELF_PROTECT: table {table}"
     return False, "ok"
 
@@ -373,7 +399,7 @@ def default_rules() -> list[Rule]:
         Rule("validate.cluster_bounds", 100, {"kind": "cluster_update"}, "deny",
              {"worker_cap": DEFAULT_WORKER_CAP, "shapes": list(DEFAULT_SHAPE_ALLOWLIST)}),
         Rule("protect.sla", 200, {"kind": ["job_update_schedule", "job_disable"]}, "deny"),
-        Rule("protect.self", 200, {}, "deny", {"target_prefixes": ["steward"]}),
+        Rule("protect.self", 200, {}, "deny"),
         Rule("safety.active_runs", 300, {"kind": ["cluster_stop", "cluster_update"]}, "deny"),
         Rule("verify.replay_required", 300, {"kind": "statement_repair"}, "deny", {"max_age_hours": 24}),
         Rule("tier.repair_quarantine", 500, {"kind": "statement_repair"}, "quarantine"),
