@@ -1082,21 +1082,51 @@ def test_the_lock_is_a_file_of_its_own_beside_the_state_file(tmp_path):
     assert kv.load() == {"prev_tier": "normal"}
 
 
-def test_a_platform_that_cannot_lock_the_file_does_not_refuse_every_run(tmp_path, monkeypatch):
-    """Where locking fails for a reason other than "another run has it" (a filesystem without locks), runs are not
-    serialised; they are not refused for ever either."""
+def test_a_state_file_that_cannot_be_locked_stops_the_run_before_it_does_anything(tmp_path, monkeypatch):
+    """Where the file cannot be locked (a filesystem without locks), two runs would both go ahead and overwrite each
+    other's state. The run is refused with an error that says so, before it reads the ledger or plans anything."""
     import errno
     import fcntl
 
-    from nightshift.actuator import FileKV
+    from nightshift.actuator import FileKV, StateLockUnavailable
 
     def no_locks(fh, op):
         raise OSError(errno.ENOLCK, "No locks available")
 
     monkeypatch.setattr(fcntl, "flock", no_locks)
-    store = DuckStore(ROW_LOW)
+    io, store = FakeIO(), DuckStore(ROW_LOW)
 
-    assert tick(FakeIO(), store, now=T0, dry_run=True, kv_store=FileKV(tmp_path / "kv.json", wait_s=0)).tier == "low_compute"
+    with pytest.raises(StateLockUnavailable, match="cannot be locked"):
+        tick(io, store, now=T0, dry_run=True, kv_store=FileKV(tmp_path / "kv.json", wait_s=0))
+    assert store.sql == [] and io.calls == [] and not (tmp_path / "kv.json").exists()
+
+
+def test_a_platform_without_file_locks_stops_the_run_too(tmp_path, monkeypatch):
+    import builtins
+
+    from nightshift.actuator import FileKV, StateLockUnavailable
+
+    real = builtins.__import__
+    monkeypatch.setattr(builtins, "__import__", lambda name, *a, **k: (_ for _ in ()).throw(ImportError(name)) if name == "fcntl" else real(name, *a, **k))
+    io, store = FakeIO(), DuckStore(ROW_LOW)
+
+    with pytest.raises(StateLockUnavailable, match="no file locks"):
+        tick(io, store, now=T0, dry_run=True, kv_store=FileKV(tmp_path / "kv.json", wait_s=0))
+    assert store.sql == [] and io.calls == []
+
+
+def test_running_without_the_lock_is_a_setting_the_operator_chooses(tmp_path, monkeypatch):
+    import errno
+    import fcntl
+
+    from nightshift.actuator import FileKV
+
+    monkeypatch.setattr(fcntl, "flock", lambda fh, op: (_ for _ in ()).throw(OSError(errno.ENOLCK, "No locks available")))
+    monkeypatch.setenv("NS_STATE_LOCK", "off")
+
+    report = tick(FakeIO(), DuckStore(ROW_LOW), now=T0, dry_run=True, kv_store=FileKV(tmp_path / "kv.json", wait_s=0))
+
+    assert report.tier == "low_compute" and any("NS_STATE_LOCK=off" in n for n in report.notes)
 
 
 def test_the_wait_for_the_state_file_is_a_number_of_seconds(tmp_path, monkeypatch):
@@ -1264,3 +1294,42 @@ def test_the_approve_script_holds_the_expiry_to_the_clock_after_the_session_has_
 
     assert code == 1 and "past its expires_at" in capsys.readouterr().out
     assert store.rows("SELECT status FROM {ops}.approvals") == [("pending",)]
+
+
+@pytest.mark.parametrize("code", ["EBADF", "EINVAL", "ENOTSUP"])
+def test_any_lock_error_other_than_held_refuses_the_run(tmp_path, monkeypatch, code):
+    import errno
+    import fcntl
+
+    from nightshift.actuator import FileKV, StateLockUnavailable
+
+    monkeypatch.setattr(fcntl, "flock", lambda fd, op: (_ for _ in ()).throw(OSError(getattr(errno, code), code)))
+    with pytest.raises(StateLockUnavailable):
+        with FileKV(tmp_path / "kv.json", wait_s=0).hold():
+            pass
+
+
+def test_the_lock_file_is_opened_for_writing_where_it_can_be(tmp_path, monkeypatch):
+    """Some filesystems give an exclusive lock only on a descriptor opened for writing."""
+    import fcntl
+    import os
+
+    from nightshift.actuator import FileKV
+
+    modes = []
+    real = fcntl.flock
+    monkeypatch.setattr(fcntl, "flock", lambda fd, op: (modes.append(fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE), real(fd, op))[1])
+    with FileKV(tmp_path / "kv.json", wait_s=0).hold():
+        pass
+    assert modes[0] == os.O_RDWR
+
+
+@pytest.mark.parametrize("value", ["on", "1", "true", ""])
+def test_only_off_takes_the_lock_out(tmp_path, monkeypatch, value):
+    from nightshift.actuator import FileKV, StateBusy
+
+    monkeypatch.setenv("NS_STATE_LOCK", value)
+    with FileKV(tmp_path / "kv.json", wait_s=0).hold():
+        with pytest.raises(StateBusy):
+            with FileKV(tmp_path / "kv.json", wait_s=0).hold():
+                pass

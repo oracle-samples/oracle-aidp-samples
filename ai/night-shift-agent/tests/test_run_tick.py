@@ -136,3 +136,14 @@ def test_the_script_leaves_the_clock_to_the_tick_unless_now_is_given(tmp_path, m
     capsys.readouterr()
 
     assert seen == [None, datetime(2026, 11, 28, 3, 7, tzinfo=timezone.utc)]
+
+
+def test_a_state_file_that_cannot_be_locked_ends_the_script_with_what_to_do(tmp_path, monkeypatch):
+    import errno
+    import fcntl
+
+    monkeypatch.setattr(fcntl, "flock", lambda fd, op: (_ for _ in ()).throw(OSError(errno.ENOLCK, "No locks available")))
+    path = _state_file(tmp_path, PAUSED_STATE)
+
+    with pytest.raises(SystemExit, match="not run: the state file .* cannot be locked.*NS_STATE_LOCK=off"):
+        _load_script().main(["--offline", "--now", NOW, "--state-file", str(path)])

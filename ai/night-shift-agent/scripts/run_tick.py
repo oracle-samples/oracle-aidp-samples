@@ -121,7 +121,7 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(argv)
     env = env_from_args(args)
 
-    from nightshift.actuator import FileKV, MemoryKV, StateBusy, default_kv_store, tick
+    from nightshift.actuator import FileKV, MemoryKV, StateBusy, StateLockUnavailable, default_kv_store, tick
     from nightshift.aidp_io import AidpIO
 
     # without --now the tick reads the clock itself, once it holds the state: a run that waited for another one
@@ -154,6 +154,9 @@ def main(argv: list[str] | None = None) -> int:
         # (EX_TEMPFAIL), so a scheduler can tell "try again" from a failed tick
         print(f"not run: {e}", file=sys.stderr)
         return NOT_RUN
+    except StateLockUnavailable as e:
+        # not a matter of trying again: the state file has to move, or the lock has to be taken out on purpose
+        raise SystemExit(f"not run: {e}") from None
     finally:
         io.close()
     out = report.to_dict()

@@ -108,6 +108,15 @@ class StateBusy(RuntimeError):
     """Another actuator run holds the state this run would use."""
 
 
+class StateLockUnavailable(RuntimeError):
+    """The state file cannot be locked here, so nothing would keep two runs from overwriting each other's state."""
+
+
+def _state_lock_off() -> bool:
+    """NS_STATE_LOCK=off: the operator runs one actuator at a time and takes the lock out."""
+    return os.environ.get("NS_STATE_LOCK", "").strip().lower() == "off"
+
+
 class KVStore(Protocol):
     def load(self) -> dict[str, Any]: ...
     def save(self, kv: dict[str, Any]) -> None: ...
@@ -169,16 +178,28 @@ class FileKV:
         """Hold the state for one run: a lock on ``<state file>.lock``, released when the run ends or its process
         dies. Two runs that both load the state and each save their own copy would lose what the other wrote (a
         preview saving after the run that applies wipes out the stop outcome that run kept), so the second run waits
-        up to ``wait_s`` for the first and is then refused. Where the file cannot be locked at all (no ``fcntl``, or
-        a filesystem without locks), runs are not serialised."""
+        up to ``wait_s`` for the first and is then refused (``StateBusy``). Where the file cannot be locked at all (no
+        ``fcntl``, or a filesystem without locks) the run is refused too (``StateLockUnavailable``): going ahead
+        would let two runs overlap unnoticed. ``NS_STATE_LOCK=off`` takes the lock out, for an operator who runs one
+        actuator at a time on such a platform."""
+        if _state_lock_off():
+            yield
+            return
+        how = (f"Put the state file (NS_STATE_DIR, or --state-file) where files can be locked, or set NS_STATE_LOCK=off "
+               f"and run one actuator at a time.")
         try:
             import fcntl
         except ImportError:
-            yield
-            return
+            raise StateLockUnavailable(f"this platform has no file locks (fcntl), so two runs on {self.path} could "
+                                       f"overwrite each other's state. {how}") from None
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        # a file of its own, opened for reading: the lock needs no write access and never touches the state file
-        fd = os.open(self.path.with_name(self.path.name + ".lock"), os.O_RDONLY | os.O_CREAT, 0o644)
+        # a file of its own, so the lock never touches the state file. Opened for writing where it can be: some
+        # filesystems give an exclusive lock only on a descriptor opened for writing
+        lock_path = self.path.with_name(self.path.name + ".lock")
+        try:
+            fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
+        except PermissionError:
+            fd = os.open(lock_path, os.O_RDONLY)
         locked = False
         try:
             deadline = time.monotonic() + self.wait_s
@@ -189,8 +210,8 @@ class FileKV:
                     break
                 except OSError as e:
                     if e.errno not in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES):
-                        logger.warning("state file %s cannot be locked (%s); this run is not serialised with others", self.path, e)
-                        break
+                        raise StateLockUnavailable(f"the state file {self.path} cannot be locked ({e}), so two runs could "
+                                                   f"overwrite each other's state. {how}") from None
                     if time.monotonic() >= deadline:
                         raise StateBusy(f"another actuator run holds the state file {self.path} (waited {self.wait_s:g} s); "
                                         "run again when it has finished") from None
@@ -720,6 +741,8 @@ def _tick(io: Any, store: Any, now: datetime | None, dry_run: bool, rules: list[
         io.dry_run = dry_run
     tick_id = compute_tick_id(now, env.workspace_id, dry_run=dry_run)
     notes: list[str] = []
+    if _state_lock_off() and hasattr(kv_store, "hold"):
+        notes.append("state: NS_STATE_LOCK=off, this run does not hold the state file; run one actuator at a time")
     if resume:
         # before the replay check: an approval given in a window that already ticked is kept for the next tick
         _approve_resume(kv_store, store, ops, notes)
