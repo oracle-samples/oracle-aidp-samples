@@ -777,18 +777,30 @@ def _tick(io: Any, store: Any, now: datetime | None, dry_run: bool, rules: list[
         already = _already_ticked(store, ops, tick_id, legacy_id, dry_run)
     except Exception as e:  # noqa: BLE001
         notes.append(f"replay check failed ({type(e).__name__}); continuing")
+    state: dict[str, Any] = {}
+    kept_written = False
+    if already:
+        # this run does not tick, but an outcome an earlier run left in the state (its ledger went away with the
+        # cluster it stopped) is written all the same: the run holds the state, the ledger is in reach, and the next
+        # window may be a long way off. Nothing is asked of the platform here
+        state = kv_store.load()
+        if state.get(KV_UNRECORDED_OUTCOMES):
+            said = len(notes)
+            _write_unrecorded_outcomes(store, ops, env.ops_qualified, env.workspace_id, state, notes)
+            kept_written = any("is now written to the ledger" in n for n in notes[said:])
+            kv_store.save(state)
     if already and draft:
         # the pass does not depend on the window key (the heartbeat it launches salts its own tick id); it runs at
         # the tier the actuator's last tick ended with. Outside the check above: a failure here must not be taken
         # for a failed check and let the half hour tick a second time
         notes.append(f"{recorded}; drafting pass only")
-        state = kv_store.load()
         last_tier = _previous_tier(state, store, ops)
         return TickReport(tick_id, "unchanged", None, dry_run=dry_run, notes=notes,
                           draft=_marked_draft_pass(io, store, ops, watched or [], now, notes, last_tier,
                                                    kv_store, state, env.cluster_id, release))
     if already:
-        return TickReport(tick_id, "unchanged", None, dry_run=dry_run, notes=[*notes, f"{recorded}; nothing done"])
+        done = "nothing else done" if kept_written else "nothing done"
+        return TickReport(tick_id, "unchanged", None, dry_run=dry_run, notes=[*notes, f"{recorded}; {done}"])
 
     # 2. context (one budget read) + 3. tier with kv persistence
     kv = kv_store.load()

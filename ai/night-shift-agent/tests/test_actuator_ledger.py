@@ -1951,3 +1951,48 @@ def test_an_approved_duplicate_of_a_claimed_approval_is_not_executed_while_the_f
     assert len([c for c in io.calls if c[0] == "update_cluster_workers"]) == sent and report.approvals_executed == 0
     assert _resize_approvals(store) == [(first, "executing"), (second, "approved")]
     assert any(second in n and "still executing" in n and "not executed" in n for n in report.notes), report.notes
+
+
+# ----------------------------------------------------------------------------- a rerun inside a window already ticked
+@pytest.mark.parametrize("draft", [False, True])
+def test_a_rerun_in_a_window_already_ticked_writes_the_outcome_a_stop_left_in_the_state(draft):
+    """The stop took the ledger down, so its outcome stayed in the state file. Someone starts the cluster and runs
+    the actuator again three minutes later, in the half hour that is already ticked: that run does not tick again
+    and asks for no second stop, but it does finish the record."""
+    io = FakeIO()
+    store, kv = _LedgerOnTheCluster(io), _paused()
+    first = tick(io, store, now=T0, dry_run=False, kv_store=kv)
+    assert len(kv.data["unrecorded_outcomes"]) == 1
+    store.start_cluster()
+    io.clusters[io.env.cluster_id]["state"] = "STOPPED"
+
+    again = tick(io, store, now=T0 + timedelta(minutes=3), dry_run=False, kv_store=kv, draft=draft, watched=[])
+
+    assert again.tick_id == first.tick_id and len(_stops(io)) == 1 and store.rows("SELECT COUNT(*) FROM {ops}.ticks") == [(1,)]
+    assert sorted(r[0] for r in _stop_rows(store)) == ["applied", "deferred"] and not kv.data.get("unrecorded_outcomes")
+    assert any("is now written to the ledger" in n for n in again.notes), again.notes
+    assert draft or again.notes[-1].endswith("nothing else done")
+
+
+def test_a_rerun_with_nothing_kept_still_does_nothing():
+    io, store, kv = FakeIO(), DuckStore(ROW_LOW), MemoryKV()
+    tick(io, store, now=T0, dry_run=False, kv_store=kv)
+    writes = len(store.sql)
+
+    again = tick(io, store, now=T0 + timedelta(minutes=3), dry_run=False, kv_store=kv)
+
+    assert again.notes[-1].endswith("nothing done") and not [q for q in store.sql[writes:] if not q.lstrip().upper().startswith("SELECT")]
+
+
+def test_a_rerun_that_only_drops_a_kept_outcome_does_not_say_it_wrote_one():
+    """A record kept by an earlier version does not say which ledger it belongs to: it is dropped, not written."""
+    io, store = FakeIO(), DuckStore(ROW_LOW)
+    kv = MemoryKV()
+    tick(io, store, now=T0, dry_run=False, kv_store=kv)
+    kv.data["unrecorded_outcomes"] = [{"tick_id": "t" * 16, "status": "applied", "result": {}, "at": T0.isoformat(),
+                                       "action": {"kind": "cluster_stop", "target": "c1", "signature": "s", "params": {},
+                                                  "previous_value": None, "reversible": True}}]
+
+    again = tick(io, store, now=T0 + timedelta(minutes=3), dry_run=False, kv_store=kv)
+
+    assert not kv.data["unrecorded_outcomes"] and again.notes[-1].endswith("nothing done")
