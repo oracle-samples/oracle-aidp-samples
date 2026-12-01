@@ -194,6 +194,11 @@ def _escape_str(value: str) -> str:
     return value.replace("\\", "\\\\").replace("'", "\\'")
 
 
+class SqlExpr(str):
+    """A SQL expression to be written into a statement as it is, where a value would otherwise be rendered as a
+    literal: a time the ledger is to read from its own clock when it runs the statement."""
+
+
 def lit(value: Any) -> str:
     """Render a Python value as a Spark SQL literal.
 
@@ -203,6 +208,8 @@ def lit(value: Any) -> str:
     """
     if value is None:
         return "NULL"
+    if isinstance(value, SqlExpr):
+        return str(value)
     if isinstance(value, bool):
         return "TRUE" if value else "FALSE"
     if isinstance(value, int):
@@ -228,6 +235,11 @@ def lit(value: Any) -> str:
 
 def _now(now: datetime | None) -> datetime:
     return now if now is not None else datetime.now(timezone.utc)
+
+
+def _naive_utc(value: datetime) -> datetime:
+    """A time as the ledger writes one: UTC wall time, no zone (a naive value is taken as UTC already)."""
+    return value.astimezone(timezone.utc).replace(tzinfo=None) if value.tzinfo is not None else value
 
 
 def _sha16(*parts: Any) -> str:
@@ -502,11 +514,23 @@ def insert_action(ops: str, action: Mapping[str, Any], now: datetime | None = No
     return _idempotent_insert(ops, "actions", row)
 
 
-def insert_approval(ops: str, approval: Mapping[str, Any], now: datetime | None = None) -> str:
-    """Approval request. approval_id defaults to sha16(tick_id|action_signature); status pending."""
+def insert_approval(ops: str, approval: Mapping[str, Any], now: datetime | None = None,
+                    at_execution: bool = False) -> str:
+    """Approval request. approval_id defaults to sha16(tick_id|action_signature); status pending.
+
+    ``at_execution`` (the live ledger, ``ledger_is_live``): the ledger judges an approval's expiry by its own clock,
+    so the approval is requested at the time the ledger runs the statement, and it expires as long after that as
+    ``expires_at`` is after ``now``. A caller told another time (``run_tick.py --now``) then neither stretches the
+    window nor opens an approval that has already expired. Without it the times are the caller's, as given."""
     a = dict(approval)
     if isinstance(a.get("action_json"), (dict, list)):
         a["action_json"] = json.dumps(a["action_json"], sort_keys=True, default=str)
+    if at_execution:
+        window = a.get("expires_at")
+        if isinstance(window, datetime):
+            seconds = int((_naive_utc(window) - _naive_utc(_now(now))).total_seconds())
+            a["expires_at"] = SqlExpr(f"{UTC_AT_EXECUTION} + INTERVAL {seconds} SECONDS")
+        a["requested_at"] = a["created_at"] = SqlExpr(UTC_AT_EXECUTION)
     row = _with_defaults(a, {
         "approval_id": _sha16(a.get("tick_id"), a.get("action_signature")),
         "status": "pending", "requested_at": _now(now), "created_at": _now(now),

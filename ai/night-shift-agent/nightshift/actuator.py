@@ -1095,7 +1095,7 @@ def _tick(io: Any, store: Any, now: datetime | None, dry_run: bool, rules: list[
                                 "previous_value": a.previous_value, "reversible": a.reversible},
                 "note": f"{d.rule_id}: {d.reason}", "expires_at": now + timedelta(hours=24),
                 "status": "pending",
-            }, now=now))
+            }, now=now, at_execution=ledger.ledger_is_live(store)))
             approvals += 1
             open_sigs.add(a.signature)
             continue

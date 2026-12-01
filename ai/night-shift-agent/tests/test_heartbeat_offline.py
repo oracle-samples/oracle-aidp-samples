@@ -217,6 +217,9 @@ def test_every_model_call_precedes_the_first_replay_and_each_safe_draft_opens_on
     # the ledger: two pending approvals, each behind a quarantine decision for the same action, both leases released
     approvals = _approvals(ledger_db)
     assert len(approvals) == 2 and {r[1] for r in approvals} == {"pending"}
+    # each is requested at the ledger's own clock and has its 24 hours from it: that clock is what judges the expiry
+    opened = [q for q in spark.statements if q.startswith(f"INSERT INTO {OPS}.approvals")]
+    assert len(opened) == 2 and all(f"{L.UTC_AT_EXECUTION} + INTERVAL 86400 SECONDS" in q for q in opened)
     for aid, _, sig, action_json in approvals:
         assert json.loads(action_json)["kind"] == "statement_repair"
         (did, bound_sig, opened_in), = ledger_db.execute(L.approval_binding_sql(OPS, aid)).fetchall()

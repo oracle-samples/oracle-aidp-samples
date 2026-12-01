@@ -1518,11 +1518,15 @@ def test_an_offline_stand_in_for_the_ledger_is_judged_by_the_time_the_tick_is_to
 def test_a_tick_told_another_time_does_not_execute_on_the_live_ledger_an_approval_that_has_expired():
     """run_tick.py --now with --apply acts on the real platform. Whatever time the tick is told, an approval whose
     expires_at has passed by the ledger's own clock is not claimed, so its action is not carried out."""
-    io, store, kv = FakeIO(), _LiveLedger(ROW_LOW), MemoryKV()
-    aid, _did, _action = _open_real_approval(io, store, kv)                   # opened at T0: expired days ago by now
-    store.run_sql(L.approve_sql(store_ops(), aid, "reviewer", now=T0 + timedelta(minutes=5)))
+    from datetime import datetime, timezone
 
-    report = _tick(io, store, 1, kv)                                          # told it is T0 + 30 minutes
+    io, store, kv = FakeIO(), _LiveLedger(ROW_LOW), MemoryKV()
+    aid, _did, _action = _open_real_approval(io, store, kv)
+    store.run_sql(L.approve_sql(store_ops(), aid, "reviewer", now=T0 + timedelta(minutes=5)))
+    # its time is up by the ledger's own clock, though not by the time the tick is told (T0 + 30 minutes, days ago)
+    store.con.execute(f"UPDATE nightshift_ops.approvals SET expires_at = {L.lit(datetime.now(timezone.utc) - timedelta(minutes=1))}")
+
+    report = _tick(io, store, 1, kv)
 
     # the ledger's own clock decides: the approval is past its expires_at, so the sweep marks it and nothing lists it
     # (the tick then proposes the resize afresh, which opens a new approval for a person to look at)
@@ -1568,3 +1572,38 @@ def test_a_tick_told_a_later_time_still_executes_a_good_approval_on_the_live_led
     report = tick(io, store, now=datetime.now(timezone.utc) + timedelta(hours=30), dry_run=False, kv_store=kv)
 
     assert report.approvals_executed == 1 and _approval_status(store, aid) == "executed" and len(_resizes(io)) >= 1
+
+
+# ----------------------------------------------------------------------------- a new approval's 24 hours
+def _hours_left(store):
+    """For each approval, how long it has left by the real clock, and how long ago it was requested, in hours."""
+    from datetime import datetime, timezone
+
+    real = datetime.now(timezone.utc).replace(tzinfo=None)
+    return [((expires - real).total_seconds() / 3600, (real - requested).total_seconds() / 3600)
+            for expires, requested in store.rows("SELECT expires_at, requested_at FROM {ops}.approvals")]
+
+
+@pytest.mark.parametrize("days_off", [3, -3])
+def test_an_approval_opened_on_the_live_ledger_has_its_24_hours_by_the_ledgers_clock(days_off):
+    """run_tick.py --now, three days ahead or three days back, on the real ledger. The ledger judges an approval's
+    expiry by its own clock, so the approval a tick opens must get its 24 hours from that clock too: not 96 hours
+    because the tick was told a later time, nor an approval that is two days expired the moment it is opened."""
+    from datetime import datetime, timezone
+
+    io, store = FakeIO(), _LiveLedger(ROW_LOW)
+
+    report = tick(io, store, now=datetime.now(timezone.utc) + timedelta(days=days_off), dry_run=True, kv_store=MemoryKV())
+
+    assert report.approvals_opened >= 1
+    for left, requested_ago in _hours_left(store):
+        assert 23.9 < left < 24.1 and -0.1 < requested_ago < 0.1
+
+
+def test_an_approval_opened_on_an_offline_stand_in_has_its_24_hours_from_the_time_the_tick_is_told():
+    io, store = FakeIO(), DuckStore(ROW_LOW)
+
+    tick(io, store, now=T0, dry_run=True, kv_store=MemoryKV())
+
+    assert store.rows("SELECT DISTINCT expires_at, requested_at FROM {ops}.approvals") == [
+        ((T0 + timedelta(hours=24)).replace(tzinfo=None), T0.replace(tzinfo=None))]

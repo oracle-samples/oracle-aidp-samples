@@ -616,12 +616,14 @@ if not ALREADY:
         approval_id = sha16(tick_id, action.signature)
         # the approval names the quarantine decision the gate just wrote for this action; the drain executes an approved
         # row only when it is the one row that names such a decision (a row written straight into the table names none)
+        # requested at the ledger's own clock, with 24 hours from then: that clock is what judges the expiry
+        asked = utcnow()
         run(ledger.insert_approval(OPS, {
             "approval_id": approval_id, "tick_id": tick_id, "action_signature": action.signature,
             "decision_id": sha16(tick_id, d.action_signature, d.decision, d.rule_id),
             "action_json": {"kind": action.kind, "target": action.target, "params": action.params, "previous_value": None, "reversible": True},
             "incident_key": w.get("incident_key"), "note": f"{d.rule_id}: {d.reason} | replay_safe draft {draft_id} replaces statement {statement_sha[:12]}",
-            "expires_at": utcnow() + timedelta(hours=24), "status": "pending"}, now=utcnow()))
+            "expires_at": asked + timedelta(hours=24), "status": "pending"}, now=asked, at_execution=True))
         run(ledger.update_draft_status_sql(OPS, draft_id, "proposed", approval_id=approval_id, now=utcnow(), only_from=("graded",)))
         out["approval_opened"] = True
         rec["approval_id"] = approval_id
