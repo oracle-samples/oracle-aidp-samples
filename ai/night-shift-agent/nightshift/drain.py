@@ -47,7 +47,7 @@ from __future__ import annotations
 
 import os
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Callable, Iterable
 
 from . import ledger
@@ -114,12 +114,20 @@ def new_claim(tick_id: str, approval_id: str) -> str:
     return _sha16(tick_id, approval_id, os.getpid(), time.time_ns())
 
 
-def claim_approval(store: Any, ops: str, approval_id: str, claim: str, now: datetime) -> tuple[bool, str]:
+def claim_approval(store: Any, ops: str, approval_id: str, claim: str, now: datetime,
+                   started: float | None = None, at_execution: bool = False) -> tuple[bool, str]:
     """approved -> executing for this drainer. Returns (True, "") only when the row read back carries this claim;
     otherwise (False, reason). When the read-back itself fails the claim is handed back (executing -> approved, only
-    if it is this drainer's), so an approval is never left stuck by a read error."""
+    if it is this drainer's), so an approval is never left stuck by a read error.
+
+    ``now`` is the tick's clock, read when the tick started; ``started`` is ``time.monotonic()`` at that moment. The
+    claim is made at the time it is now, the two put together: an approval that ran out since the tick started is
+    not claimed (``ledger.claim_approval_sql``). ``at_execution``: the drainer runs on the real clock, so the ledger
+    holds the claim to the time it executes the statement."""
+    if started is not None:
+        now = now + timedelta(seconds=max(0.0, time.monotonic() - started))
     try:
-        store.run_sql(ledger.claim_approval_sql(ops, approval_id, claim, now))
+        store.run_sql(ledger.claim_approval_sql(ops, approval_id, claim, now, at_execution))
     except Exception as e:  # noqa: BLE001  (a concurrent-update conflict means another drainer took it)
         return False, f"claim not taken ({_err(e, 80)})"
     rows, last = None, None
@@ -137,7 +145,11 @@ def claim_approval(store: Any, ops: str, approval_id: str, claim: str, now: date
         return False, f"claim read-back failed ({_err(last, 80)}); the claim was handed back and the row is retried next tick"
     mine = any(str(_row_get(r, 0, "status") or "") == "executing"
                and str(_row_get(r, 1, "note") or "").endswith(ledger.APPROVAL_CLAIM_TAG + claim) for r in rows)
-    return (True, "") if mine else (False, "claimed by another drainer")
+    if mine:
+        return True, ""
+    if any(str(_row_get(r, 0, "status") or "") == "approved" for r in rows):
+        return False, "the approval ran out before it could be claimed (it is past its expires_at)"
+    return False, "claimed by another drainer"
 
 
 def _err(e: BaseException, n: int = 160) -> str:
@@ -147,7 +159,7 @@ def _err(e: BaseException, n: int = 160) -> str:
 
 def _drain_row(store: Any, ops: str, ctx: Any, engine: Any, write_decision: Callable[..., Any], tick_id: str,
                now: datetime, emit: Callable[..., Any], kinds: tuple[str, ...], approvers: Iterable[str] | None,
-               r: Any, aid: str, out: dict[str, Any]) -> None:
+               r: Any, aid: str, out: dict[str, Any], started: float | None = None) -> None:
     """One approved row: the row checks, the gate, the claim, the action and the outcome writes. Adds to ``out``.
     Anything that raises here (in practice a ledger write) is reported against this row by ``drain_approvals``, which
     goes on to the next."""
@@ -192,7 +204,7 @@ def _drain_row(store: Any, ops: str, ctx: Any, engine: Any, write_decision: Call
         emit("approval_denied_on_execute", approval_id=aid, rule=d.rule_id, reason=d.reason)
         return
     claim = new_claim(tick_id, aid)
-    claimed, why = claim_approval(store, ops, aid, claim, now)
+    claimed, why = claim_approval(store, ops, aid, claim, now, started)
     if not claimed:
         out["left"].append({"approval_id": aid, "kind": a.kind, "reason": why})
         return
@@ -225,6 +237,7 @@ def drain_approvals(store: Any, ops: str, ctx: Any, engine: Any, write_decision:
     drain raised on (it goes on to the next row; it does not raise for one row)."""
     kinds = tuple(kinds)
     emit = log or (lambda *a, **k: None)
+    started = time.monotonic()      # with ``now``, the time it is when a row is claimed further down
     out: dict[str, Any] = {"expired": None, "executed": [], "left": [], "errors": []}
     try:
         store.run_sql(ledger.expire_approvals_sql(ops, now))
@@ -250,7 +263,7 @@ def drain_approvals(store: Any, ops: str, ctx: Any, engine: Any, write_decision:
         for r in approved_rows:
             aid = str(_row_get(r, 0, "approval_id"))
             try:
-                _drain_row(store, ops, ctx, engine, write_decision, tick_id, now, emit, kinds, approvers, r, aid, out)
+                _drain_row(store, ops, ctx, engine, write_decision, tick_id, now, emit, kinds, approvers, r, aid, out, started)
             except Exception as e:  # noqa: BLE001  (one row's failure, in practice a ledger write, costs neither the other rows nor the tick)
                 out["errors"].append(f"{aid}: not drained ({_err(e, 120)}); a row still approved is retried next tick, "
                                      "a row this drainer claimed stays executing until it expires")

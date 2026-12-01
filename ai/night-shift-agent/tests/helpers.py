@@ -226,6 +226,8 @@ def _to_duckdb(sql: str) -> str:
     sql = re.sub(r"\nPARTITIONED BY \([^)]*\)", "", sql)
     sql = re.sub(r"\nTBLPROPERTIES \([^)]*\)", "", sql)
     sql = re.sub(r"\bSTRING\b", "VARCHAR", sql)
+    # the time a statement runs, as UTC wall time (ledger.UTC_AT_EXECUTION)
+    sql = sql.replace("to_utc_timestamp(current_timestamp(), current_timezone())", "(now() AT TIME ZONE 'UTC')")
     sql = sql.replace("current_timestamp()", "current_timestamp")
     sql = sql.replace("get_json_object(", "json_extract_string(")
     # Spark string escapes (\\ and \') -> duckdb standard strings (literal backslash, doubled quote)

@@ -751,7 +751,9 @@ def _tick(io: Any, store: Any, now: datetime | None, dry_run: bool, rules: list[
           resume: bool, release: Callable[[], None]) -> TickReport:
     from . import gate, ledger, tiers
 
+    real_clock = now is None        # not told what time it is (--now, a test): claims are held to the ledger's clock
     now = now or datetime.now(timezone.utc)
+    started = time.monotonic()      # with ``now``, the time it is when an approval is claimed further down
     env = _env_of(io)
     ops = env.ops
     if hasattr(io, "dry_run"):
@@ -1030,7 +1032,7 @@ def _tick(io: Any, store: Any, now: datetime | None, dry_run: bool, rules: list[
                          f"(approved by {by})")
             continue
         claim = new_claim(tick_id, aid)
-        claimed, why = claim_approval(store, ops, aid, claim, now)
+        claimed, why = claim_approval(store, ops, aid, claim, now, started, real_clock)
         if not claimed:
             notes.append(f"approval {aid}: {why}; not executed here")
             continue
@@ -1154,7 +1156,8 @@ def _tick(io: Any, store: Any, now: datetime | None, dry_run: bool, rules: list[
     #    action row; when the ledger is already out of reach (the stop took effect) it stays in the state file, which
     #    is not on the cluster, and the next tick that reaches the ledger writes it
     for item in deferred:
-        approvals_executed += _finish_deferred_stop(io, store, env, kv_store, ctx.kv, item, tick_id, now, notes, outcomes)
+        approvals_executed += _finish_deferred_stop(io, store, env, kv_store, ctx.kv, item, tick_id, now, notes, outcomes,
+                                                    started, real_clock)
     return TickReport(tick_id, tier, prev_tier, actions, decisions, approvals, wake_consumed, dry_run, notes, outcomes,
                       approvals_executed=approvals_executed, draft=draft_report)
 
@@ -1165,7 +1168,8 @@ def _is_own_cluster_stop(a: Action, cluster_id: str) -> bool:
 
 
 def _finish_deferred_stop(io: Any, store: Any, env: Env, kv_store: KVStore, kv: dict[str, Any], item: dict[str, Any],
-                          tick_id: str, now: datetime, notes: list[str], outcomes: dict[str, Any]) -> int:
+                          tick_id: str, now: datetime, notes: list[str], outcomes: dict[str, Any],
+                          started: float | None = None, real_clock: bool = False) -> int:
     """Step 9 for one deferred stop: claim its approval (if it has one), ask for the stop, record the outcome.
     Returns 1 when an approval was executed, else 0.
 
@@ -1207,7 +1211,7 @@ def _finish_deferred_stop(io: Any, store: Any, env: Env, kv_store: KVStore, kv: 
 
     if approval:
         claim = new_claim(tick_id, approval["id"])
-        claimed, why = claim_approval(store, ops, approval["id"], claim, now)
+        claimed, why = claim_approval(store, ops, approval["id"], claim, now, started, real_clock)
         if not claimed:
             notes.append(f"approval {approval['id']}: {why}; not executed here")
             record.update(status="failed", result={"error": f"the approval was not this tick's to execute: {why}"})

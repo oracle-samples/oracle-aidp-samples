@@ -550,19 +550,17 @@ def _decide_approval_sql(ops: str, approval_id: str, status: str, approved_by: s
     )
 
 
-def decided_approval_sql(ops: str, approval_id: str, approved_by: str, now: datetime) -> str:
-    """Read-back for approve_sql / reject_sql called with the same ``approved_by`` and ``now``: the row's status when
-    that statement decided it, no row when it matched nothing. The decision is known by who made it and when, not by
-    the status, because a tick can pick an approved row up (executing, executed, failed) before the read.
-    Columns: status."""
-    return (f"SELECT status FROM {ops}.approvals WHERE approval_id = {lit(approval_id)} "
-            f"AND approved_by = {lit(approved_by)} AND approved_at = {lit(now)}")
+def approval_decision_sql(ops: str, approval_id: str, approved_by: str, decided_at: datetime, now: datetime) -> str:
+    """One read of an approval after approve_sql / reject_sql was run with ``approved_by`` and ``decided_at``:
+    everything needed to say what happened, from one look at the row. Two looks (the status, then the expiry) can
+    disagree: a tick can execute the action in between, and its approval then looks approved and out of time.
 
-
-def approval_life_sql(ops: str, approval_id: str, now: datetime) -> str:
-    """How long an approval has left, for whoever has just approved it: a tick executes an approved row only before
-    its expires_at. Columns: expires_at (as text, NULL when the row never expires), still_live (as of ``now``)."""
-    return (f"SELECT CAST(expires_at AS STRING), (expires_at IS NULL OR expires_at > {lit(now)}) "
+    Columns: approval_id, status, approved_by, approved_at, note, expires_at (as text, NULL when the row never
+    expires), still_live (not past expires_at as of ``now``), mine (the row carries this decision: who made it and
+    when, whatever its status has become since; a tick can pick an approved row up before the read)."""
+    return (f"SELECT approval_id, status, approved_by, approved_at, note, CAST(expires_at AS STRING), "
+            f"(expires_at IS NULL OR expires_at > {lit(now)}), "
+            f"COALESCE(approved_by = {lit(approved_by)} AND approved_at = {lit(decided_at)}, FALSE) "
             f"FROM {ops}.approvals WHERE approval_id = {lit(approval_id)}")
 
 
@@ -595,11 +593,23 @@ def approved_unexecuted_sql(ops: str, now: datetime | None = None) -> str:
     )
 
 
-def claim_approval_sql(ops: str, approval_id: str, claim: str, now: datetime | None = None) -> str:
+# The time it is when a statement runs, in the ledger's convention (UTC wall time as a plain timestamp): what a
+# literal built by the caller cannot be, since the statement runs some time after it was built.
+UTC_AT_EXECUTION = "to_utc_timestamp(current_timestamp(), current_timezone())"
+
+
+def claim_approval_sql(ops: str, approval_id: str, claim: str, now: datetime | None = None,
+                       at_execution: bool = False) -> str:
     """approved -> executing, stamped with the drainer's claim. The WHERE keeps it to rows still ``approved``, so of
     two drainers that reach the same row only one UPDATE matches; each then reads the row back (approval_claim_sql)
     and acts only if the claim it finds is its own. A row left ``executing`` by a drainer that died is never picked
-    up again (approved_unexecuted_sql reads ``approved`` only); it expires with the other open rows."""
+    up again (approved_unexecuted_sql reads ``approved`` only); it expires with the other open rows.
+
+    A row past its expires_at is not claimed: a tick lists the approved rows first and claims each one later, and an
+    approval that ran out in between is one its approver has been told no tick will execute. The expiry is held to
+    ``now``, the time of the claim (not of the tick's start); with ``at_execution`` it is held to the time the ledger
+    runs the statement, which is later still when the statement travels to a kernel. A drainer on the real clock asks
+    for that; one told what time it is (a replay, a test) is judged by the time it was told."""
     if not approval_id or not claim:
         raise ValueError("approval_id and claim are required")
     ts = _now(now)
@@ -608,7 +618,8 @@ def claim_approval_sql(ops: str, approval_id: str, claim: str, now: datetime | N
     suffix = f"executing {ts.strftime('%Y-%m-%dT%H:%M:%SZ')} {APPROVAL_CLAIM_TAG}{claim}"
     return (
         f"UPDATE {ops}.approvals SET status = 'executing', note = {_note_append_expr(suffix)}\n"
-        f"WHERE approval_id = {lit(approval_id)} AND status = 'approved'"
+        f"WHERE approval_id = {lit(approval_id)} AND status = 'approved' "
+        f"AND (expires_at IS NULL OR expires_at > {UTC_AT_EXECUTION if at_execution else lit(ts)})"
     )
 
 

@@ -44,13 +44,12 @@ class _Spark:
             def collect(self):
                 if q.startswith("SELECT current_user()"):
                     return [(outer.who,)]
-                if q.startswith("SELECT status FROM"):          # the row this cell decided, by approved_by / approved_at
+                if q.startswith("SELECT status, approved_by, CAST(expires_at AS STRING)"):
+                    # the one read after the write: status, approved_by, expires_at, still live, this cell's decision
+                    if outer.after:
+                        return [(*outer.after, "2026-12-01 12:00:00.000000", True, False)]
                     update = next(s for s in outer.sql_seen if s.startswith("UPDATE"))
-                    return [] if outer.after else [(re.search(r"SET status = '(\w+)'", update).group(1),)]
-                if q.startswith("SELECT status, approved_by"):  # what the row is, when the UPDATE matched nothing
-                    return [(*outer.after, True)]
-                if q.startswith("SELECT CAST(expires_at AS STRING)"):   # how long the approval has left
-                    return [("2026-12-01 12:00:00.000000", True)]
+                    return [(re.search(r"SET status = '(\w+)'", update).group(1), outer.who, "2026-12-01 12:00:00.000000", True, True)]
                 return [("pending", outer.kind, "c1", True)]
 
             def show(self, *a, **k):
@@ -243,9 +242,10 @@ class _LedgerSpark:
     """``spark.sql`` over the real approvals table (the ledger's DDL and statements, in duckdb). Only current_user()
     is scripted. ``before_update`` / ``after_update`` stand for what someone else does to the row at that moment."""
 
-    def __init__(self, con, who="priya", before_update=None, after_update=None, after_first_read=None):
+    def __init__(self, con, who="priya", before_update=None, after_update=None, after_first_read=None,
+                 between_reads_after_update=None):
         self.con, self.who, self.before_update, self.after_update = con, who, before_update, after_update
-        self.after_first_read = after_first_read
+        self.after_first_read, self.between_reads_after_update, self._reads_after_update = after_first_read, between_reads_after_update, None
 
     def sql(self, q):
         if q.startswith("SELECT current_user()"):
@@ -253,10 +253,16 @@ class _LedgerSpark:
         else:
             if q.startswith("UPDATE") and self.before_update:
                 self.before_update()
+            if q.startswith("SELECT") and self._reads_after_update is not None:
+                self._reads_after_update += 1
+                if self._reads_after_update == 2 and self.between_reads_after_update:
+                    self.between_reads_after_update()     # what happens to the row between two reads of one cell
             cur = self.con.execute(q)
             rows = cur.fetchall() if cur.description else []
-            if q.startswith("UPDATE") and self.after_update:
-                self.after_update()
+            if q.startswith("UPDATE"):
+                self._reads_after_update = -1 if "approvals" in q else self._reads_after_update   # the display read does not count
+                if self.after_update:
+                    self.after_update()
             if q.startswith("SELECT status, get_json_object") and self.after_first_read:
                 self.after_first_read()
 
@@ -428,3 +434,74 @@ def test_the_decide_cell_says_until_when_an_approval_can_be_executed(ops_db, cap
     _run_decide(ops, aid, _LedgerSpark(con))
 
     assert f"It expires at {str(expires_at)[:19]} UTC: a tick has to run before then." in capsys.readouterr().out
+
+
+def test_the_decide_cell_does_not_say_never_for_an_approval_a_tick_then_executes(ops_db, capsys):
+    """The cell has written its approval. A tick claims and executes the action, and then the approval's time is up.
+    Whatever the cell says, it says from one look at the row: never "no tick will execute it" about an action a tick
+    has executed, which two separate looks (its status, then its expiry) could put together."""
+    ops, con = ops_db
+    aid = _pending(ops, con)
+
+    def executed_then_time_is_up():
+        now = datetime.now(timezone.utc)
+        con.execute(L.claim_approval_sql(ops, aid, "claim-1", now))
+        con.execute(L.mark_approval_sql(ops, aid, "executed", note="by tick", now=now, claim="claim-1"))
+        con.execute(f"UPDATE {ops}.approvals SET expires_at = {L.lit(now - timedelta(seconds=1))}")
+
+    _run_decide(ops, aid, _LedgerSpark(con, between_reads_after_update=executed_then_time_is_up))
+
+    # with one read after the write there is no second look for the tick to slip in before: the cell reports the row as
+    # that one read found it
+    said = capsys.readouterr().out
+    assert "no tick will execute it" not in said and "approved: the next scheduled heartbeat tick" in said
+
+
+def test_the_decide_cell_reads_the_row_once_after_its_write(ops_db):
+    ops, con = ops_db
+    aid = _pending(ops, con)
+    seen = []
+
+    class Counting(_LedgerSpark):
+        def sql(self, q):
+            seen.append(q)
+            return super().sql(q)
+
+    _run_decide(ops, aid, Counting(con))
+
+    after_write = seen[next(i for i, q in enumerate(seen) if q.startswith("UPDATE")) + 1:]
+    assert len([q for q in after_write if not q.startswith("SELECT approval_id, status, approved_by, approved_at, expires_at")]) == 1
+
+
+@pytest.mark.parametrize("outcome", ["executing", "executed", "failed"])
+def test_an_approval_a_tick_executed_is_reported_as_picked_up_even_when_its_time_is_up_by_then(ops_db, outcome, capsys):
+    """A tick drains the approval right after the write, and its expires_at has passed by the time the cell reads the
+    row. The action ran (or is running, or was tried): the cell says a tick picked it up."""
+    ops, con = ops_db
+    aid = _pending(ops, con)
+
+    def drained_and_out_of_time():
+        now = datetime.now(timezone.utc)
+        con.execute(L.claim_approval_sql(ops, aid, "claim-1", now))
+        if outcome != "executing":
+            con.execute(L.mark_approval_sql(ops, aid, outcome, note="by tick", now=now, claim="claim-1"))
+        con.execute(f"UPDATE {ops}.approvals SET expires_at = {L.lit(now - timedelta(seconds=1))}")
+
+    _run_decide(ops, aid, _LedgerSpark(con, after_update=drained_and_out_of_time))
+
+    said = capsys.readouterr().out
+    assert f"picked the approval up (the row is {outcome} now)" in said and "no tick will execute it" not in said
+
+
+def test_the_decide_cell_judges_time_left_at_the_read_not_at_the_decision(ops_db, capsys):
+    """The write lands in time and the approval runs out right after, before the cell reads the row back."""
+    ops, con = ops_db
+    aid = _pending(ops, con)
+
+    def runs_out_now():
+        con.execute(f"UPDATE {ops}.approvals SET expires_at = {L.lit(datetime.now(timezone.utc))}")
+
+    _run_decide(ops, aid, _LedgerSpark(con, after_update=runs_out_now))
+
+    said = capsys.readouterr().out
+    assert "no tick will execute it" in said and "re-checks it through the gate" not in said

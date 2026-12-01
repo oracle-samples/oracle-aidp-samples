@@ -1354,3 +1354,154 @@ def test_an_approved_stop_waits_for_a_drafting_pass_and_is_executed_after_it():
     kv.save({**state, "drafting_passes": []})
     after = tick(io, store, now=T0 + timedelta(minutes=60), dry_run=False, kv_store=kv, rules=rules)
     assert len(_stops(io)) == 1 and _approval_status(store, aid) == "executed" and after.approvals_executed == 1
+
+
+def test_the_approve_script_does_not_say_never_for_an_approval_a_tick_then_executes(capsys):
+    """The write lands. A tick claims and executes the action, and then the approval's time is up. The script says
+    what it says from one read of the row: never "no tick will execute it" about an action a tick has executed."""
+    from datetime import datetime, timezone
+
+    class DrainedBetweenReads(_ScriptStore):
+        reads = None
+
+        def run_sql(self, sql, timeout=300):
+            if sql.startswith("UPDATE") and "approved_by" in sql:
+                self.reads = 0
+            elif sql.startswith("SELECT") and self.reads is not None:
+                self.reads += 1
+                if self.reads == 2:
+                    now = datetime.now(timezone.utc)
+                    self.con.execute(self._t(L.claim_approval_sql(store_ops(), self.aid, "claim-1", now)))
+                    self.con.execute(self._t(L.mark_approval_sql(store_ops(), self.aid, "executed", note="by tick", now=now, claim="claim-1")))
+                    self.con.execute(self._t(f"UPDATE {store_ops()}.approvals SET expires_at = {L.lit(now - timedelta(seconds=1))}"))
+            return super().run_sql(sql, timeout)
+
+    store = DrainedBetweenReads()
+    store.aid = _pending_row(store)
+
+    code = _approve_script().main(["approve", store.aid, "--by", "reviewer"], io=store)
+
+    assert code == 0 and "no tick will execute it" not in capsys.readouterr().out
+    assert store.reads == 1                           # one read of the row after the write
+
+
+def test_one_read_tells_the_status_the_expiry_and_whose_decision_it_is():
+    from datetime import datetime, timezone
+
+    store = DuckStore(ROW_LOW)
+    aid = _pending_row(store)
+    at = datetime.now(timezone.utc)
+    store.run_sql(L.approve_sql(store_ops(), aid, "reviewer", now=at))
+
+    (row,) = store.run_sql(L.approval_decision_sql(store_ops(), aid, "reviewer", at, at + timedelta(minutes=1)))
+    (other,) = store.run_sql(L.approval_decision_sql(store_ops(), aid, "lee", at, at + timedelta(days=2)))
+
+    assert (row[0], row[1], row[2], row[6], row[7]) == (aid, "approved", "reviewer", True, True)
+    assert (other[1], other[6], other[7]) == ("approved", False, False)
+
+
+@pytest.mark.parametrize("outcome", ["executing", "executed", "failed"])
+def test_the_approve_script_reports_an_executed_approval_as_picked_up_even_when_its_time_is_up_by_then(outcome, capsys):
+    from datetime import datetime, timezone
+
+    store = _ScriptStore()
+    aid = _pending_row(store)
+
+    def drained_and_out_of_time():
+        now = datetime.now(timezone.utc)
+        store.con.execute(store._t(L.claim_approval_sql(store_ops(), aid, "claim-1", now)))
+        if outcome != "executing":
+            store.con.execute(store._t(L.mark_approval_sql(store_ops(), aid, outcome, note="by tick", now=now, claim="claim-1")))
+        store.con.execute(store._t(f"UPDATE {store_ops()}.approvals SET expires_at = {L.lit(now - timedelta(seconds=1))}"))
+
+    store.after_update = drained_and_out_of_time
+    code = _approve_script().main(["approve", aid, "--by", "reviewer"], io=store)
+
+    out = capsys.readouterr().out
+    assert code == 0 and f"picked the approval up (status={outcome})" in out and "no tick will execute it" not in out
+
+
+# ----------------------------------------------------------------------------- an approval that runs out during a tick
+def test_a_tick_does_not_execute_an_approval_that_ran_out_between_its_start_and_its_claim(monkeypatch):
+    """The tick starts with the approval still good and lists it. Its time is up before the tick gets to claim it.
+    The approver, looking at the row then, is told no tick will execute it: so the tick must not."""
+    from nightshift import actuator as A
+
+    io, store, kv = FakeIO(), DuckStore(ROW_LOW), MemoryKV()
+    aid, _did, _action = _open_real_approval(io, store, kv)
+    start = T0 + timedelta(minutes=30)
+    store.run_sql(L.approve_sql(store_ops(), aid, "reviewer", now=T0 + timedelta(minutes=5)))
+    store.con.execute(f"UPDATE nightshift_ops.approvals SET expires_at = {L.lit(start + timedelta(seconds=5))}")
+    ticking = iter(range(0, 100000, 10))                      # every look at the clock is ten seconds later
+    monkeypatch.setattr(A.time, "monotonic", lambda: float(next(ticking)))
+
+    report = tick(io, store, now=start, dry_run=False, kv_store=kv)
+
+    assert _resizes(io) == [] and report.approvals_executed == 0
+    assert store.rows("SELECT status FROM {ops}.approvals") == [("approved",)]
+    assert any("ran out before it could be claimed" in n for n in report.notes)
+
+
+def test_a_claim_is_refused_for_an_approval_past_its_expiry():
+    store = DuckStore(ROW_LOW)
+    aid = _pending_row(store)
+    (expires_at,) = store.rows("SELECT expires_at FROM {ops}.approvals")[0]
+    store.run_sql(L.approve_sql(store_ops(), aid, "reviewer", now=expires_at - timedelta(hours=1)))
+
+    store.run_sql(L.claim_approval_sql(store_ops(), aid, "late", expires_at + timedelta(seconds=1)))
+    assert _approval_status(store, aid) == "approved"
+    store.run_sql(L.claim_approval_sql(store_ops(), aid, "in-time", expires_at - timedelta(seconds=1)))
+    assert _approval_status(store, aid) == "executing"
+
+
+@pytest.mark.parametrize("cmd, said", [("approve", "no tick will execute it"), ("reject", "")])
+def test_the_approve_script_judges_time_left_at_the_read_not_at_the_decision(cmd, said, capsys):
+    """The write lands in time and the approval runs out right after, before the script reads the row."""
+    from datetime import datetime, timezone
+
+    store = _ScriptStore()
+    aid = _pending_row(store)
+    store.after_update = lambda: store.con.execute(store._t(
+        f"UPDATE {store_ops()}.approvals SET expires_at = {L.lit(datetime.now(timezone.utc))}"))
+
+    assert _approve_script().main([cmd, aid, "--by", "reviewer"], io=store) == 0
+    out = capsys.readouterr().out
+    assert said in out and "next actuator tick executes it" not in out
+
+
+def test_a_claim_in_flight_when_the_approval_runs_out_does_not_take_it():
+    """A tick on the real clock builds its claim while the approval is still good; the statement reaches the ledger
+    after the approval's time is up (a kernel round trip). The ledger holds the claim to the time it executes it."""
+    import time
+    from datetime import datetime, timezone
+
+    io, store, kv = FakeIO(), DuckStore(ROW_LOW), MemoryKV()
+    tick(io, store, dry_run=True, kv_store=kv)                                # a preview opens the approval
+    (aid,) = store.rows("SELECT approval_id FROM {ops}.approvals")[0]
+    store.run_sql(L.approve_sql(store_ops(), aid, "reviewer", now=datetime.now(timezone.utc)))
+    inner, runs_out = store.run_sql, []
+
+    def slow_to_arrive(sql, timeout=300):
+        if sql.startswith(f"UPDATE {store_ops()}.approvals SET status = 'executing'") and not runs_out:
+            runs_out.append(datetime.now(timezone.utc) + timedelta(seconds=0.3))
+            store.con.execute(f"UPDATE nightshift_ops.approvals SET expires_at = {L.lit(runs_out[0])}")
+            time.sleep(0.6)                                                   # the statement is on its way
+        return inner(sql, timeout)
+
+    store.run_sql = slow_to_arrive
+    report = tick(io, store, dry_run=False, kv_store=kv)
+
+    assert runs_out and _resizes(io) == [] and report.approvals_executed == 0
+    assert store.rows("SELECT status FROM {ops}.approvals") == [("approved",)]
+    assert any("ran out before it could be claimed" in n for n in report.notes)
+
+
+def test_a_tick_told_what_time_it_is_holds_its_claims_to_that_time():
+    """--now replays a half hour: the approvals of that time are judged by that time, not by the wall clock."""
+    io, store, kv = FakeIO(), DuckStore(ROW_LOW), MemoryKV()
+    aid, _did, _action = _open_real_approval(io, store, kv)                   # all of this is two days ago or more
+    store.run_sql(L.approve_sql(store_ops(), aid, "reviewer", now=T0 + timedelta(minutes=5)))
+
+    report = _tick(io, store, 1, kv)
+
+    assert report.approvals_executed == 1 and len(_resizes(io)) == 1

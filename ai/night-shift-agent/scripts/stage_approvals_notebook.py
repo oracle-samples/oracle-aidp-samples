@@ -125,33 +125,32 @@ WHERE approval_id = '{{APPROVAL_ID}}' AND status = 'pending' AND (expires_at IS 
 spark.sql(f"SELECT approval_id, status, approved_by, approved_at, expires_at FROM {{_ops}}.approvals WHERE approval_id = '{{APPROVAL_ID}}'").show(truncate=False)
 # The UPDATE changes the row only while it is still pending and not expired. If it expired, or someone else decided it,
 # between the check above and the write, this cell changed nothing: read the row back before saying what happened.
-# This cell's own decision is known by its approved_by and approved_at, not by the row's status: a tick can pick an
-# approved row up (executing, then executed or failed) before this read, and the approval was still this cell's.
-_mine = spark.sql(f"SELECT status FROM {{_ops}}.approvals WHERE approval_id = '{{APPROVAL_ID}}' AND approved_by = '{{_who_sql}}' AND approved_at = {{_at}}").collect()
-if not _mine:
-    _after = spark.sql(f"SELECT status, approved_by, {{_live()}} FROM {{_ops}}.approvals WHERE approval_id = '{{APPROVAL_ID}}'").collect()
-    if not _after:
+# One read says it all: whether the row carries this cell's decision (its approved_by and approved_at, not its status:
+# a tick can pick an approved row up, executing and then executed or failed, before this read), what the row is now,
+# and whether it is past its expires_at. Two reads could disagree, and call an action a tick executed in between one
+# that will never run.
+_snap = spark.sql(f"SELECT status, approved_by, CAST(expires_at AS STRING), {{_live()}}, COALESCE(approved_by = '{{_who_sql}}' AND approved_at = {{_at}}, FALSE) FROM {{_ops}}.approvals WHERE approval_id = '{{APPROVAL_ID}}'").collect()
+if not _snap or not _snap[0][4]:
+    if not _snap:
         _found, _why = "gone", "it stopped being pending while this cell ran"
-    elif _after[0][0] == "pending":
-        _found, _why = "still pending", ("it expired while this cell ran" if not _after[0][2] else "this cell's update did not match it")
+    elif _snap[0][0] == "pending":
+        _found, _why = "still pending", ("it expired while this cell ran" if not _snap[0][3] else "this cell's update did not match it")
     else:
-        _found = _after[0][0] + (f" by {{_after[0][1]}}" if _after[0][1] else "")
+        _found = _snap[0][0] + (f" by {{_snap[0][1]}}" if _snap[0][1] else "")
         _why = "it stopped being pending while this cell ran"
     raise ValueError(f"approval {{APPROVAL_ID}} is {{_found}}: {{_why}}; nothing changed")
-_now = _mine[0][0]
-# An approved row is executed by a tick, and only before its expires_at. Whether there is still time is read now, after
-# the write, so the cell does not promise an execution that can no longer happen.
-_life = spark.sql(f"SELECT CAST(expires_at AS STRING), {{_live()}} FROM {{_ops}}.approvals WHERE approval_id = '{{APPROVAL_ID}}'").collect()
-_expires = str(_life[0][0])[:19] if _life and _life[0][0] else None
+_now, _still_live = _snap[0][0], _snap[0][3]
+# An approved row is executed by a tick, and only before its expires_at.
+_expires = str(_snap[0][2])[:19] if _snap[0][2] else None
 _until = f" It expires at {{_expires}} UTC: a tick has to run before then." if _expires else ""
 if _status != "approved":
     print("rejected: recorded; the draft is never applied" if _is_repair else f"rejected: recorded; the {{_kind}} is never executed")
-elif _now == "expired" or (_now == "approved" and _life and not _life[0][1]):
+elif _now in ("executing", "executed", "failed"):
+    print(f"approved: recorded; a tick has already picked the approval up (the row is {{_now}} now)")
+elif _now == "expired" or not _still_live:
     # ran out as it was written; a tick's sweep may already have turned the row ``expired``
     print(f"approved: recorded, but the approval expired at {{_expires}} UTC before a tick could run: no tick will execute it. "
           "A new approval is opened when the action is proposed again.")
-elif _now != "approved":
-    print(f"approved: recorded; a tick has already picked the approval up (the row is {{_now}} now)")
 elif _is_repair:
     print("approved: the next scheduled heartbeat tick (within 30 minutes) re-checks it through the gate and writes the runbook row."
           + _until)

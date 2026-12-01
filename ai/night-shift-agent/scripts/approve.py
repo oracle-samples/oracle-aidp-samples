@@ -96,35 +96,32 @@ def main(argv: list[str] | None = None, io: Any | None = None) -> int:
         io.run_sql("SELECT 1")
         now = dt.datetime.now(dt.timezone.utc)
         io.run_sql(build_sql(args, env, now))
-        # whether the UPDATE decided the row is read by who decided it and when, not by its status: a tick can pick an
-        # approved row up before this read
-        decided = io.run_sql(ledger.decided_approval_sql(env.ops, args.approval_id, args.by, now))
-        rows = io.run_sql(f"SELECT approval_id, status, approved_by, approved_at, note FROM {env.ops}.approvals "
-                          f"WHERE approval_id = {ledger.lit(args.approval_id)}")
+        # one read of the row says what happened: whether this call decided it (who and when, not its status: a tick
+        # can pick an approved row up before the read), what it is now, and how long it has left. An approved row is
+        # executed by a tick, and only before its expires_at
+        rows = io.run_sql(ledger.approval_decision_sql(env.ops, args.approval_id, args.by, now, dt.datetime.now(dt.timezone.utc)))
         if not rows:
             print(f"no approval with id {args.approval_id}")
             return 1
-        row = rows[0]
-        status = row[1]
-        print(json.dumps({"approval_id": row[0], "status": status, "approved_by": row[2],
-                          "approved_at": str(row[3]), "note": row[4]}, indent=1, default=str))
-        if not decided:
-            if status == "pending":
+        _id, status, by, at, note, expires, still_live, mine = (list(rows[0]) + [None] * 8)[:8]
+        expires = str(expires)[:19] if expires else None
+        print(json.dumps({"approval_id": _id, "status": status, "approved_by": by, "approved_at": str(at), "note": note},
+                         indent=1, default=str))
+        if not mine:
+            if status == "pending" and not still_live:
                 print("row is still pending but past its expires_at (no tick executes it any more); nothing changed")
+            elif status == "pending":
+                print("row is still pending: this call's update did not match it; nothing changed")
             else:
                 print(f"row was not pending (status={status}); nothing changed")
             return 1
         if args.cmd == "approve":
-            # an approved row is executed by a tick, and only before its expires_at: whether there is still time is
-            # read now, after the write
-            life = io.run_sql(ledger.approval_life_sql(env.ops, args.approval_id, dt.datetime.now(dt.timezone.utc)))
-            expires = str(life[0][0])[:19] if life and life[0][0] else None
-            if status == "expired" or (status == "approved" and life and not life[0][1]):
+            if status in ("executing", "executed", "failed"):
+                print(f"approved: recorded; a tick has already picked the approval up (status={status})")
+            elif status == "expired" or not still_live:
                 # ran out as it was written; a tick's sweep may already have turned the row expired
                 print(f"approved: recorded, but the approval expired at {expires} UTC before a tick could run: "
                       "no tick will execute it")
-            elif status != "approved":
-                print(f"approved: recorded; a tick has already picked the approval up (status={status})")
             else:
                 print("approved: the next actuator tick executes it through the gate (python scripts/run_tick.py)"
                       + (f"; it expires at {expires} UTC" if expires else ""))
