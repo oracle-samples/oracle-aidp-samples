@@ -48,7 +48,8 @@ def plan_ingest(failures: list[dict], ops: str, now: dt.datetime, already_ingest
     seen in the window, in turn:
 
     * with new runs: their wake events, then the incident as a new sighting, described by the newest of those runs
-      by start time (the last one listed when start times are equal or missing);
+      by start time (of runs that started together, or whose start is not known, the one with the greater event id:
+      the same order a recovery from the events uses);
     * with no new run: nothing when the ledger has the incident with nothing to put right (``settled``); else one
       statement. When the incident has an event it never saw (an earlier run of the script died between a run's event
       and its incident) the statement recovers that sighting, from the event; when only the count is wrong it is put
@@ -75,8 +76,8 @@ def plan_ingest(failures: list[dict], ops: str, now: dt.datetime, already_ingest
             "first_seen": now, "last_seen": now, "status": "open", "occurrences": 1,
         }.items() if k in inc_cols}
         group = seen.setdefault(incident["incident_key"], {"events": [], "new": None, "known": None})
-        kind, started = ("new" if is_new else "known"), _started(r)
-        if group[kind] is None or started >= group[kind][0]:
+        kind, started = ("new" if is_new else "known"), _started_ms(r)
+        if group[kind] is None or (started, event_id) >= (group[kind][0], group[kind][2]):
             group[kind] = (started, incident, event_id)
         if not is_new:
             continue
@@ -84,7 +85,8 @@ def plan_ingest(failures: list[dict], ops: str, now: dt.datetime, already_ingest
         event = {k: v for k, v in {
             "event_id": event_id, "pipeline": job, "source": SOURCE,
             "reason": f"job_failed:{label}",
-            "payload": {"run_key": run_key, "label": label, "fingerprint_key": key, "startTime": r.get("startTime")},
+            "payload": {"run_key": run_key, "label": label, "fingerprint_key": key, "startTime": r.get("startTime"),
+                        "started_ms": _started_ms(r)},
             "created_at": now,
         }.items() if k in ev_cols}
         group["events"].append(ledger.insert_wake_event(ops, event, now))
@@ -101,13 +103,25 @@ def plan_ingest(failures: list[dict], ops: str, now: dt.datetime, already_ingest
     return statements, summary, labels
 
 
-def _started(run: dict) -> dt.datetime:
-    """A run's start time, from the fields the run listing may carry it in; the earliest possible time when it has
-    none that can be read."""
+def _started_ms(run: dict) -> int:
+    """A run's start as whole epoch milliseconds, whatever form and field the listing gave it in; 0 when it has none
+    that can be read, or one that is no time. Kept in the run's wake event and used to order the runs of one incident
+    here, so a recovery from the events (``ledger.upsert_incident``) orders them exactly as this script does: by this
+    number, then by event id."""
     from nightshift.aidp_io import _parse_ts
 
-    ts = _parse_ts(run.get("startTime") or run.get("timeStarted") or run.get("timeCreated") or run.get("endTime"))
-    return ts or dt.datetime.min.replace(tzinfo=dt.timezone.utc)
+    raw = run.get("startTime") or run.get("timeStarted") or run.get("timeCreated") or run.get("endTime")
+    if isinstance(raw, str):
+        try:
+            raw = float(raw)                    # a number given as text
+        except ValueError:
+            pass
+    try:
+        ts = _parse_ts(raw)
+        ms = int(ts.timestamp() * 1000) if ts else 0
+    except (OverflowError, OSError, ValueError, TypeError):
+        ms = 0
+    return ms if 0 < ms < 10 ** 15 else 0
 
 
 def main() -> int:

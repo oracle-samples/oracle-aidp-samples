@@ -176,16 +176,6 @@ def test_start_times_are_read_from_whichever_field_the_listing_carries(ops_db):
     assert _row(con, ops)[0][:2] == (2, "run-2")
 
 
-def test_of_two_new_runs_with_the_same_start_time_the_last_listed_describes_the_incident(ops_db):
-    ops, con = ops_db
-    mod = _load_script()
-    started = NOW - timedelta(hours=1)
-
-    _ingest(mod, ops, con, [_failed_run("run-1", started), _failed_run("run-2", started)])
-
-    assert _row(con, ops)[0][:2] == (2, "run-2")
-
-
 def test_each_incident_is_written_right_after_its_own_runs(ops_db):
     """An ingest that dies part way leaves as few runs as possible with an event and no incident: the statement of an
     incident follows the events of that incident, before the next incident's events."""
@@ -360,6 +350,127 @@ def test_a_sighting_is_recovered_from_an_ingest_event_by_the_other_script(ops_db
     rec.record_run(run_sql, "orders_silver", "run-A", OOM, ops, NOW + timedelta(hours=2))
 
     assert _row(con, ops) == [(2, "run-B", "open", (NOW + timedelta(hours=1)).replace(tzinfo=None))]
+
+
+def _listed(key, started, field, as_text):
+    value = started.isoformat().replace("+00:00", "Z") if as_text else int(started.timestamp() * 1000)
+    return {"key": key, "jobName": "orders_silver", field: value, "state": {"status": "FAILED", "stateMessage": OOM}}
+
+
+@pytest.mark.parametrize("field, as_text", [("startTime", False), ("startTime", True), ("timeStarted", False), ("timeStarted", True),
+                                            ("timeCreated", True), ("endTime", False)])
+def test_a_recovered_sighting_names_the_newer_run_whatever_form_the_start_time_came_in(ops_db, field, as_text):
+    """The listing may carry a run's start as a number or as text, in more than one field. An ingest that wrote two
+    events and died is recovered by the same rule the ingest itself uses: the run that started last."""
+    from nightshift import ledger as L
+
+    ops, con = ops_db
+    mod = _load_script()
+    by_id = sorted(["run-x", "run-y"], key=lambda k: L._sha16("failure", "orders_silver", k))
+    newer, older = by_id[0], by_id[1]                 # the newer run has the smaller event id
+    failures = [_listed(older, NOW - timedelta(hours=2), field, as_text), _listed(newer, NOW - timedelta(hours=1), field, as_text)]
+    statements, _, _ = mod.plan_ingest(failures, ops, NOW)
+    for statement in statements[:2]:
+        con.execute(statement)
+
+    _ingest(mod, ops, con, failures, now=NOW + timedelta(hours=1))
+
+    assert _row(con, ops)[0][:3] == (2, newer, "open")
+
+
+def _recovered_run(mod, ops, con, failures):
+    """The run the incident names after an ingest that wrote the events and died, and the next ingest."""
+    statements, _, _ = mod.plan_ingest(failures, ops, NOW)
+    for statement in statements[:len(failures)]:
+        con.execute(statement)
+    _ingest(mod, ops, con, failures, now=NOW + timedelta(hours=1))
+    return _row(con, ops)[0][1]
+
+
+def _completed_run(mod, failures):
+    """The run a completed ingest of the same listing names (its one incident statement)."""
+    import re
+
+    (incident,) = [s for s in mod.plan_ingest(failures, "default.nightshift_ops", NOW)[0] if s.startswith("MERGE")]
+    return re.search(r"THEN '(run-[a-z])' ELSE", incident).group(1)
+
+
+@pytest.mark.parametrize("starts, later_start_wins", [
+    (("1764500000000", "1764503600000"), True),                # a number given as text
+    ((0, 1764503600000), True),                                # no usable start on one run
+    (("2026-11-30T10:00:00.000100Z", "2026-11-30T10:00:00.000900Z"), False),   # less than a millisecond apart: by event id
+    ((1764500000, 1764503600000), True),                       # seconds on one run, milliseconds on the other
+])
+def test_the_ingest_and_a_recovery_name_the_same_run_for_awkward_start_times(ops_db, starts, later_start_wins):
+    from nightshift import ledger as L
+
+    ops, con = ops_db
+    mod = _load_script()
+    keys = sorted(["run-x", "run-y"], key=lambda k: L._sha16("failure", "orders_silver", k))
+    failures = [{"key": keys[1], "jobName": "orders_silver", "startTime": starts[0], "state": {"status": "FAILED", "stateMessage": OOM}},
+                {"key": keys[0], "jobName": "orders_silver", "startTime": starts[1], "state": {"status": "FAILED", "stateMessage": OOM}}]
+
+    recovered = _recovered_run(mod, ops, con, failures)
+    assert recovered == _completed_run(mod, failures)
+    assert recovered == (keys[0] if later_start_wins else keys[1])      # keys[0] is the run with the later start
+
+
+def test_events_written_before_the_start_time_was_kept_are_ordered_by_the_listings_number(ops_db):
+    """An event of an earlier version has the listing's raw ``startTime`` and no ``started_ms``. A recovery orders
+    such events by that number, as a number: 1000 is later than 999."""
+    from nightshift import ledger as L
+
+    ops, con = ops_db
+    mod = _load_script()
+    keys = sorted(["run-x", "run-y"], key=lambda k: L._sha16("failure", "orders_silver", k))
+    failures = [{"key": keys[0], "jobName": "orders_silver", "startTime": 1000, "state": {"status": "FAILED", "stateMessage": OOM}},
+                {"key": keys[1], "jobName": "orders_silver", "startTime": 999, "state": {"status": "FAILED", "stateMessage": OOM}}]
+    statements, _, _ = mod.plan_ingest(failures, ops, NOW)
+    for statement in statements[:2]:
+        con.execute(statement)
+    con.execute(f"UPDATE {ops}.wake_events SET payload = replace(payload, '\"started_ms\"', '\"was_started_ms\"')")
+
+    _ingest(mod, ops, con, failures, now=NOW + timedelta(hours=1))
+
+    assert _row(con, ops)[0][:2] == (2, keys[0])
+
+
+def test_a_start_time_that_is_no_time_does_not_stop_a_recovery(ops_db):
+    """An event of an earlier version whose raw ``startTime`` cannot be a time (far too large) still recovers."""
+    ops, con = ops_db
+    mod = _load_script()
+    failures = [_failed_run("run-1", NOW - timedelta(hours=2)), _failed_run("run-2", NOW - timedelta(hours=1))]
+    statements, _, _ = mod.plan_ingest(failures, ops, NOW)
+    for statement in statements[:2]:
+        con.execute(statement)
+    con.execute(f"UPDATE {ops}.wake_events SET payload = '{{\"run_key\": \"run-1\", \"fingerprint_key\": \"' || "
+                f"json_extract_string(payload, '$.fingerprint_key') || '\", \"startTime\": 1e30}}' WHERE payload LIKE '%run-1%'")
+
+    _ingest(mod, ops, con, failures, now=NOW + timedelta(hours=1))
+
+    assert _row(con, ops)[0][0] == 2
+
+
+def test_runs_that_started_together_are_told_apart_the_same_way_by_the_ingest_and_by_a_recovery(ops_db):
+    """Equal start times: both the ingest that completes and the recovery of one that died name the same run."""
+    from nightshift import ledger as L
+
+    ops, con = ops_db
+    mod = _load_script()
+    started = NOW - timedelta(hours=1)
+    failures = [_failed_run("run-x", started), _failed_run("run-y", started)]
+    greater = max(["run-x", "run-y"], key=lambda k: L._sha16("failure", "orders_silver", k))
+
+    for listing in (failures, list(reversed(failures))):
+        _ingest(mod, ops, con, listing)
+        assert _row(con, ops)[0][:2] == (2, greater)
+        con.execute(f"DELETE FROM {ops}.incidents")
+        con.execute(f"DELETE FROM {ops}.wake_events")
+    statements, _, _ = mod.plan_ingest(failures, ops, NOW)
+    for statement in statements[:2]:
+        con.execute(statement)
+    _ingest(mod, ops, con, failures, now=NOW + timedelta(hours=1))
+    assert _row(con, ops)[0][:2] == (2, greater)
 
 
 def test_print_only_planning_reads_no_ledger_and_lists_every_run_as_new():

@@ -811,10 +811,16 @@ def upsert_incident(ops: str, incident: Mapping[str, Any], now: datetime | None 
     events = _incident_events(ops, row["pipeline"], row["fingerprint_key"])
     newest = f"(SELECT MAX(w.created_at) {events})"
     this_run = f"(SELECT MAX(w.created_at) {events} AND w.event_id = {lit(run_event_id)})"
-    # the run of the incident's newest event (the two scripts name the run differently in the payload); of events
-    # written together, by one ingest, the run that started last
+    # the run of the incident's newest event (the two scripts name the run differently in the payload). Of events
+    # written together, by one ingest: the run that started last, by the start time the ingest worked out
+    # (``started_ms``; an event written before that was kept has the listing's raw ``startTime``), and of runs that
+    # started together the one with the greater event id, which is the order the ingest itself uses
+    started = ("COALESCE(TRY_CAST(get_json_object(w.payload, '$.started_ms') AS DOUBLE), "
+               "TRY_CAST(get_json_object(w.payload, '$.startTime') AS DOUBLE), 0)")
+    # as a whole number of at most 20 digits, zero when it is not one (negative, not finite, too large)
+    started_whole = f"COALESCE(TRY_CAST(GREATEST({started}, 0) AS BIGINT), 0)"
     run_of_newest = ("(SELECT max_by(COALESCE(get_json_object(w.payload, '$.run_key'), get_json_object(w.payload, '$.run_id')), "
-                     f"COALESCE(TRY_CAST(get_json_object(w.payload, '$.startTime') AS DOUBLE), 0)) {events} "
+                     f"concat(lpad(CAST({started_whole} AS STRING), 20, '0'), w.event_id)) {events} "
                      f"AND w.created_at = {newest})")
     caller_run, caller_seen = lit(row.get("last_run_key")), lit(row["last_seen"])
     source_exprs = {"occurrences": f"CAST((SELECT COUNT(DISTINCT w.event_id) {events}) AS INT)",
