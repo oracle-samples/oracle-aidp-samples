@@ -497,9 +497,18 @@ def latest_replay_verdicts_sql(ops: str, hours: int = 24, now: datetime | None =
     )
 
 
-def insert_decision(ops: str, decision: Mapping[str, Any], now: datetime | None = None) -> str:
-    """Policy decision row. decision_id defaults to sha16(tick_id|action_signature|decision|rule_id)."""
+def insert_decision(ops: str, decision: Mapping[str, Any], now: datetime | None = None,
+                    at_execution: bool = False) -> str:
+    """Policy decision row. decision_id defaults to sha16(tick_id|action_signature|decision|rule_id).
+
+    ``at_execution`` (the live ledger, ``ledger_is_live``): the row is dated by the ledger's clock when it runs the
+    statement, not by ``now``. The decision that opens an approval is looked up later by its age
+    (``quarantine_trace_sql``), and the approval it opens lives by the ledger's clock (``insert_approval``): a caller
+    told another time (``run_tick.py --now``) must not write a decision that is too old, or not yet written, for the
+    run that executes the approval."""
     d = dict(decision)
+    if at_execution:
+        d["created_at"] = SqlExpr(LEDGER_NOW)
     for k in ("rules_evaluated", "rules_triggered"):
         if isinstance(d.get(k), (list, tuple, dict)):
             d[k] = json.dumps(d[k], sort_keys=True, default=str)
@@ -697,15 +706,19 @@ def approval_binding_sql(ops: str, approval_id: str) -> str:
 
 
 def quarantine_trace_sql(ops: str, decision_id: str, action_signature: str, tick_id: str, hours: int = 48,
-                         now: datetime | None = None) -> str:
+                         now: datetime | None = None, at_execution: bool = False) -> str:
     """Is the decision this approval names the one the gate wrote when it opened it: a quarantine of this exact action
     (kind, target and params are in the signature), in the approval's own tick, written by the planning path, inside
     the trailing window? The gate quarantines the same action again every time it re-checks an approved row; those
     decisions carry ``DRAIN_PROVENANCE`` and another tick, and vouch for nothing. An approval lives 24 hours; 48
-    leaves room for a late drain."""
+    leaves room for a late drain.
+
+    The window ends at ``now``, or, with ``at_execution`` (the live ledger, ``ledger_is_live``), at the time the
+    ledger runs the statement: the clock the decision was dated by (``insert_decision``), whatever time the run that
+    wrote it and the run that reads it were told."""
     if hours <= 0:
         raise ValueError("hours must be positive")
-    end = lit(now) if now is not None else "current_timestamp()"
+    end = LEDGER_NOW if at_execution or now is None else lit(now)
     return (
         f"SELECT COUNT(*) AS quarantined FROM {ops}.policy_decisions\n"
         f"WHERE decision_id = {lit(decision_id)} AND action_signature = {lit(action_signature)} AND decision = 'quarantine'\n"

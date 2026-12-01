@@ -220,9 +220,12 @@ def test_every_model_call_precedes_the_first_replay_and_each_safe_draft_opens_on
     # each is requested at the ledger's own clock and has its 24 hours from it: that clock is what judges the expiry
     opened = [q for q in spark.statements if q.startswith(f"INSERT INTO {OPS}.approvals")]
     assert len(opened) == 2 and all(f"{L.LEDGER_NOW} + INTERVAL 86400 SECONDS" in q for q in opened)
+    # and the decision behind each is dated by that clock too: its age is read off it when the approval is executed
     # so is whether a pending approval still covers its statement, when the job asks if it may draft again
     covered = [q for q in spark.statements if "AS failed_recent" in q]
     assert covered and all(f"a.expires_at > {L.LEDGER_NOW})" in q for q in covered)
+    decided = [q for q in spark.statements if q.startswith(f"INSERT INTO {OPS}.policy_decisions")]
+    assert decided and all(L.LEDGER_NOW in q and "TIMESTAMP '" not in q for q in decided)
     for aid, _, sig, action_json in approvals:
         assert json.loads(action_json)["kind"] == "statement_repair"
         (did, bound_sig, opened_in), = ledger_db.execute(L.approval_binding_sql(OPS, aid)).fetchall()

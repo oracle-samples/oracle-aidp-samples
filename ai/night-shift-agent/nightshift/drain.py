@@ -91,7 +91,9 @@ def approval_problem(store: Any, ops: str, engine: Any, action: Any, approval_id
         decision_id, opened_in = _row_get(named[0], 0, "decision_id"), _row_get(named[0], 2, "tick_id")
         if decision_id in (None, "") or opened_in in (None, ""):
             return ("approval.trace", "NO_DECISION_ID: the row names no gate decision, so the gate did not open it", True)
-        trace = ledger.quarantine_trace_sql(ops, str(decision_id), action.signature, str(opened_in), now=now)
+        # on the live ledger the decision is dated by the ledger's clock, and its age is read off the same clock
+        trace = ledger.quarantine_trace_sql(ops, str(decision_id), action.signature, str(opened_in), now=now,
+                                            at_execution=ledger.ledger_is_live(store))
         if _count(store.run_sql(trace), "quarantined") < 1:
             return ("approval.trace", "NO_QUARANTINE_DECISION: the decision this row names is not the quarantine the gate "
                                       "wrote for this action when it opened an approval (same tick, last 48 hours)", True)

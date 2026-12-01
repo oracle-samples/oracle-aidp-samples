@@ -286,7 +286,8 @@ if not ALREADY:
             "args_sha256": hashlib.sha256(json.dumps(action.params, sort_keys=True, default=str).encode()).hexdigest(),
             "decision": decision.decision, "rule_id": decision.rule_id, "rules_evaluated": decision.evaluated_rules,
             "rules_triggered": [decision.rule_id] if decision.rule_id else [], "reason": decision.reason,
-            "provenance": provenance, "principal": principal or JOB_NAME, "latency_ms": decision.latency_ms}, now=utcnow()))
+            "provenance": provenance, "principal": principal or JOB_NAME, "latency_ms": decision.latency_ms}, now=utcnow(),
+            at_execution=True))
         return did
 
 

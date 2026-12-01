@@ -1649,6 +1649,25 @@ def test_a_decision_is_identified_by_the_callers_time_and_judged_by_the_ledgers(
     assert L.LEDGER_NOW in L.reject_sql("o.s", "ap1", "reviewer", now=at, at_execution=True)
 
 
+# ----------------------------------------------------------------------------- a preview, an approval and an apply told different times
+@pytest.mark.parametrize("opened_days_off, applied_days_off", [(-3, 0), (0, 3), (3, 0), (0, -3)])
+def test_an_approval_opened_and_executed_by_ticks_told_different_times_is_executed(opened_days_off, applied_days_off):
+    """On the real ledger: a preview told one time opens the approval, a person approves it, and a run with --apply
+    told another time executes it. The approval has its 24 hours by the ledger's clock; the decision that opened it
+    is timed and aged by that clock too, so it is not found "too old" (or not yet written) by the second run."""
+    from datetime import datetime, timezone
+
+    real = datetime.now(timezone.utc)
+    io, store, kv = FakeIO(), _LiveLedger(ROW_LOW), MemoryKV()
+    tick(io, store, now=real + timedelta(days=opened_days_off), dry_run=True, kv_store=kv)
+    (aid,) = store.rows("SELECT approval_id FROM {ops}.approvals WHERE action_json LIKE '%cluster_update%'")[0]
+    store.run_sql(L.approve_sql(store_ops(), aid, "reviewer", now=real, at_execution=True))
+
+    report = tick(io, store, now=real + timedelta(days=applied_days_off, minutes=31), dry_run=False, kv_store=kv)
+
+    assert _approval_status(store, aid) == "executed" and report.approvals_executed == 1, [n for n in report.notes if aid in n]
+
+
 def test_the_approve_script_names_the_time_zone_its_expiry_is_shown_in(capsys):
     """A timestamp is shown in the zone of the session that reads it; the script says which, and does not call it UTC."""
     class Elsewhere(_ScriptStore):

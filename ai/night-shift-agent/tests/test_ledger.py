@@ -559,8 +559,25 @@ def test_an_approval_with_time_left_has_it_in_every_session_time_zone(zoned_db, 
 
 
 @pytest.mark.parametrize("zone", ["UTC", "Asia/Tokyo", "America/Los_Angeles"])
+def test_the_decision_behind_an_approval_has_its_age_in_every_session_time_zone(zoned_db, zone):
+    """The decision is written from a UTC session. Its 48 hours are the same 48 hours for a run in another zone."""
+    ops, con = zoned_db
+    for did, age_hours in (("fresh", 47), ("stale", 49)):
+        con.execute("SET TimeZone = 'UTC'")
+        con.execute(_zoned(L.insert_decision(ops, {
+            "decision_id": did, "tick_id": "t1", "action_signature": did, "action_kind": "cluster_update", "target": "c1",
+            "decision": "quarantine", "rule_id": "r1", "provenance": "actuator"}, at_execution=True)))
+        con.execute(f"UPDATE {ops}.policy_decisions SET created_at = created_at - INTERVAL {age_hours} HOURS "
+                    f"WHERE decision_id = '{did}'")
+    con.execute(f"SET TimeZone = '{zone}'")
+
+    found = {did: con.execute(_zoned(L.quarantine_trace_sql(ops, did, did, "t1", at_execution=True))).fetchone()[0]
+             for did in ("fresh", "stale")}
+
+    assert found == {"fresh": 1, "stale": 0}
 
 
+@pytest.mark.parametrize("zone", ["UTC", "Asia/Tokyo", "America/Los_Angeles"])
 def test_a_draft_behind_a_pending_approval_is_redrafted_only_once_the_approval_ran_out_in_every_session_time_zone(zoned_db, zone):
     """Whether a statement is drafted again turns on whether its pending approval is past its expires_at. That is the
     ledger's clock against the instant the approval was given, in whatever zone the session that asks is."""

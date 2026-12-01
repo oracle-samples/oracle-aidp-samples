@@ -872,7 +872,7 @@ def _tick(io: Any, store: Any, now: datetime | None, dry_run: bool, rules: list[
             "rules_triggered": [decision.rule_id] if decision.rule_id else [],
             "reason": decision.reason, "provenance": provenance, "principal": principal or env.config_profile,
             "latency_ms": decision.latency_ms,
-        }, now=now))
+        }, now=now, at_execution=ledger.ledger_is_live(store)))
         decision_ids[decision.action_signature] = did
         return did
 
