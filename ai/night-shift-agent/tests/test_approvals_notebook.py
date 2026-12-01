@@ -70,8 +70,10 @@ def test_decide_cell_escapes_the_approver_and_the_note_the_way_the_ledger_does(w
     assert "''" not in update.replace("' | ', '", "")                      # no doubled-quote "escape" anywhere
     if note:
         assert L.lit(f"approved by {who}: workbench; {note}") in update
-    assert re.search(r"WHERE approval_id = '0123456789abcdef' AND status = 'pending' AND \(expires_at IS NULL OR "
-                     r"expires_at > TIMESTAMP '[0-9: .-]{26}'\)$", update.rstrip())
+    # the expiry is held to the ledger's own clock when it runs the statement; the decision is known by approved_at
+    assert update.rstrip().endswith("WHERE approval_id = '0123456789abcdef' AND status = 'pending' AND (expires_at IS NULL OR "
+                                    f"expires_at > {L.UTC_AT_EXECUTION})")
+    assert re.search(r"approved_at = TIMESTAMP '[0-9: .-]{26}'", update)
 
 
 def _decide(cell_edits=(), kind="statement_repair", after=None):
@@ -505,3 +507,19 @@ def test_the_decide_cell_judges_time_left_at_the_read_not_at_the_decision(ops_db
 
     said = capsys.readouterr().out
     assert "no tick will execute it" in said and "re-checks it through the gate" not in said
+
+
+@pytest.mark.parametrize("decision", ["approve", "reject"])
+def test_the_decide_cell_does_not_record_a_decision_that_reaches_the_ledger_after_the_expiry(ops_db, decision, capsys):
+    """The row has a moment left when the cell builds its UPDATE, and none when the statement reaches the ledger. The
+    ledger holds the decision to the time it runs the statement, so no late approval or rejection is recorded under
+    the reviewer's name."""
+    import time
+
+    ops, con = ops_db
+    aid = _pending(ops, con, expires_in=timedelta(seconds=0.4))
+
+    with pytest.raises(ValueError, match="expired while this cell ran; nothing changed"):
+        _run_decide(ops, aid, _LedgerSpark(con, before_update=lambda: time.sleep(0.8)),
+                    [('DECISION = "approve"', f'DECISION = "{decision}"')])
+    assert _row(ops, con) == ("pending", None)

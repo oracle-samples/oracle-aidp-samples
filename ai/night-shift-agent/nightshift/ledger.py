@@ -557,7 +557,8 @@ def _note_append_expr(suffix: str) -> str:
     return f"CASE WHEN note IS NULL THEN {lit(suffix)} ELSE CONCAT(note, {lit(' | ' + suffix)}) END"
 
 
-def _decide_approval_sql(ops: str, approval_id: str, status: str, approved_by: str, note: str | None, now: datetime | None) -> str:
+def _decide_approval_sql(ops: str, approval_id: str, status: str, approved_by: str, note: str | None, now: datetime | None,
+                         at_execution: bool = False) -> str:
     if not approval_id:
         raise ValueError("approval_id is required")
     if not approved_by:
@@ -566,37 +567,42 @@ def _decide_approval_sql(ops: str, approval_id: str, status: str, approved_by: s
     if note is not None:
         sets.append(f"note = {_note_append_expr(f'{status} by {approved_by}: {note}')}")
     # a row past its expires_at stays pending until a tick sweeps it, and no tick executes it (approved_unexecuted_sql):
-    # it is not decided here either
+    # it is not decided here either. On the live ledger "past" is by the ledger's own clock when it runs the statement,
+    # so a decision that arrives after the expiry is not recorded; ``now`` stays what the decision is known by
     return (
         f"UPDATE {ops}.approvals SET {', '.join(sets)}\n"
         f"WHERE approval_id = {lit(approval_id)} AND status = 'pending' "
-        f"AND (expires_at IS NULL OR expires_at > {lit(_now(now))})"
+        f"AND (expires_at IS NULL OR expires_at > {UTC_AT_EXECUTION if at_execution else lit(_now(now))})"
     )
 
 
-def approval_decision_sql(ops: str, approval_id: str, approved_by: str, decided_at: datetime, now: datetime) -> str:
+def approval_decision_sql(ops: str, approval_id: str, approved_by: str, decided_at: datetime, now: datetime,
+                          at_execution: bool = False) -> str:
     """One read of an approval after approve_sql / reject_sql was run with ``approved_by`` and ``decided_at``:
     everything needed to say what happened, from one look at the row. Two looks (the status, then the expiry) can
     disagree: a tick can execute the action in between, and its approval then looks approved and out of time.
 
     Columns: approval_id, status, approved_by, approved_at, note, expires_at (as text, NULL when the row never
-    expires), still_live (not past expires_at as of ``now``), mine (the row carries this decision: who made it and
-    when, whatever its status has become since; a tick can pick an approved row up before the read)."""
+    expires), still_live (not past expires_at as of ``now``, or, with ``at_execution``, as of the time the ledger runs
+    the read), mine (the row carries this decision: who made it and when, whatever its status has become since; a tick
+    can pick an approved row up before the read)."""
     return (f"SELECT approval_id, status, approved_by, approved_at, note, CAST(expires_at AS STRING), "
-            f"(expires_at IS NULL OR expires_at > {lit(now)}), "
+            f"(expires_at IS NULL OR expires_at > {UTC_AT_EXECUTION if at_execution else lit(now)}), "
             f"COALESCE(approved_by = {lit(approved_by)} AND approved_at = {lit(decided_at)}, FALSE) "
             f"FROM {ops}.approvals WHERE approval_id = {lit(approval_id)}")
 
 
-def approve_sql(ops: str, approval_id: str, approved_by: str, note: str | None = None, now: datetime | None = None) -> str:
+def approve_sql(ops: str, approval_id: str, approved_by: str, note: str | None = None, now: datetime | None = None,
+                at_execution: bool = False) -> str:
     """pending -> approved, for a row not past its expires_at. Records approved_by / approved_at; ``note`` (if given)
     is appended to the existing note so the quarantine reason written by the gate is kept."""
-    return _decide_approval_sql(ops, approval_id, "approved", approved_by, note, now)
+    return _decide_approval_sql(ops, approval_id, "approved", approved_by, note, now, at_execution)
 
 
-def reject_sql(ops: str, approval_id: str, approved_by: str, note: str | None = None, now: datetime | None = None) -> str:
+def reject_sql(ops: str, approval_id: str, approved_by: str, note: str | None = None, now: datetime | None = None,
+               at_execution: bool = False) -> str:
     """pending -> rejected (approved_by / approved_at record who said no and when)."""
-    return _decide_approval_sql(ops, approval_id, "rejected", approved_by, note, now)
+    return _decide_approval_sql(ops, approval_id, "rejected", approved_by, note, now, at_execution)
 
 
 def pending_approvals_sql(ops: str) -> str:

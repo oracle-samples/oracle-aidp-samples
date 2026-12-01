@@ -91,13 +91,12 @@ _esc = lambda s: s.replace("\\\\", "\\\\\\\\").replace("'", "\\\\'")  # noqa: E7
 _who_sql = _esc(_who)
 _note_sql = _esc(NOTE)
 print(f"deciding {{APPROVAL_ID}} as {{_who}}")
-# The ledger's clock: UTC wall time as a plain timestamp literal, which is how every writer of this table writes a
-# time, so the cell and the tick that executes approvals agree on which rows have expired. The clock is read again
-# each time a row's expiry is checked: a row can expire between two statements of this cell.
+# Whether a row is past its expires_at is the ledger's to say, by its own clock at the moment it runs a statement: the
+# time written here would be the time the statement was built, and a row can expire before the statement arrives.
+# The expression gives that clock the way every writer of this table writes a time, as UTC wall time.
 import datetime as _dt
-_clock = lambda: _dt.datetime.now(_dt.timezone.utc).strftime("TIMESTAMP '%Y-%m-%d %H:%M:%S.%f'")  # noqa: E731
-_live = lambda: f"(expires_at IS NULL OR expires_at > {{_clock()}})"  # noqa: E731
-_row = spark.sql(f"SELECT status, get_json_object(action_json, '$.kind'), get_json_object(action_json, '$.target'), {{_live()}} FROM {{_ops}}.approvals WHERE approval_id = '{{APPROVAL_ID}}'").collect()
+_live = "(expires_at IS NULL OR expires_at > to_utc_timestamp(current_timestamp(), current_timezone()))"
+_row = spark.sql(f"SELECT status, get_json_object(action_json, '$.kind'), get_json_object(action_json, '$.target'), {{_live}} FROM {{_ops}}.approvals WHERE approval_id = '{{APPROVAL_ID}}'").collect()
 if not _row:
     raise ValueError(f"no approval {{APPROVAL_ID}}")
 if _row[0][0] != "pending":
@@ -115,13 +114,14 @@ if _status == "approved" and not _is_repair and _named != APPROVAL_ID:
                      f"actuator's next --apply run execute that action. Set ALLOW_CONTROL_PLANE_FOR = \\"{{APPROVAL_ID}}\\" in this cell "
                      f"to approve it{{_left}}; nothing changed")
 _suffix = f"{{_status}} by {{_who_sql}}: workbench" + (f"; {{_note_sql}}" if NOTE else "")
-# The time of this decision, read now, at the write: it is the row's approved_at (what this cell later knows its own
-# decision by) and what the row's expires_at is held to.
-_at = _clock()
+# The time of this decision, read now: it is the row's approved_at, which is what this cell later knows its own
+# decision by. It is not what the row's expires_at is held to: that is the ledger's clock when it runs the UPDATE, so
+# a decision that reaches the ledger after the expiry is not recorded.
+_at = _dt.datetime.now(_dt.timezone.utc).strftime("TIMESTAMP '%Y-%m-%d %H:%M:%S.%f'")
 spark.sql(f"""UPDATE {{_ops}}.approvals
 SET status = '{{_status}}', approved_by = '{{_who_sql}}', approved_at = {{_at}},
     note = CASE WHEN note IS NULL THEN '{{_suffix}}' ELSE CONCAT(note, ' | ', '{{_suffix}}') END
-WHERE approval_id = '{{APPROVAL_ID}}' AND status = 'pending' AND (expires_at IS NULL OR expires_at > {{_at}})""")
+WHERE approval_id = '{{APPROVAL_ID}}' AND status = 'pending' AND {{_live}}""")
 spark.sql(f"SELECT approval_id, status, approved_by, approved_at, expires_at FROM {{_ops}}.approvals WHERE approval_id = '{{APPROVAL_ID}}'").show(truncate=False)
 # The UPDATE changes the row only while it is still pending and not expired. If it expired, or someone else decided it,
 # between the check above and the write, this cell changed nothing: read the row back before saying what happened.
@@ -129,7 +129,7 @@ spark.sql(f"SELECT approval_id, status, approved_by, approved_at, expires_at FRO
 # a tick can pick an approved row up, executing and then executed or failed, before this read), what the row is now,
 # and whether it is past its expires_at. Two reads could disagree, and call an action a tick executed in between one
 # that will never run.
-_snap = spark.sql(f"SELECT status, approved_by, CAST(expires_at AS STRING), {{_live()}}, COALESCE(approved_by = '{{_who_sql}}' AND approved_at = {{_at}}, FALSE) FROM {{_ops}}.approvals WHERE approval_id = '{{APPROVAL_ID}}'").collect()
+_snap = spark.sql(f"SELECT status, approved_by, CAST(expires_at AS STRING), {{_live}}, COALESCE(approved_by = '{{_who_sql}}' AND approved_at = {{_at}}, FALSE) FROM {{_ops}}.approvals WHERE approval_id = '{{APPROVAL_ID}}'").collect()
 if not _snap or not _snap[0][4]:
     if not _snap:
         _found, _why = "gone", "it stopped being pending while this cell ran"

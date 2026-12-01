@@ -58,12 +58,14 @@ def format_pending(rows: list) -> str:
     return "\n".join(lines)
 
 
-def build_sql(args: argparse.Namespace, env: Env, now: dt.datetime) -> str:
+def build_sql(args: argparse.Namespace, env: Env, now: dt.datetime, live: bool = True) -> str:
+    """``live``: the statement is for the ledger itself, which holds the decision to its own clock when it runs the
+    UPDATE; ``now`` is then only what the decision is known by afterwards."""
     if args.cmd == "list":
         return ledger.pending_approvals_sql(env.ops)
     note = f"profile={env.config_profile}" + (f"; {args.note}" if args.note else "")
     fn = ledger.approve_sql if args.cmd == "approve" else ledger.reject_sql
-    return fn(env.ops, args.approval_id, args.by, note=note, now=now)
+    return fn(env.ops, args.approval_id, args.by, note=note, now=now, at_execution=live)
 
 
 def main(argv: list[str] | None = None, io: Any | None = None) -> int:
@@ -95,11 +97,13 @@ def main(argv: list[str] | None = None, io: Any | None = None) -> int:
         # that clock is what the row's expires_at is held to, and what the read-back knows the decision by
         io.run_sql("SELECT 1")
         now = dt.datetime.now(dt.timezone.utc)
-        io.run_sql(build_sql(args, env, now))
+        live = ledger.ledger_is_live(io)
+        io.run_sql(build_sql(args, env, now, live))
         # one read of the row says what happened: whether this call decided it (who and when, not its status: a tick
         # can pick an approved row up before the read), what it is now, and how long it has left. An approved row is
         # executed by a tick, and only before its expires_at
-        rows = io.run_sql(ledger.approval_decision_sql(env.ops, args.approval_id, args.by, now, dt.datetime.now(dt.timezone.utc)))
+        rows = io.run_sql(ledger.approval_decision_sql(env.ops, args.approval_id, args.by, now, dt.datetime.now(dt.timezone.utc),
+                                                       at_execution=live))
         if not rows:
             print(f"no approval with id {args.approval_id}")
             return 1

@@ -1607,3 +1607,43 @@ def test_an_approval_opened_on_an_offline_stand_in_has_its_24_hours_from_the_tim
 
     assert store.rows("SELECT DISTINCT expires_at, requested_at FROM {ops}.approvals") == [
         ((T0 + timedelta(hours=24)).replace(tzinfo=None), T0.replace(tzinfo=None))]
+
+
+# ----------------------------------------------------------------------------- a decision that arrives too late
+class _LiveScriptStore(_ScriptStore):
+    """The ledger itself (not a stand-in), whose UPDATE takes a while to arrive."""
+    simulated_time = False
+    delay = 0.0
+
+    def run_sql(self, sql, timeout=300):
+        if sql.startswith("UPDATE") and "approved_by" in sql and self.delay:
+            import time
+
+            time.sleep(self.delay)
+        return super().run_sql(sql, timeout)
+
+
+@pytest.mark.parametrize("cmd", ["approve", "reject"])
+def test_the_approve_script_does_not_record_a_decision_that_reaches_the_ledger_after_the_expiry(cmd, capsys):
+    """The row has a moment left when the script builds its UPDATE, and none when the statement reaches the ledger.
+    The ledger holds the decision to the time it runs the statement: nothing is recorded under the reviewer's name."""
+    store = _LiveScriptStore()
+    aid = _pending_row(store, expires_in=timedelta(seconds=0.4))
+    store.delay = 0.8
+
+    code = _approve_script().main([cmd, aid, "--by", "reviewer"], io=store)
+
+    assert code == 1 and "nothing changed" in capsys.readouterr().out
+    assert store.rows("SELECT status, approved_by FROM {ops}.approvals") == [("pending", None)]
+
+
+def test_a_decision_is_identified_by_the_callers_time_and_judged_by_the_ledgers():
+    at = T0 + timedelta(minutes=5)
+
+    live = L.approve_sql("o.s", "ap1", "reviewer", now=at, at_execution=True)
+    offline = L.approve_sql("o.s", "ap1", "reviewer", now=at)
+
+    stamp = L.lit(at)
+    assert f"approved_at = {stamp}" in live and f"expires_at > {L.UTC_AT_EXECUTION})" in live
+    assert f"approved_at = {stamp}" in offline and f"expires_at > {stamp})" in offline
+    assert L.UTC_AT_EXECUTION in L.reject_sql("o.s", "ap1", "reviewer", now=at, at_execution=True)
