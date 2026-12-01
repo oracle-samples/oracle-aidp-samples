@@ -1889,3 +1889,65 @@ def test_an_approved_resize_the_platform_refuses_marks_the_approval_failed(state
     _tick(io, store, 1, kv)
 
     assert _approval_status(store, aid) == "failed" and _resize_rows(store)[-1] == "failed"
+
+
+# ----------------------------------------------------------------------------- an action behind a claimed approval
+def _resize_approvals(store):
+    return store.rows("SELECT approval_id, status FROM {ops}.approvals WHERE action_json LIKE '%cluster_update%' ORDER BY requested_at")
+
+
+def test_an_action_behind_a_claimed_approval_is_not_proposed_again_while_its_outcome_is_not_known():
+    """A resize a person approved was sent and its answer lost: the approval stays claimed (``executing``). The
+    planner still sees the cluster as it was, but a second approval for the same action would let a person
+    authorise a second request while nobody knows how the first went."""
+    io, store, kv = _resize_raises(lambda: TimeoutError("timed out")), DuckStore(ROW_LOW), MemoryKV()
+    aid = _approved_resize(io, store, kv)
+    _tick(io, store, 1, kv)
+
+    report = _tick(io, store, 2, kv)
+
+    assert _resize_approvals(store) == [(aid, "executing")] and report.approvals_opened == 0
+    assert any("not re-planned" in n and "executing" in n for n in report.notes), report.notes
+
+
+def test_the_action_is_proposed_again_once_the_claimed_approval_has_expired():
+    io, store, kv = _resize_raises(lambda: TimeoutError("timed out")), DuckStore(ROW_LOW), MemoryKV()
+    aid = _approved_resize(io, store, kv)
+    _tick(io, store, 1, kv)
+
+    # half an hour past its expires_at the claimed row is still there (it is given an hour more), and still holds
+    held = tick(io, store, now=T0 + timedelta(hours=24, minutes=30), dry_run=False, kv_store=kv)
+    assert _resize_approvals(store) == [(aid, "executing")] and held.approvals_opened == 0
+
+    report = tick(io, store, now=T0 + timedelta(hours=26), dry_run=False, kv_store=kv)
+
+    assert [status for _id, status in _resize_approvals(store)] == ["expired", "pending"] and report.approvals_opened == 1
+
+
+def test_an_approved_duplicate_of_a_claimed_approval_is_not_executed_while_the_first_is_executing():
+    """A ledger can already hold the pair: a second approval for an action whose first approval is still claimed
+    (an earlier version opened one each tick; a tick whose read of the claimed rows fails still can). A person
+    approves the second. Executing it would send the request a second time while nobody knows how the first went."""
+    class ClaimedReadFails(DuckStore):
+        fail = False
+
+        def run_sql(self, sql, timeout=300):
+            if self.fail and sql == L.claimed_approval_signatures_sql(store_ops()):
+                raise RuntimeError("read failed")
+            return super().run_sql(sql, timeout)
+
+    io, store, kv = _resize_raises(lambda: TimeoutError("timed out")), ClaimedReadFails(ROW_LOW), MemoryKV()
+    first = _approved_resize(io, store, kv)
+    _tick(io, store, 1, kv)                               # sent, answer lost: the first approval stays executing
+    store.fail = True
+    _tick(io, store, 2, kv)                               # the duplicate is opened
+    store.fail = False
+    (second,) = [aid for aid, status in _resize_approvals(store) if status == "pending"]
+    store.run_sql(L.approve_sql(store_ops(), second, "reviewer", now=T0 + timedelta(minutes=65)))
+    sent = len([c for c in io.calls if c[0] == "update_cluster_workers"])
+
+    report = _tick(io, store, 3, kv)
+
+    assert len([c for c in io.calls if c[0] == "update_cluster_workers"]) == sent and report.approvals_executed == 0
+    assert _resize_approvals(store) == [(first, "executing"), (second, "approved")]
+    assert any(second in n and "still executing" in n and "not executed" in n for n in report.notes), report.notes

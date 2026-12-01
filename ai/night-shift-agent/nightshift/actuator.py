@@ -943,10 +943,12 @@ def _tick(io: Any, store: Any, now: datetime | None, dry_run: bool, rules: list[
 
     # 3b. drain approvals: expire stale rows, then execute what a human approved
     #     through the same gate. open_sigs = signatures that already have a pending/approved row;
-    #     executed_sigs = signatures executed from an approval this tick (planning skips both).
+    #     executed_sigs = signatures executed from an approval this tick; claimed_sigs = signatures behind an
+    #     approval a drainer claimed and has not marked (``executing``). Planning skips all three.
     approvals_executed = 0
     open_sigs: set[str] = set()
     executed_sigs: set[str] = set()
+    claimed_sigs: set[str] = set()
     try:
         store.run_sql(ledger.expire_approvals_sql(ops, now, ledger.ledger_is_live(store)))
     except Exception as e:  # noqa: BLE001
@@ -955,6 +957,11 @@ def _tick(io: Any, store: Any, now: datetime | None, dry_run: bool, rules: list[
         open_sigs = {str(_row_get(r, 1, "action_signature")) for r in store.run_sql(ledger.pending_approvals_sql(ops))}
     except Exception as e:  # noqa: BLE001
         notes.append(f"approvals: pending read failed ({type(e).__name__}: {e}); duplicates possible this tick")
+    try:
+        claimed_sigs = {str(_row_get(r, 0, "action_signature"))
+                        for r in store.run_sql(ledger.claimed_approval_signatures_sql(ops))}
+    except Exception as e:  # noqa: BLE001
+        notes.append(f"approvals: claimed read failed ({type(e).__name__}: {e}); duplicates possible this tick")
     try:
         approved_rows = list(store.run_sql(ledger.approved_unexecuted_sql(ops, now, ledger.ledger_is_live(store))))
     except Exception as e:  # noqa: BLE001
@@ -982,6 +989,14 @@ def _tick(io: Any, store: Any, now: datetime | None, dry_run: bool, rules: list[
         if a.signature != sig:
             notes.append(f"approval {aid}: action_json does not match action_signature; marked failed")
             store.run_sql(ledger.mark_approval_sql(ops, aid, "failed", note="SIGNATURE_MISMATCH", now=now))
+            continue
+        if sig in claimed_sigs:
+            # a second approval for an action whose first approval is still claimed (a ledger can hold such a pair:
+            # an earlier version opened one each tick). Executing it would send the request again while nobody knows
+            # how the first went; it waits until the first is marked or expires
+            open_sigs.add(sig)
+            notes.append(f"approval {aid}: another approval for the same {a.kind} on {a.target} was claimed and is still "
+                         "executing (it is being carried out, or its outcome is not known); left approved, not executed")
             continue
         # the same checks the in-cluster drain applies before the gate: an approvable kind, a quarantine this gate
         # recorded for this exact action, a person as approver, and the NS_APPROVERS allowlist for control-plane kinds
@@ -1073,6 +1088,11 @@ def _tick(io: Any, store: Any, now: datetime | None, dry_run: bool, rules: list[
             notes.append(f"plan: {a.kind} on {a.target} executed from an approval this tick; not re-planned")
         elif a.signature in open_sigs:
             notes.append(f"plan: {a.kind} on {a.target} awaiting approval; not re-planned (sig {a.signature[:12]})")
+        elif a.signature in claimed_sigs:
+            # a second approval would let a person authorise a second request while the first one's outcome is open
+            notes.append(f"plan: {a.kind} on {a.target} has an approval that was claimed and is still executing (it is being "
+                         f"carried out, or its outcome is not known); not re-planned until that approval is marked or "
+                         f"expires (sig {a.signature[:12]})")
         else:
             candidates.append(a)
 

@@ -635,6 +635,14 @@ def pending_approvals_sql(ops: str) -> str:
     )
 
 
+def claimed_approval_signatures_sql(ops: str) -> str:
+    """The actions behind approvals a drainer has claimed (``executing``) and not marked since: one being carried
+    out right now, or one whose outcome is not known (the answer was lost, or the drainer died). Until such a row is
+    marked or expires, the same action must not get a second approval: a person could then authorise a second
+    request while nobody knows how the first went. Columns: action_signature."""
+    return f"SELECT action_signature FROM {ops}.approvals WHERE status = 'executing'"
+
+
 def approved_unexecuted_sql(ops: str, now: datetime | None = None, at_execution: bool = False) -> str:
     """Approved rows the next tick must execute: status approved and not past expires_at, as of ``now``, or, with
     ``at_execution`` (the live ledger, ``ledger_is_live``), as of the time the ledger runs the statement.
