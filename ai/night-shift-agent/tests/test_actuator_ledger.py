@@ -421,6 +421,14 @@ class _LedgerOnTheCluster(DuckStore):
         return super().run_sql(sql, timeout)
 
 
+class _Refused(RuntimeError):
+    """What a client raises when the platform answers a request with a refusal: the answer's status is on it."""
+
+    def __init__(self, status, text):
+        super().__init__(f"{status} {text}")
+        self.status_code = status
+
+
 def _paused(kv=None):
     return kv or MemoryKV({"prev_tier": "paused"})
 
@@ -488,7 +496,7 @@ def test_a_stop_the_platform_refuses_is_recorded_as_failed():
     class RefusingIO(FakeIO):
         def stop_cluster(self, key):
             self.calls.append(("stop_cluster", key, {"dry_run": self.dry_run}))
-            raise RuntimeError("409 cluster is busy")
+            raise _Refused(409, "cluster is busy")
 
     io, store, kv = RefusingIO(), DuckStore(ROW_LOW), _paused()
 
@@ -578,7 +586,7 @@ def test_the_tick_row_does_not_count_a_stop_that_is_only_asked_for_after_it():
     class RefusingIO(FakeIO):
         def stop_cluster(self, key):
             self.calls.append(("stop_cluster", key, {"dry_run": self.dry_run}))
-            raise RuntimeError("409 cluster is busy")
+            raise _Refused(409, "cluster is busy")
 
     store = DuckStore(ROW_LOW)
     tick(RefusingIO(), store, now=T0, dry_run=False, kv_store=_paused())
@@ -681,7 +689,7 @@ def test_an_approved_stop_the_platform_refuses_marks_the_approval_failed():
         def stop_cluster(self, key):
             self.calls.append(("stop_cluster", key, {"dry_run": self.dry_run}))
             if not self.dry_run:
-                raise RuntimeError("409 cluster is busy")
+                raise _Refused(409, "cluster is busy")
             return {"dry_run": True}
 
     io, store, kv, rules = RefusingIO(), DuckStore(ROW_LOW), _paused(), _rules_holding_a_stop_for_approval()
@@ -1668,6 +1676,82 @@ def test_an_approval_opened_and_executed_by_ticks_told_different_times_is_execut
     assert _approval_status(store, aid) == "executed" and report.approvals_executed == 1, [n for n in report.notes if aid in n]
 
 
+# ----------------------------------------------------------------------------- a stop whose answer never arrived
+class _Answer:
+    def __init__(self, status):
+        self.status_code = status
+
+
+def _with(error, **attrs):
+    for name, value in attrs.items():
+        setattr(error, name, value)
+    return error
+
+
+LOST_ANSWERS = {
+    "timeout": lambda: TimeoutError("timed out"),
+    "connection reset": lambda: ConnectionResetError("connection reset by peer"),
+    "an error that says nothing": lambda: RuntimeError("no response"),
+    "gateway timeout": lambda: _with(RuntimeError("upstream timed out"), status_code=504),
+    "server error in the text": lambda: RuntimeError("HTTP 502 Bad Gateway"),
+}
+REFUSALS = {
+    "status_code on the error": lambda: _with(RuntimeError("conflict"), status_code=409),
+    "status on the error": lambda: _with(RuntimeError("conflict"), status=409),
+    "status on its response": lambda: _with(RuntimeError("conflict"), response=_Answer(409)),
+    "status in the text": lambda: RuntimeError("HTTP 409: cluster is busy"),
+    "client error in the text": lambda: RuntimeError("404 Client Error: Not Found for url: https://example.invalid/x"),
+}
+
+
+def _stop_raises(make, stops_anyway):
+    class Lossy(FakeIO):
+        def stop_cluster(self, key):
+            self.calls.append(("stop_cluster", key, {"dry_run": self.dry_run}))
+            if self.dry_run:
+                return {"dry_run": True}
+            if stops_anyway:
+                self.clusters[key]["state"] = "STOPPED"
+            raise make()
+    return Lossy()
+
+
+@pytest.mark.parametrize("lost", sorted(LOST_ANSWERS))
+def test_a_stop_whose_answer_is_lost_is_recorded_as_unconfirmed_not_failed(lost):
+    """The platform stops the cluster and the client never gets the answer (a timeout, a dropped connection). Nobody
+    was told the stop was refused, so the outcome is not ``failed``: it is not known."""
+    io, store, kv = _stop_raises(LOST_ANSWERS[lost], stops_anyway=True), DuckStore(ROW_LOW), _paused()
+
+    report = tick(io, store, now=T0, dry_run=False, kv_store=kv)
+
+    assert io.clusters[io.env.cluster_id]["state"] == "STOPPED"
+    assert [r[0] for r in _stop_rows(store)] == ["unconfirmed", "deferred"] and not kv.data.get("unrecorded_outcomes")
+    assert any("cluster_stop" in n and "not known" in n for n in report.notes), report.notes
+
+
+@pytest.mark.parametrize("lost", sorted(LOST_ANSWERS))
+def test_an_approved_stop_whose_answer_is_lost_leaves_its_approval_claimed(lost):
+    io, store, kv, rules = (_stop_raises(LOST_ANSWERS[lost], stops_anyway=True), DuckStore(ROW_LOW), _paused(),
+                            _rules_holding_a_stop_for_approval())
+    aid = _approved_stop(io, store, kv, rules)
+
+    report = tick(io, store, now=T0 + timedelta(minutes=30), dry_run=False, kv_store=kv, rules=rules)
+
+    assert _approval_status(store, aid) == "executing" and report.approvals_executed == 0
+    assert [r[0] for r in _stop_rows(store)] == ["unconfirmed", "deferred"]
+
+
+@pytest.mark.parametrize("refusal", sorted(REFUSALS))
+def test_a_stop_the_platform_answers_with_a_refusal_is_recorded_as_failed(refusal):
+    io, store, kv, rules = (_stop_raises(REFUSALS[refusal], stops_anyway=False), DuckStore(ROW_LOW), _paused(),
+                            _rules_holding_a_stop_for_approval())
+    aid = _approved_stop(io, store, kv, rules)
+
+    tick(io, store, now=T0 + timedelta(minutes=30), dry_run=False, kv_store=kv, rules=rules)
+
+    assert _approval_status(store, aid) == "failed" and [r[0] for r in _stop_rows(store)] == ["failed", "deferred"]
+
+
 def test_the_approve_script_names_the_time_zone_its_expiry_is_shown_in(capsys):
     """A timestamp is shown in the zone of the session that reads it; the script says which, and does not call it UTC."""
     class Elsewhere(_ScriptStore):
@@ -1683,3 +1767,125 @@ def test_the_approve_script_names_the_time_zone_its_expiry_is_shown_in(capsys):
     assert _approve_script().main(["approve", aid, "--by", "reviewer"], io=store) == 0
     out = capsys.readouterr().out
     assert "it expires at 2026-12-02 20:47:09 Asia/Tokyo" in out and "UTC" not in out.split("it expires at")[1]
+
+
+# ----------------------------------------------------------------------------- what counts as the platform's refusal
+def _raised_from(inner, outer):
+    try:
+        try:
+            raise inner
+        except Exception as e:
+            raise outer from e
+    except Exception as wrapped:
+        return wrapped
+
+
+def _http_error(status):
+    import urllib.error
+
+    return urllib.error.HTTPError("https://example.invalid/x", status, "said", {}, None)
+
+
+@pytest.mark.parametrize("error, refused", [
+    (_http_error(409), True), (_http_error(404), True), (_http_error(503), False),
+    (_with(RuntimeError("conflict"), status_code="409"), True),                       # a status kept as text
+    (_raised_from(_with(RuntimeError("conflict"), status_code=409), RuntimeError("stop failed")), True),
+    (_raised_from(TimeoutError("timed out"), RuntimeError("stop failed")), False),
+    (_raised_from(_with(RuntimeError("conflict"), status_code=409), _with(RuntimeError("gateway"), status_code=502)), False),
+    (RuntimeError("HTTP 502 Bad Gateway: upstream answered with status 404"), False),  # the first status is the answer
+    (RuntimeError("HTTP 409 Conflict (after HTTP 502)"), True),
+    (RuntimeError("409 cluster is busy"), False),                                      # a bare number is not a status
+    (_with(RuntimeError("x"), status=7), False), (_with(RuntimeError("x"), status_code=True), False),
+])
+def test_an_error_is_a_refusal_only_when_it_carries_the_platforms_4xx_answer(error, refused):
+    from nightshift import actuator as A
+
+    assert A._platform_refused(error) is refused
+
+
+def test_a_refusal_for_a_cluster_that_is_stopping_all_the_same_is_not_recorded_as_failed():
+    """A client that sends the stop again after a lost answer gets a refusal the second time (409: the cluster is
+    already stopping). The stop took effect, so it is not ``failed``; whose request did it is not known."""
+    class Retried(FakeIO):
+        def stop_cluster(self, key):
+            self.calls.append(("stop_cluster", key, {"dry_run": self.dry_run}))
+            if self.dry_run:
+                return {"dry_run": True}
+            self.clusters[key]["state"] = "STOPPING"
+            raise _Refused(409, "Conflict")
+
+    io, store, kv, rules = Retried(), DuckStore(ROW_LOW), _paused(), _rules_holding_a_stop_for_approval()
+    aid = _approved_stop(io, store, kv, rules)
+
+    report = tick(io, store, now=T0 + timedelta(minutes=30), dry_run=False, kv_store=kv, rules=rules)
+
+    assert _approval_status(store, aid) == "executing" and [r[0] for r in _stop_rows(store)] == ["unconfirmed", "deferred"]
+    assert any("STOPPING" in n for n in report.notes), report.notes
+
+
+def test_a_refusal_whose_cluster_state_cannot_be_read_is_not_recorded_as_failed():
+    class Unreadable(FakeIO):
+        refused = False
+
+        def stop_cluster(self, key):
+            self.calls.append(("stop_cluster", key, {"dry_run": self.dry_run}))
+            if self.dry_run:
+                return {"dry_run": True}
+            self.refused = True
+            raise _Refused(409, "Conflict")
+
+        def get_cluster(self, key):
+            if self.refused:
+                raise TimeoutError("timed out")
+            return super().get_cluster(key)
+
+    io, store, kv = Unreadable(), DuckStore(ROW_LOW), _paused()
+
+    tick(io, store, now=T0, dry_run=False, kv_store=kv)
+
+    assert [r[0] for r in _stop_rows(store)] == ["unconfirmed", "deferred"]
+
+
+# ----------------------------------------------------------------------------- any other action whose answer is lost
+def _resize_raises(make):
+    class Lossy(FakeIO):
+        def update_cluster_workers(self, key, min_w, max_w, auto=None):
+            if self.dry_run:
+                return super().update_cluster_workers(key, min_w, max_w, auto)
+            self.calls.append(("update_cluster_workers", key, min_w, max_w, auto, {"dry_run": self.dry_run}))
+            raise make()
+    return Lossy()
+
+
+def _approved_resize(io, store, kv):
+    aid, _did, _action = _open_real_approval(io, store, kv)
+    store.run_sql(L.approve_sql(store_ops(), aid, "reviewer", now=T0 + timedelta(minutes=5)))
+    return aid
+
+
+def _resize_rows(store):
+    return [r[0] for r in store.rows("SELECT status FROM {ops}.actions WHERE kind = 'cluster_update' ORDER BY created_at")]
+
+
+def test_an_approved_resize_whose_answer_is_lost_is_unconfirmed_and_leaves_its_approval_claimed():
+    io, store, kv = _resize_raises(lambda: TimeoutError("timed out")), DuckStore(ROW_LOW), MemoryKV()
+    aid = _approved_resize(io, store, kv)
+
+    report = _tick(io, store, 1, kv)
+
+    assert _approval_status(store, aid) == "executing" and report.approvals_executed == 0
+    assert _resize_rows(store)[-1] == "unconfirmed" and any("not known" in n for n in report.notes), report.notes
+
+
+@pytest.mark.parametrize("state", ["ACTIVE", "STOPPING"])
+def test_an_approved_resize_the_platform_refuses_marks_the_approval_failed(state):
+    """Whatever state the cluster is in: a resize the platform refused was not carried out. (Only a refused stop is
+    held against the cluster's state, since a cluster that is stopping all the same was stopped by someone.)"""
+    io, store, kv = _resize_raises(lambda: _Refused(409, "cluster is busy")), DuckStore(ROW_LOW), MemoryKV()
+    aid = _approved_resize(io, store, kv)
+    real_get = io.get_cluster
+    io.get_cluster = lambda key: {**real_get(key), "state": state} if any(c[0] == "update_cluster_workers" for c in io.calls) else real_get(key)
+
+    _tick(io, store, 1, kv)
+
+    assert _approval_status(store, aid) == "failed" and _resize_rows(store)[-1] == "failed"

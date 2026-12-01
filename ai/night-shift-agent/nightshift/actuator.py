@@ -38,6 +38,7 @@ import json
 import logging
 import math
 import os
+import re
 import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -46,6 +47,7 @@ from collections.abc import Iterator
 from typing import Any, Callable, Protocol
 
 from .config import Env
+from .fingerprint import _http_status
 from .types import Action, Decision, Rule, TickContext
 
 logger = logging.getLogger(__name__)
@@ -917,9 +919,14 @@ def _tick(io: Any, store: Any, now: datetime | None, dry_run: bool, rules: list[
                 outcome = _apply_statement_repair(store, ops, a, ctx.kv.get("approved_signatures", {}).get(a.signature), now)
                 status = "applied"
             else:
-                outcome = _act(io, a, notes)
-                status = "planned_only" if isinstance(outcome, dict) and outcome.get("skipped") else (
-                    "dry_run" if dry_run else "applied")
+                try:
+                    outcome = _act(io, a, notes)
+                    status = "planned_only" if isinstance(outcome, dict) and outcome.get("skipped") else (
+                        "dry_run" if dry_run else "applied")
+                except Exception as e:  # noqa: BLE001
+                    # a call to the platform: ``failed`` only when it is known that it was not carried out
+                    outcome, status, said = _outcome_of_error(io, a, e)
+                    notes.append(said)
         except Exception as e:  # noqa: BLE001
             outcome, status = {"error": f"{type(e).__name__}: {e}"}, "failed"
             notes.append(f"act failed: {a.kind} {a.target}: {outcome['error']}")
@@ -1040,6 +1047,11 @@ def _tick(io: Any, store: Any, now: datetime | None, dry_run: bool, rules: list[
         status = act_and_record(a, decision_ids.get(sig))
         if status == "failed":
             store.run_sql(ledger.mark_approval_sql(ops, aid, "failed", note=str(outcomes[sig].get("error")), now=now, claim=claim))
+        elif status == "unconfirmed":
+            # nobody knows whether the action ran, so the approval is neither executed nor failed: it stays claimed
+            # and expires, as after a run that died with the claim
+            notes.append(f"approval {aid}: whether the {a.kind} on {a.target} was carried out is not known; the approval "
+                         "is left claimed and expires")
         elif status == "planned_only":
             notes.append(f"approval {aid}: {a.kind} on {a.target} still planned only; left approved")
             store.run_sql(ledger.mark_approval_sql(ops, aid, "approved", note=f"PLANNED_ONLY: {outcomes[sig].get('skipped')}", now=now, claim=claim))
@@ -1162,6 +1174,68 @@ def _tick(io: Any, store: Any, now: datetime | None, dry_run: bool, rules: list[
                       approvals_executed=approvals_executed, draft=draft_report)
 
 
+# An HTTP status written as one in an error's text ("HTTP 409", "status code 404", "409 Client Error"), not a bare
+# number, which is as likely a count or an id.
+_STATUS_IN_TEXT = re.compile(_http_status(r"[1-5]\d\d"), re.IGNORECASE)
+
+
+def _http_status_of(e: BaseException) -> int | None:
+    """The HTTP status an error carries: on it or on the response it holds (``status_code`` or ``status``, as a
+    number or as digits), else the first status written as one in its text."""
+    for holder in (e, getattr(e, "response", None)):
+        for name in ("status_code", "status"):
+            value = getattr(holder, name, None)
+            if isinstance(value, str) and value.strip().isdigit():
+                value = int(value)
+            if isinstance(value, int) and not isinstance(value, bool) and 100 <= value <= 599:
+                return value
+    said = _STATUS_IN_TEXT.search(str(e))
+    return int(re.findall(r"(?<!\d)[1-5]\d\d(?!\d)", said.group(0))[-1]) if said else None
+
+
+def _platform_refused(e: BaseException) -> bool:
+    """Whether an error from a platform call is the platform's own answer that it will not do what was asked: a 4xx
+    status. The status is looked for on the error, then on the errors it was raised from, and the first one found
+    is the answer (a 502 raised from a 409 is a 502). Nothing else says what the platform did with the request: a
+    timeout, a connection that dropped, a 5xx from something on the way, an error with no status at all. The request
+    may have been carried out and only its answer lost."""
+    seen: set[int] = set()
+    err: BaseException | None = e
+    while err is not None and id(err) not in seen:
+        seen.add(id(err))
+        status = _http_status_of(err)
+        if status is not None:
+            return 400 <= status <= 499
+        err = err.__cause__
+    return False
+
+
+def _outcome_of_error(io: Any, a: Action, e: BaseException) -> tuple[dict[str, Any], str, str]:
+    """What to record for an action whose platform call raised: the outcome, its status, and a note.
+
+    ``failed`` says the action was not carried out, so it is kept for when that is known: the platform refused the
+    request (``_platform_refused``), and, for a stop, the cluster is seen ``ACTIVE`` right after. A refused stop
+    whose cluster is stopping or stopped all the same was carried out by an earlier request (a client that sends the
+    request again after a lost answer is refused the second time). Everything else is ``unconfirmed``."""
+    said = f"{type(e).__name__}: {e}"
+    why = "the request ended without the platform's answer, and may have been carried out all the same"
+    if _platform_refused(e):
+        if a.kind != "cluster_stop":
+            return {"error": said}, "failed", f"act failed: {a.kind} {a.target}: {said}"
+        try:
+            c = io.get_cluster(a.target)
+            state = str(c.get("state") or c.get("lifecycleState") or "UNKNOWN").upper()
+        except Exception:  # noqa: BLE001  (no answer about the state either)
+            state = "UNKNOWN"
+        if state == "ACTIVE":
+            return {"error": said}, "failed", f"act failed: {a.kind} {a.target}: {said}"
+        why = (f"the platform refused the stop, and the cluster's state right after is {state}, not ACTIVE: an earlier "
+               "request may have stopped it")
+    return ({"unconfirmed": why, "error": said}, "unconfirmed",
+            f"{a.kind} on {a.target}: {why} ({said}). Whether it was carried out is not known: the outcome is recorded "
+            "as unconfirmed, not as failed")
+
+
 def _is_own_cluster_stop(a: Action, cluster_id: str) -> bool:
     """A stop of the cluster the actuator's ledger connection runs on (``NS_CLUSTER_ID``)."""
     return a.kind == "cluster_stop" and a.target == cluster_id and not a.params.get("requires_schedule_body")
@@ -1175,8 +1249,11 @@ def _finish_deferred_stop(io: Any, store: Any, env: Env, kv_store: KVStore, kv: 
 
     The outcome is a record in the state file from before the stop is asked for until the ledger shows its row, so a
     run that is killed, or whose ledger goes away with the cluster, loses nothing: the next tick writes the record.
-    Until the platform has answered, the record says ``unconfirmed``. The record names the ledger it belongs to (the
-    workspace and the qualified schema), because the state file is per workspace and the schema is a setting."""
+    Until the platform has answered, the record says ``unconfirmed``, and it stays that when the request ends
+    without the platform's answer (a timeout, a lost connection): the cluster may have stopped all the same, so the
+    stop is not called ``failed`` and its approval is not marked failed. ``failed`` is for a stop the platform
+    refused while the cluster stays up (``_outcome_of_error``). The record names the ledger it belongs to (the workspace and the qualified
+    schema), because the state file is per workspace and the schema is a setting."""
     from .drain import claim_approval, new_claim  # local import: drain imports this module
 
     a: Action = item["action"]
@@ -1224,8 +1301,8 @@ def _finish_deferred_stop(io: Any, store: Any, env: Env, kv_store: KVStore, kv: 
     try:
         outcome, status = _act(io, a, notes), "applied"
     except Exception as e:  # noqa: BLE001
-        outcome, status = {"error": f"{type(e).__name__}: {e}"}, "failed"
-        notes.append(f"act failed: {a.kind} {a.target}: {outcome['error']}")
+        outcome, status, said = _outcome_of_error(io, a, e)
+        notes.append(said + (f"; approval {approval['id']} is left claimed" if approval and status == "unconfirmed" else ""))
     outcomes[a.signature] = outcome
     record.update(status=status, result=json.loads(json.dumps(outcome, default=str)))
     kv_store.save(kv)

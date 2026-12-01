@@ -1075,12 +1075,12 @@ def test_drain_marks_failed_on_bad_json_and_signature_mismatch():
     assert report.approvals_opened == 1 and not any("awaiting approval" in n for n in report.notes)
 
 
-def test_drain_marks_failed_when_act_raises():
+def test_drain_marks_failed_when_the_platform_refuses_the_action():
     io = FakeIO()
     a = _quarantined_action(io)
 
     def boom(key, min_w, max_w, auto=None):
-        raise RuntimeError("PUT 500")
+        raise RuntimeError("PUT HTTP 409")
 
     io.update_cluster_workers = boom
     store = ApprovalStore(budget_rows=[ROW_LOW], approved_rows=[_approved_row(a)])
@@ -1088,8 +1088,8 @@ def test_drain_marks_failed_when_act_raises():
     assert report.approvals_executed == 0
     assert "'failed'" in store.sql[store.idx(f"INSERT INTO {OPS}.actions")]
     sql = store.sql[store.idx("SET status = 'failed'")]
-    assert "approval_id = 'ap-1'" in sql and "RuntimeError: PUT 500" in sql
-    assert report.outcomes[a.signature] == {"error": "RuntimeError: PUT 500"}
+    assert "approval_id = 'ap-1'" in sql and "RuntimeError: PUT HTTP 409" in sql
+    assert report.outcomes[a.signature] == {"error": "RuntimeError: PUT HTTP 409"}
 
 
 def test_drain_planned_only_action_stays_approved():
