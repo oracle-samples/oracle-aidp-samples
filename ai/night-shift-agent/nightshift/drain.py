@@ -115,19 +115,20 @@ def new_claim(tick_id: str, approval_id: str) -> str:
 
 
 def claim_approval(store: Any, ops: str, approval_id: str, claim: str, now: datetime,
-                   started: float | None = None, at_execution: bool = False) -> tuple[bool, str]:
+                   started: float | None = None) -> tuple[bool, str]:
     """approved -> executing for this drainer. Returns (True, "") only when the row read back carries this claim;
     otherwise (False, reason). When the read-back itself fails the claim is handed back (executing -> approved, only
     if it is this drainer's), so an approval is never left stuck by a read error.
 
     ``now`` is the tick's clock, read when the tick started; ``started`` is ``time.monotonic()`` at that moment. The
     claim is made at the time it is now, the two put together: an approval that ran out since the tick started is
-    not claimed (``ledger.claim_approval_sql``). ``at_execution``: the drainer runs on the real clock, so the ledger
-    holds the claim to the time it executes the statement."""
+    not claimed (``ledger.claim_approval_sql``). On the live ledger the claim is held to the ledger's own clock at
+    the moment it runs the statement, for every drainer and whatever time the drainer was told; a stand-in used
+    offline is judged by the time above (``ledger.ledger_is_live``)."""
     if started is not None:
         now = now + timedelta(seconds=max(0.0, time.monotonic() - started))
     try:
-        store.run_sql(ledger.claim_approval_sql(ops, approval_id, claim, now, at_execution))
+        store.run_sql(ledger.claim_approval_sql(ops, approval_id, claim, now, ledger.ledger_is_live(store)))
     except Exception as e:  # noqa: BLE001  (a concurrent-update conflict means another drainer took it)
         return False, f"claim not taken ({_err(e, 80)})"
     rows, last = None, None
@@ -240,12 +241,12 @@ def drain_approvals(store: Any, ops: str, ctx: Any, engine: Any, write_decision:
     started = time.monotonic()      # with ``now``, the time it is when a row is claimed further down
     out: dict[str, Any] = {"expired": None, "executed": [], "left": [], "errors": []}
     try:
-        store.run_sql(ledger.expire_approvals_sql(ops, now))
+        store.run_sql(ledger.expire_approvals_sql(ops, now, ledger.ledger_is_live(store)))
         out["expired"] = "ok"
     except Exception as e:  # noqa: BLE001
         out["expired"] = _err(e, 120)
     try:
-        approved_rows = list(store.run_sql(ledger.approved_unexecuted_sql(ops, now)))
+        approved_rows = list(store.run_sql(ledger.approved_unexecuted_sql(ops, now, ledger.ledger_is_live(store))))
     except Exception as e:  # noqa: BLE001
         out["errors"].append(f"approved read failed: {_err(e, 120)}")
         return out

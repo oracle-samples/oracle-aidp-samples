@@ -71,6 +71,8 @@ def env_from_args(args: argparse.Namespace) -> Env:
 class _MemoryStore:
     """Records SQL and returns no rows; for offline dry-runs."""
 
+    simulated_time = True       # not the ledger: it holds nothing, and lives in the time the tick is told
+
     def __init__(self) -> None:
         self.sql: list[str] = []
 

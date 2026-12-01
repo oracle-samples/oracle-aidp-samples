@@ -147,3 +147,13 @@ def test_a_state_file_that_cannot_be_locked_ends_the_script_with_what_to_do(tmp_
 
     with pytest.raises(SystemExit, match="not run: the state file .* cannot be locked.*NS_STATE_LOCK=off"):
         _load_script().main(["--offline", "--now", NOW, "--state-file", str(path)])
+
+
+def test_the_scripts_offline_store_says_it_is_not_the_ledger():
+    """--offline and --no-store put a store that holds nothing in the ledger's place; it lives in the time the tick is
+    told, where the live ledger is held to its own clock."""
+    from nightshift import ledger
+
+    mod = _load_script()
+
+    assert ledger.ledger_is_live(mod._MemoryStore()) is False and ledger.ledger_is_live(object()) is True

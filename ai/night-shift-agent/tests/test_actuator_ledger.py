@@ -1469,13 +1469,19 @@ def test_the_approve_script_judges_time_left_at_the_read_not_at_the_decision(cmd
     assert said in out and "next actuator tick executes it" not in out
 
 
+class _LiveLedger(DuckStore):
+    """The ledger itself, as opposed to a stand-in used offline: it does not say ``simulated_time``, so what is done
+    to it is held to the time it is, by its own clock."""
+    simulated_time = False
+
+
 def test_a_claim_in_flight_when_the_approval_runs_out_does_not_take_it():
-    """A tick on the real clock builds its claim while the approval is still good; the statement reaches the ledger
-    after the approval's time is up (a kernel round trip). The ledger holds the claim to the time it executes it."""
+    """A tick builds its claim while the approval is still good; the statement reaches the ledger after the approval's
+    time is up (a kernel round trip). The ledger holds the claim to the time it executes it."""
     import time
     from datetime import datetime, timezone
 
-    io, store, kv = FakeIO(), DuckStore(ROW_LOW), MemoryKV()
+    io, store, kv = FakeIO(), _LiveLedger(ROW_LOW), MemoryKV()
     tick(io, store, dry_run=True, kv_store=kv)                                # a preview opens the approval
     (aid,) = store.rows("SELECT approval_id FROM {ops}.approvals")[0]
     store.run_sql(L.approve_sql(store_ops(), aid, "reviewer", now=datetime.now(timezone.utc)))
@@ -1496,12 +1502,69 @@ def test_a_claim_in_flight_when_the_approval_runs_out_does_not_take_it():
     assert any("ran out before it could be claimed" in n for n in report.notes)
 
 
-def test_a_tick_told_what_time_it_is_holds_its_claims_to_that_time():
-    """--now replays a half hour: the approvals of that time are judged by that time, not by the wall clock."""
+def test_an_offline_stand_in_for_the_ledger_is_judged_by_the_time_the_tick_is_told():
+    """A store that stands in for the ledger offline (a test, run_tick.py --offline) lives in the time the tick is
+    given: an approval of that time is executed by a tick of that time."""
     io, store, kv = FakeIO(), DuckStore(ROW_LOW), MemoryKV()
-    aid, _did, _action = _open_real_approval(io, store, kv)                   # all of this is two days ago or more
+    assert store.simulated_time is True
+    aid, _did, _action = _open_real_approval(io, store, kv)                   # all of this is days ago
     store.run_sql(L.approve_sql(store_ops(), aid, "reviewer", now=T0 + timedelta(minutes=5)))
 
     report = _tick(io, store, 1, kv)
 
     assert report.approvals_executed == 1 and len(_resizes(io)) == 1
+
+
+def test_a_tick_told_another_time_does_not_execute_on_the_live_ledger_an_approval_that_has_expired():
+    """run_tick.py --now with --apply acts on the real platform. Whatever time the tick is told, an approval whose
+    expires_at has passed by the ledger's own clock is not claimed, so its action is not carried out."""
+    io, store, kv = FakeIO(), _LiveLedger(ROW_LOW), MemoryKV()
+    aid, _did, _action = _open_real_approval(io, store, kv)                   # opened at T0: expired days ago by now
+    store.run_sql(L.approve_sql(store_ops(), aid, "reviewer", now=T0 + timedelta(minutes=5)))
+
+    report = _tick(io, store, 1, kv)                                          # told it is T0 + 30 minutes
+
+    # the ledger's own clock decides: the approval is past its expires_at, so the sweep marks it and nothing lists it
+    # (the tick then proposes the resize afresh, which opens a new approval for a person to look at)
+    assert _resizes(io) == [] and report.approvals_executed == 0
+    assert _approval_status(store, aid) == "expired"
+
+
+def test_a_tick_told_a_later_time_does_not_expire_a_good_approval_on_the_live_ledger():
+    """run_tick.py --now three days ahead, on the real ledger. A pending approval with a day left by the ledger's own
+    clock is not swept as expired, and stays there for its approver."""
+    from datetime import datetime, timezone
+
+    io, store, kv = FakeIO(), _LiveLedger(ROW_LOW), MemoryKV()
+    aid = _pending_row(store)                                               # opened an hour ago, a day left
+
+    tick(io, store, now=datetime.now(timezone.utc) + timedelta(days=3), dry_run=True, kv_store=kv)
+
+    assert _approval_status(store, aid) == "pending"
+
+
+def test_an_offline_stand_in_sweeps_by_the_time_the_tick_is_told():
+    from datetime import datetime, timezone
+
+    io, store, kv = FakeIO(), DuckStore(ROW_LOW), MemoryKV()
+    aid = _pending_row(store)
+
+    tick(io, store, now=datetime.now(timezone.utc) + timedelta(days=3), dry_run=True, kv_store=kv)
+
+    assert _approval_status(store, aid) == "expired"
+
+
+def test_a_tick_told_a_later_time_still_executes_a_good_approval_on_the_live_ledger():
+    """run_tick.py --now thirty hours ahead with --apply, on the real ledger. An approval a person gave, with a day
+    left by the ledger's own clock, is listed and executed: the time the tick is told, which is past the approval's
+    expires_at, does not take it off the list."""
+    from datetime import datetime, timezone
+
+    io, store, kv = FakeIO(), _LiveLedger(ROW_LOW), MemoryKV()
+    tick(io, store, dry_run=True, kv_store=kv)                                # a preview opens the approval, now
+    (aid,) = store.rows("SELECT approval_id FROM {ops}.approvals")[0]
+    store.run_sql(L.approve_sql(store_ops(), aid, "reviewer", now=datetime.now(timezone.utc)))
+
+    report = tick(io, store, now=datetime.now(timezone.utc) + timedelta(hours=30), dry_run=False, kv_store=kv)
+
+    assert report.approvals_executed == 1 and _approval_status(store, aid) == "executed" and len(_resizes(io)) >= 1

@@ -583,12 +583,13 @@ def pending_approvals_sql(ops: str) -> str:
     )
 
 
-def approved_unexecuted_sql(ops: str, now: datetime | None = None) -> str:
-    """Approved rows the next tick must execute: status approved and not past expires_at.
+def approved_unexecuted_sql(ops: str, now: datetime | None = None, at_execution: bool = False) -> str:
+    """Approved rows the next tick must execute: status approved and not past expires_at, as of ``now``, or, with
+    ``at_execution`` (the live ledger, ``ledger_is_live``), as of the time the ledger runs the statement.
     Columns: APPROVED_APPROVAL_COLUMNS."""
     return (
         f"SELECT {', '.join(APPROVED_APPROVAL_COLUMNS)} FROM {ops}.approvals\n"
-        f"WHERE status = 'approved' AND (expires_at IS NULL OR expires_at > {lit(_now(now))})\n"
+        f"WHERE status = 'approved' AND (expires_at IS NULL OR expires_at > {UTC_AT_EXECUTION if at_execution else lit(_now(now))})\n"
         f"ORDER BY approved_at"
     )
 
@@ -596,6 +597,14 @@ def approved_unexecuted_sql(ops: str, now: datetime | None = None) -> str:
 # The time it is when a statement runs, in the ledger's convention (UTC wall time as a plain timestamp): what a
 # literal built by the caller cannot be, since the statement runs some time after it was built.
 UTC_AT_EXECUTION = "to_utc_timestamp(current_timestamp(), current_timezone())"
+
+
+def ledger_is_live(store: Any) -> bool:
+    """Whether ``store`` is the ledger itself. A store that stands in for it offline (a test's, the one
+    ``run_tick.py --offline`` / ``--no-store`` uses) says so with ``simulated_time = True``: it lives in whatever time
+    its caller is told, so its rows are judged by that time. Every other store is the live ledger, and what is done
+    to it for real is held to the time it is, by the ledger's own clock, whatever time the caller was told."""
+    return not getattr(store, "simulated_time", False)
 
 
 def claim_approval_sql(ops: str, approval_id: str, claim: str, now: datetime | None = None,
@@ -608,8 +617,9 @@ def claim_approval_sql(ops: str, approval_id: str, claim: str, now: datetime | N
     A row past its expires_at is not claimed: a tick lists the approved rows first and claims each one later, and an
     approval that ran out in between is one its approver has been told no tick will execute. The expiry is held to
     ``now``, the time of the claim (not of the tick's start); with ``at_execution`` it is held to the time the ledger
-    runs the statement, which is later still when the statement travels to a kernel. A drainer on the real clock asks
-    for that; one told what time it is (a replay, a test) is judged by the time it was told."""
+    runs the statement, which is later still: the statement is built, then submitted, then run. Every claim on the
+    live ledger asks for that (``ledger_is_live``), the scheduled job's and the external actuator's, also when the
+    actuator was told another time with ``--now``; only a stand-in used offline is judged by the time it was told."""
     if not approval_id or not claim:
         raise ValueError("approval_id and claim are required")
     ts = _now(now)
@@ -716,11 +726,15 @@ def mark_approval_sql(ops: str, approval_id: str, status: str, note: str | None 
     )
 
 
-def expire_approvals_sql(ops: str, now: datetime | None = None) -> str:
+def expire_approvals_sql(ops: str, now: datetime | None = None, at_execution: bool = False) -> str:
     """Pending and approved rows past expires_at -> expired. A row left ``executing`` (a drainer that died after its
     claim) expires one hour later than that, so a sweep by another drainer never expires a row whose action is being
-    applied at that moment. Rows without an expires_at never expire."""
-    end = lit(_now(now))
+    applied at that moment. Rows without an expires_at never expire.
+
+    Past as of ``now``, or, with ``at_execution`` (the live ledger, ``ledger_is_live``), as of the time the ledger
+    runs the statement: a run told another time (``run_tick.py --now``) must not expire, on the real ledger, an
+    approval that still has time left."""
+    end = UTC_AT_EXECUTION if at_execution else lit(_now(now))
     return (
         f"UPDATE {ops}.approvals SET status = 'expired'\n"
         f"WHERE expires_at IS NOT NULL AND ((status IN ('pending', 'approved') AND expires_at <= {end})\n"

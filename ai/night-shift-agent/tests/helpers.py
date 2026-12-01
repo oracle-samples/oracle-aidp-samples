@@ -80,6 +80,8 @@ class FakeIO:
 class FakeStore:
     """Records every SQL string; answers the actuator's reads from scripted data."""
 
+    simulated_time = True       # a stand-in for the ledger: it lives in the time the test gives the tick
+
     def __init__(self, budget_rows: list | None = None, budget_error: Exception | None = None,
                  wake_rows: list | None = None, replayed: bool = False, fail_on: str | None = None) -> None:
         self.budget_rows = budget_rows if budget_rows is not None else [ROW_NORMAL]
@@ -246,6 +248,8 @@ class DuckStore:
     """The actuator's store over real ledger tables in duckdb: every decision, approval, action and tick row the tick
     writes is really there, and every read (pending, approved, the approval binding, the claim, the rate count) is the
     real statement. Only the budget read is scripted, like the other fakes. ``sql`` keeps the statements that ran."""
+
+    simulated_time = True       # a stand-in for the ledger: it lives in the time the test gives the tick
 
     def __init__(self, budget_row=ROW_LOW) -> None:
         import duckdb
