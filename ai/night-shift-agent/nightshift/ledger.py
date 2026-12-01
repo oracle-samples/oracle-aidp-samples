@@ -203,7 +203,9 @@ def lit(value: Any) -> str:
     """Render a Python value as a Spark SQL literal.
 
     None -> NULL; bool -> TRUE/FALSE; int -> digits; float -> repr (nan/inf -> NULL);
-    datetime -> TIMESTAMP '...' (tz-aware converted to UTC, naive taken as UTC);
+    datetime -> TIMESTAMP '...+00:00' (tz-aware converted to UTC, naive taken as UTC). The literal names its zone,
+    so it is the same instant in every session: without one Spark reads it in the session's time zone, and a time
+    written from a session nine hours ahead of UTC came out nine hours early;
     date -> DATE '...'; dict/list/tuple -> JSON string literal (sorted keys); str -> quoted/escaped.
     """
     if value is None:
@@ -223,7 +225,7 @@ def lit(value: Any) -> str:
     if isinstance(value, datetime):
         if value.tzinfo is not None:
             value = value.astimezone(timezone.utc).replace(tzinfo=None)
-        return f"TIMESTAMP '{value.strftime('%Y-%m-%d %H:%M:%S.%f')}'"
+        return f"TIMESTAMP '{value.strftime('%Y-%m-%d %H:%M:%S.%f')}+00:00'"
     if isinstance(value, date):
         return f"DATE '{value.isoformat()}'"
     if isinstance(value, (dict, list, tuple)):
@@ -238,7 +240,8 @@ def _now(now: datetime | None) -> datetime:
 
 
 def _naive_utc(value: datetime) -> datetime:
-    """A time as the ledger writes one: UTC wall time, no zone (a naive value is taken as UTC already)."""
+    """The UTC reading of a time, without its zone, for arithmetic between two times (a naive value is taken as
+    UTC already)."""
     return value.astimezone(timezone.utc).replace(tzinfo=None) if value.tzinfo is not None else value
 
 
@@ -1049,9 +1052,8 @@ def rate_count_sql(ops: str, rule_id: str, target: str | None, window_hours: int
     The quota is spent by changes, not by evaluations: a dry-run tick writes the same allow decision and an action row
     with status ``dry_run``, and neither counts. The rule is looked up in ``rules_evaluated``, the JSON list every
     decision row records, because an allow never carries the rate rule in ``rule_id`` (that column is NULL for a plain
-    allow and the lifted quarantine rule for an approved one). Callers pass ``now`` (the tick's UTC clock): the ledger
-    writes UTC wall-clock literals, and comparing them with ``current_timestamp()`` would shift the window by the
-    session's time-zone offset."""
+    allow and the lifted quarantine rule for an approved one). Callers pass ``now`` (the tick's clock): ``applied_at``
+    is the time the applying tick was told, so the window is counted in that time."""
     if window_hours <= 0:
         raise ValueError("window_hours must be positive")
     end = lit(now) if now is not None else "current_timestamp()"

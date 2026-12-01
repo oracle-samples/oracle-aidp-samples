@@ -102,8 +102,10 @@ def test_lit_escaping_and_types():
     assert L.lit(float("nan")) == "NULL"
     assert L.lit("it's") == "'it\\'s'"          # Spark: \' is the quote escape; '' would read back as "its"
     assert L.lit("a\\b") == "'a\\\\b'"
-    assert L.lit(datetime(2026, 11, 1, 3, 4, 5)) == "TIMESTAMP '2026-11-01 03:04:05.000000'"
-    assert L.lit(datetime(2026, 11, 1, 3, 4, 5, tzinfo=timezone.utc)) == "TIMESTAMP '2026-11-01 03:04:05.000000'"
+    # a time is written as an instant: the literal says UTC, so no session reads it in its own zone
+    assert L.lit(datetime(2026, 11, 1, 3, 4, 5)) == "TIMESTAMP '2026-11-01 03:04:05.000000+00:00'"
+    assert L.lit(datetime(2026, 11, 1, 3, 4, 5, tzinfo=timezone.utc)) == "TIMESTAMP '2026-11-01 03:04:05.000000+00:00'"
+    assert L.lit(datetime(2026, 11, 1, 12, 4, 5, tzinfo=timezone(timedelta(hours=9)))) == "TIMESTAMP '2026-11-01 03:04:05.000000+00:00'"
     assert L.lit(date(2026, 11, 1)) == "DATE '2026-11-01'"
     d = L.lit({"b": 1, "a": "x'y"})
     assert d.startswith("'") and d.endswith("'")
@@ -179,7 +181,7 @@ def test_upsert_runbook_and_rate_and_budget_sql():
     with pytest.raises(ValueError):
         L.rate_count_sql("o.s", "r", None, 0)
     sql = L.budget_summary_sql("o.s", "2026-11-01")
-    assert "TIMESTAMP '2026-11-01 00:00:00.000000'" in sql
+    assert "TIMESTAMP '2026-11-01 00:00:00.000000+00:00'" in sql
     for alias in ("used_ocpu_hours", "used_cost", "llm_calls", "llm_cost", "last_budget_entry_at"):
         assert alias in sql
 
@@ -263,7 +265,7 @@ LATER = datetime(2026, 11, 2, 7, 0, 0)
 
 def test_approve_and_reject_sql_shapes():
     sql = L.approve_sql("o.s", "ap1", "reviewer", note="profile=DEFAULT; ok at 07:00", now=LATER)
-    assert sql.startswith("UPDATE o.s.approvals SET status = 'approved', approved_by = 'reviewer', approved_at = TIMESTAMP '2026-11-02 07:00:00.000000'")
+    assert sql.startswith("UPDATE o.s.approvals SET status = 'approved', approved_by = 'reviewer', approved_at = TIMESTAMP '2026-11-02 07:00:00.000000+00:00'")
     assert "WHERE approval_id = 'ap1' AND status = 'pending'" in sql
     assert "CASE WHEN note IS NULL THEN 'approved by reviewer: profile=DEFAULT; ok at 07:00'" in sql
     assert "CONCAT(note, ' | approved by reviewer: profile=DEFAULT; ok at 07:00')" in sql
@@ -282,7 +284,7 @@ def test_pending_and_approved_select_shapes():
     assert "WHERE status = 'pending' ORDER BY requested_at" in sql
     sql = L.approved_unexecuted_sql("o.s", LATER)
     assert sql.startswith("SELECT approval_id, action_signature, action_json, approved_by, expires_at FROM o.s.approvals")
-    assert "status = 'approved' AND (expires_at IS NULL OR expires_at > TIMESTAMP '2026-11-02 07:00:00.000000')" in sql
+    assert "status = 'approved' AND (expires_at IS NULL OR expires_at > TIMESTAMP '2026-11-02 07:00:00.000000+00:00')" in sql
     assert L.PENDING_APPROVAL_COLUMNS[:3] == L.APPROVED_APPROVAL_COLUMNS[:3]
 
 
@@ -303,8 +305,8 @@ def test_mark_and_expire_sql_shapes():
         L.mark_approval_sql("o.s", "", "executed")
     sql = L.expire_approvals_sql("o.s", LATER)
     assert sql == ("UPDATE o.s.approvals SET status = 'expired'\n"
-                   "WHERE expires_at IS NOT NULL AND ((status IN ('pending', 'approved') AND expires_at <= TIMESTAMP '2026-11-02 07:00:00.000000')\n"
-                   "   OR (status = 'executing' AND expires_at <= TIMESTAMP '2026-11-02 07:00:00.000000' - INTERVAL 1 HOURS))")
+                   "WHERE expires_at IS NOT NULL AND ((status IN ('pending', 'approved') AND expires_at <= TIMESTAMP '2026-11-02 07:00:00.000000+00:00')\n"
+                   "   OR (status = 'executing' AND expires_at <= TIMESTAMP '2026-11-02 07:00:00.000000+00:00' - INTERVAL 1 HOURS))")
 
 
 def test_duckdb_approval_lifecycle(ops_db):
@@ -478,6 +480,8 @@ def _zoned(sql: str) -> str:
     Spark (the helpers' translation, for the other tests, turns them into UTC wall time for their zone-less columns)."""
     marked = sql.replace("current_timestamp()", "\x01").replace("current_timezone()", "\x02")
     out = _to_duckdb(marked).replace("\x01", "now()").replace("\x02", "current_timezone()")
+    # a literal that names its zone is that instant; one that does not is read in the session's zone, as in Spark
+    out = re.sub(r"\bTIMESTAMP ('[^']*\+00:00')", r"TIMESTAMPTZ \1", out)
     if out.lstrip().upper().startswith("CREATE TABLE"):
         out = re.sub(r"\bTIMESTAMP\b", "TIMESTAMPTZ", out)
     return out
@@ -602,3 +606,23 @@ def test_a_draft_behind_a_pending_approval_is_redrafted_only_once_the_approval_r
     needing = {r[0] for r in con.execute(_zoned(L.statements_needing_draft_sql(ops, 24, at, at_execution=True))).fetchall()}
 
     assert safe == [1, 0] and needing == {"1" * 64}
+
+
+@pytest.mark.parametrize("zone", ["UTC", "Asia/Tokyo", "America/Los_Angeles"])
+def test_a_decision_is_dated_after_its_request_whatever_zone_the_deciding_session_is_in(zoned_db, zone):
+    """The approval is opened from a UTC session and approved at once from a session in another zone. The decision's
+    time is the caller's clock, written as the instant it is: it does not come out hours before the request, and a
+    read from yet another session still knows the decision by it."""
+    from datetime import timezone
+
+    ops, con = zoned_db
+    aid = _open(ops, con, "pending", 3600)
+    con.execute(f"SET TimeZone = '{zone}'")
+    at = datetime.now(timezone.utc)
+    con.execute(_zoned(L.approve_sql(ops, aid, "reviewer", now=at, at_execution=True)))
+    con.execute("SET TimeZone = 'Europe/Helsinki'")
+
+    (lag,) = con.execute(f"SELECT epoch(approved_at) - epoch(requested_at) FROM {ops}.approvals WHERE approval_id = '{aid}'").fetchone()
+    (row,) = con.execute(_zoned(L.approval_decision_sql(ops, aid, "reviewer", at, at, at_execution=True))).fetchall()
+
+    assert 0 <= lag < 60 and row[1] == "approved" and row[7] is True

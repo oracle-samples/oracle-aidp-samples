@@ -76,7 +76,7 @@ def test_decide_cell_escapes_the_approver_and_the_note_the_way_the_ledger_does(w
     # the expiry is held to the ledger's own clock when it runs the statement; the decision is known by approved_at
     assert update.rstrip().endswith("WHERE approval_id = '0123456789abcdef' AND status = 'pending' AND (expires_at IS NULL OR "
                                     f"expires_at > {L.LEDGER_NOW})")
-    assert re.search(r"approved_at = TIMESTAMP '[0-9: .-]{26}'", update)
+    assert re.search(r"approved_at = TIMESTAMP '[0-9: .-]{26}\+00:00'", update)       # an instant, whatever the session's zone
 
 
 def _decide(cell_edits=(), kind="statement_repair", after=None):

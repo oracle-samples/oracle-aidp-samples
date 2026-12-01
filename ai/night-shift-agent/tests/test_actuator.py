@@ -1050,7 +1050,7 @@ def test_expire_runs_before_drain_and_uses_tick_clock():
     run(FakeIO(), store)
     sql = store.sql[store.idx("SET status = 'expired'")]
     assert sql == L.expire_approvals_sql(OPS, T0)
-    assert "expires_at <= TIMESTAMP '2026-11-28 03:07:00.000000'" in sql
+    assert "expires_at <= TIMESTAMP '2026-11-28 03:07:00.000000+00:00'" in sql
     assert store.idx("SET status = 'expired'") < store.idx("status = 'approved' AND")
     assert store.idx("status = 'approved' AND") < store.idx(f"INSERT INTO {OPS}.policy_decisions")
 

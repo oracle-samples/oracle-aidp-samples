@@ -117,8 +117,9 @@ if _status == "approved" and not _is_repair and _named != APPROVAL_ID:
 _suffix = f"{{_status}} by {{_who_sql}}: workbench" + (f"; {{_note_sql}}" if NOTE else "")
 # The time of this decision, read now: it is the row's approved_at, which is what this cell later knows its own
 # decision by. It is not what the row's expires_at is held to: that is the ledger's clock when it runs the UPDATE, so
-# a decision that reaches the ledger after the expiry is not recorded.
-_at = _dt.datetime.now(_dt.timezone.utc).strftime("TIMESTAMP '%Y-%m-%d %H:%M:%S.%f'")
+# a decision that reaches the ledger after the expiry is not recorded. The literal names its zone (+00:00): without
+# one Spark reads it in this session's time zone, and the decision would be dated hours off in a session not in UTC.
+_at = _dt.datetime.now(_dt.timezone.utc).strftime("TIMESTAMP '%Y-%m-%d %H:%M:%S.%f+00:00'")
 spark.sql(f"""UPDATE {{_ops}}.approvals
 SET status = '{{_status}}', approved_by = '{{_who_sql}}', approved_at = {{_at}},
     note = CASE WHEN note IS NULL THEN '{{_suffix}}' ELSE CONCAT(note, ' | ', '{{_suffix}}') END
