@@ -236,10 +236,10 @@ def test_the_scheduled_drain_holds_its_claim_to_the_time_the_ledger_runs_it(live
     drain_approvals(store, OPS, _ctx(FakeIO()), engine, wd, "tick0000", T0)
 
     claim = store.sql[store.idx("SET status = 'executing'")]
-    assert (f"expires_at > {L.UTC_AT_EXECUTION})" in claim) is live
+    assert (f"expires_at > {L.LEDGER_NOW})" in claim) is live
     assert ("expires_at > TIMESTAMP '" in claim) is (not live)
     # the sweep of expired rows and the listing of approved ones are held to the same clock
     sweep = store.sql[store.idx("SET status = 'expired'")]
     listing = next(q for q in store.sql if q.startswith("SELECT") and "WHERE status = 'approved'" in q)
     for statement in (sweep, listing):
-        assert (L.UTC_AT_EXECUTION in statement) is live and ("TIMESTAMP '" in statement) is (not live)
+        assert (L.LEDGER_NOW in statement) is live and ("TIMESTAMP '" in statement) is (not live)

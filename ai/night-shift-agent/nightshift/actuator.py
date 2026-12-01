@@ -582,7 +582,8 @@ def select_draft_work(store: Any, ops: str, watched: list[dict], now: datetime, 
     if not entries:
         return [], ["draft pass: no watched statements"]
     graded = {str(_row_get(r, 0, "statement_sha256")) for r in store.run_sql(ledger_mod().graded_statements_sql(ops, hours, now))}
-    needing = {str(_row_get(r, 0, "statement_sha256")) for r in store.run_sql(ledger_mod().statements_needing_draft_sql(ops, hours, now, cap))}
+    needing = {str(_row_get(r, 0, "statement_sha256")) for r in store.run_sql(ledger_mod().statements_needing_draft_sql(
+        ops, hours, now, cap, at_execution=ledger_mod().ledger_is_live(store)))}
     work: list[dict] = []
     for w in entries:
         sha = statement_sha(w["statement"])

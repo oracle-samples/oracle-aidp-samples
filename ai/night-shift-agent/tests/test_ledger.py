@@ -5,7 +5,8 @@ DuckDB translation used by the smoke test (helpers._to_duckdb; the ops_db fixtur
   * drop ``PARTITIONED BY (...)`` (Delta physical layout, no duckdb equivalent)
   * drop ``TBLPROPERTIES (...)`` (delta.appendOnly is a Delta table property)
   * map ``STRING`` -> ``VARCHAR`` (TIMESTAMP / INT / BIGINT / DOUBLE / BOOLEAN exist in both)
-  * ``current_timestamp()`` -> ``current_timestamp`` (duckdb takes it without parentheses)
+  * ``current_timestamp()`` -> ``(now() AT TIME ZONE 'UTC')`` and ``current_timezone()`` -> ``'UTC'``: the tables
+    keep their times without a zone, as UTC wall time (the tests at the end of this file use tables with a zone)
   * the ops schema is single-level (``nightshift_ops``) because duckdb has no ``default`` catalog;
     live Spark uses ``default.nightshift_ops``.
 Everything else (INSERT ... SELECT ... WHERE NOT EXISTS, UPDATE, MERGE INTO, INTERVAL n HOURS,
@@ -16,9 +17,10 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
+import duckdb
 import pytest
 
 from nightshift import ledger as L
@@ -466,3 +468,120 @@ def test_deploy_ops_schema_prints_the_ddl_for_the_ledger_ns_ops_names(monkeypatc
     assert mod.main(["--ops", "other.ops"]) == 0
     out = capsys.readouterr().out
     assert "other.ops.approvals" in out and "lake.night_ops" not in out
+
+
+# ----------------------------------------------------------------------------- one approval, several session time zones
+def _zoned(sql: str) -> str:
+    """The ledger's Spark SQL for a duckdb that keeps time the way Spark does. Spark's TIMESTAMP is an instant, and a
+    timestamp literal is read in the session's time zone: that is duckdb's TIMESTAMPTZ with ``SET TimeZone``. So the
+    tables get TIMESTAMPTZ columns here, and ``current_timestamp()`` and ``current_timezone()`` stay what they are in
+    Spark (the helpers' translation, for the other tests, turns them into UTC wall time for their zone-less columns)."""
+    marked = sql.replace("current_timestamp()", "\x01").replace("current_timezone()", "\x02")
+    out = _to_duckdb(marked).replace("\x01", "now()").replace("\x02", "current_timezone()")
+    if out.lstrip().upper().startswith("CREATE TABLE"):
+        out = re.sub(r"\bTIMESTAMP\b", "TIMESTAMPTZ", out)
+    return out
+
+
+@pytest.fixture
+def zoned_db():
+    """The ops schema as Spark keeps it, in a session whose time zone the test sets. Two of Spark's functions are
+    given here with what they do in Spark (a literal without a zone is read in the session's zone)."""
+    con = duckdb.connect()
+    con.execute("SET TimeZone = 'UTC'")
+    con.execute("CREATE MACRO current_timezone() AS current_setting('TimeZone')")
+    con.execute("CREATE MACRO unix_timestamp(ts) AS epoch(CAST(ts AS TIMESTAMPTZ))")
+    for stmt in L.ddl_statements("nightshift_ops"):
+        con.execute(_zoned(stmt))
+    yield "nightshift_ops", con
+    con.close()
+
+
+def _open(ops, con, tag, seconds_left, status="pending"):
+    """An approval opened on the live ledger from a UTC session, with ``seconds_left`` to go (or that long past)."""
+    con.execute("SET TimeZone = 'UTC'")
+    at = datetime.now(timezone.utc)
+    con.execute(_zoned(L.insert_approval(ops, {
+        "tick_id": "t1", "action_signature": tag, "decision_id": "d1", "note": "held", "status": "pending",
+        "action_json": {"kind": "cluster_update", "target": "c1", "params": {}},
+        "expires_at": at + timedelta(hours=1)}, now=at, at_execution=True)))
+    aid = L._sha16("t1", tag)
+    shift = f"+ INTERVAL {seconds_left - 3600} SECONDS" if seconds_left >= 3600 else f"- INTERVAL {3600 - seconds_left} SECONDS"
+    con.execute(f"UPDATE {ops}.approvals SET expires_at = expires_at {shift} WHERE approval_id = '{aid}'")
+    if status != "pending":
+        con.execute(f"UPDATE {ops}.approvals SET status = '{status}', approved_by = 'reviewer' WHERE approval_id = '{aid}'")
+    return aid
+
+
+def _status(ops, con, aid):
+    return con.execute(f"SELECT status FROM {ops}.approvals WHERE approval_id = '{aid}'").fetchone()[0]
+
+
+@pytest.mark.parametrize("zone", ["UTC", "Asia/Tokyo", "America/Los_Angeles"])
+def test_an_expired_approval_is_expired_in_every_session_time_zone(zoned_db, zone):
+    """The deadline is written from a UTC session and is one minute in the past. A notebook or a drainer whose session
+    is in another time zone must find it just as expired: not decided, not listed, not claimed, and swept."""
+    ops, con = zoned_db
+    pending = _open(ops, con, "pending", -60)
+    approved = _open(ops, con, "approved", -60, status="approved")
+    con.execute(f"SET TimeZone = '{zone}'")
+    at = datetime.now(timezone.utc)
+
+    con.execute(_zoned(L.approve_sql(ops, pending, "reviewer", now=at, at_execution=True)))
+    listed = con.execute(_zoned(L.approved_unexecuted_sql(ops, at, at_execution=True))).fetchall()
+    con.execute(_zoned(L.claim_approval_sql(ops, approved, "c1", at, at_execution=True)))
+    assert (_status(ops, con, pending), listed, _status(ops, con, approved)) == ("pending", [], "approved")
+    (_id, _st, _by, _at, _note, _exp, still_live, _mine, shown_in), = con.execute(
+        _zoned(L.approval_decision_sql(ops, pending, "reviewer", at, at, at_execution=True))).fetchall()
+    assert still_live is False and shown_in == zone
+
+    con.execute(_zoned(L.expire_approvals_sql(ops, at, at_execution=True)))
+    assert (_status(ops, con, pending), _status(ops, con, approved)) == ("expired", "expired")
+
+
+@pytest.mark.parametrize("zone", ["UTC", "Asia/Tokyo", "America/Los_Angeles"])
+def test_an_approval_with_time_left_has_it_in_every_session_time_zone(zoned_db, zone):
+    ops, con = zoned_db
+    pending = _open(ops, con, "pending", 3600)
+    approved = _open(ops, con, "approved", 3600, status="approved")
+    con.execute(f"SET TimeZone = '{zone}'")
+    at = datetime.now(timezone.utc)
+
+    con.execute(_zoned(L.expire_approvals_sql(ops, at, at_execution=True)))
+    listed = [r[0] for r in con.execute(_zoned(L.approved_unexecuted_sql(ops, at, at_execution=True))).fetchall()]
+    con.execute(_zoned(L.approve_sql(ops, pending, "reviewer", now=at, at_execution=True)))
+    con.execute(_zoned(L.claim_approval_sql(ops, approved, "c1", at, at_execution=True)))
+
+    assert listed == [approved] and (_status(ops, con, pending), _status(ops, con, approved)) == ("approved", "executing")
+    # the caller's time is still what the decision is known by, in the session that made it
+    (row,) = con.execute(_zoned(L.approval_decision_sql(ops, pending, "reviewer", at, at, at_execution=True))).fetchall()
+    assert row[6] is True and row[7] is True
+
+
+@pytest.mark.parametrize("zone", ["UTC", "Asia/Tokyo", "America/Los_Angeles"])
+
+
+def test_a_draft_behind_a_pending_approval_is_redrafted_only_once_the_approval_ran_out_in_every_session_time_zone(zoned_db, zone):
+    """Whether a statement is drafted again turns on whether its pending approval is past its expires_at. That is the
+    ledger's clock against the instant the approval was given, in whatever zone the session that asks is."""
+    from datetime import timezone
+
+    ops, con = zoned_db
+    at = datetime.now(timezone.utc)
+    approvals = {"five hours left": _open(ops, con, "left", 5 * 3600), "ran out a minute ago": _open(ops, con, "out", -60)}
+    for i, (name, aid) in enumerate(approvals.items()):
+        sha = str(i) * 64
+        con.execute(_zoned(L.insert_replay_verdict(ops, {
+            "tick_id": "t1", "table_name": "t", "statement_sha256": sha, "candidate": "c", "verdict": "silent_wrong",
+            "passes_snapshot": True, "passes_run_twice": True, "hazards_json": {}, "diffs_json": {}, "diff_rows": 5,
+            "statements_run": 10, "elapsed_s": 1.0}, now=at - timedelta(minutes=5))))
+        con.execute(_zoned(L.insert_repair_draft(ops, {
+            "tick_id": "t1", "table_name": "t", "statement_sha256": sha, "model": "m", "attempt": 0, "prompt_sha256": "p" * 64,
+            "draft_sql": "MERGE ...", "draft_sha256": "d" * 64, "validation": "accepted", "verdict": "replay_safe",
+            "diff_rows": 0, "approval_id": aid, "provenance": "test"}, now=at - timedelta(minutes=5))))
+    con.execute(f"SET TimeZone = '{zone}'")
+
+    safe = [con.execute(_zoned(L.drafts_today_sql(ops, str(i) * 64, at, at_execution=True))).fetchone()[1] for i in range(2)]
+    needing = {r[0] for r in con.execute(_zoned(L.statements_needing_draft_sql(ops, 24, at, at_execution=True))).fetchall()}
+
+    assert safe == [1, 0] and needing == {"1" * 64}

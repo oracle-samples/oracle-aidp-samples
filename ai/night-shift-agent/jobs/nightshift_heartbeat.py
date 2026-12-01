@@ -331,7 +331,7 @@ if not ALREADY:
 
 
     def _draft_counts(statement_sha):
-        today = rows(ledger.drafts_today_sql(OPS, statement_sha, utcnow(), runner=JOB_NAME))
+        today = rows(ledger.drafts_today_sql(OPS, statement_sha, utcnow(), runner=JOB_NAME, at_execution=True))
         return (int(today[0][0] or 0), int(today[0][1] or 0), int(today[0][2] or 0)) if today else (0, 0, 0)
 
 

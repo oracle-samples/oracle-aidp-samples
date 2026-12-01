@@ -228,9 +228,10 @@ def _to_duckdb(sql: str) -> str:
     sql = re.sub(r"\nPARTITIONED BY \([^)]*\)", "", sql)
     sql = re.sub(r"\nTBLPROPERTIES \([^)]*\)", "", sql)
     sql = re.sub(r"\bSTRING\b", "VARCHAR", sql)
-    # the time a statement runs, as UTC wall time (ledger.UTC_AT_EXECUTION)
-    sql = sql.replace("to_utc_timestamp(current_timestamp(), current_timezone())", "(now() AT TIME ZONE 'UTC')")
-    sql = sql.replace("current_timestamp()", "current_timestamp")
+    # the time a statement runs (ledger.LEDGER_NOW). These tables keep their times without a zone, as UTC wall time,
+    # so the instant is given as that; test_ledger.py has the tables with a zone and sessions in several zones
+    sql = sql.replace("current_timestamp()", "(now() AT TIME ZONE 'UTC')")
+    sql = sql.replace("current_timezone()", "'UTC'")
     sql = sql.replace("get_json_object(", "json_extract_string(")
     # Spark string escapes (\\ and \') -> duckdb standard strings (literal backslash, doubled quote)
     return sql.replace("\\\\", "\x00").replace("\\'", "''").replace("\x00", "\\")

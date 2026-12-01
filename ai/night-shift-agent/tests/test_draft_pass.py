@@ -167,6 +167,19 @@ def test_select_draft_work_grades_unseen_and_drafts_silent_wrong():
     assert A.select_draft_work(store, OPS, [], NOW) == ([], ["draft pass: no watched statements"])
 
 
+@pytest.mark.parametrize("live", [True, False])
+def test_the_draft_pass_reads_a_pending_approvals_expiry_off_the_ledgers_clock_on_the_live_ledger(live):
+    """An approval's expires_at is written with the ledger's clock, so whether it still covers its statement is read
+    off that clock; a stand-in for the ledger lives in the time the tick is told."""
+    store = DraftStore(graded=[SHA["a"]], needing=[SHA["a"]])
+    store.simulated_time = not live
+
+    A.select_draft_work(store, OPS, [W1], NOW)
+
+    (needing,) = [q for q in store.sql if "v.verdict = 'silent_wrong'" in q]
+    assert (f"a.expires_at > {L.LEDGER_NOW})" in needing) is live
+
+
 # ---------------------------------------------------------------- the kernel cell and its output
 def test_heartbeat_kernel_code_bundles_sources_sets_knobs_and_execs_from_a_private_dir():
     sources = {"nightshift_heartbeat.py": "print('hb')", "pkg/nightshift/__init__.py": "", "pkg/nightshift/ledger.py": "X = 1"}

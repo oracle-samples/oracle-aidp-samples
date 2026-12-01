@@ -33,6 +33,8 @@ class _Spark:
     row; by default the UPDATE matched, and the row is as this cell decided it. The cell on the real table is further
     down (``_LedgerSpark``)."""
 
+    zone = "UTC"        # the session's time zone, as the cell's read finds it
+
     def __init__(self, who, kind="statement_repair", after=None):
         self.who, self.kind, self.after, self.sql_seen = who, kind, after, []
 
@@ -45,11 +47,12 @@ class _Spark:
                 if q.startswith("SELECT current_user()"):
                     return [(outer.who,)]
                 if q.startswith("SELECT status, approved_by, CAST(expires_at AS STRING)"):
-                    # the one read after the write: status, approved_by, expires_at, still live, this cell's decision
+                    # the one read after the write: status, approved_by, expires_at, still live, this cell's decision,
+                    # the session's time zone
                     if outer.after:
-                        return [(*outer.after, "2026-12-01 12:00:00.000000", True, False)]
+                        return [(*outer.after, "2026-12-01 12:00:00.000000", True, False, outer.zone)]
                     update = next(s for s in outer.sql_seen if s.startswith("UPDATE"))
-                    return [(re.search(r"SET status = '(\w+)'", update).group(1), outer.who, "2026-12-01 12:00:00.000000", True, True)]
+                    return [(re.search(r"SET status = '(\w+)'", update).group(1), outer.who, "2026-12-01 12:00:00.000000", True, True, outer.zone)]
                 return [("pending", outer.kind, "c1", True)]
 
             def show(self, *a, **k):
@@ -72,7 +75,7 @@ def test_decide_cell_escapes_the_approver_and_the_note_the_way_the_ledger_does(w
         assert L.lit(f"approved by {who}: workbench; {note}") in update
     # the expiry is held to the ledger's own clock when it runs the statement; the decision is known by approved_at
     assert update.rstrip().endswith("WHERE approval_id = '0123456789abcdef' AND status = 'pending' AND (expires_at IS NULL OR "
-                                    f"expires_at > {L.UTC_AT_EXECUTION})")
+                                    f"expires_at > {L.LEDGER_NOW})")
     assert re.search(r"approved_at = TIMESTAMP '[0-9: .-]{26}'", update)
 
 
@@ -426,6 +429,16 @@ def test_the_decide_cell_does_not_promise_execution_for_an_approval_that_expired
     said = capsys.readouterr().out
     assert _row(ops, con) == ("approved", "priya")
     assert "expired" in said and "no tick will execute it" in said and "re-checks it through the gate" not in said
+
+
+def test_the_decide_cell_names_the_time_zone_its_expiry_is_shown_in(capsys):
+    """A timestamp is shown in the zone of the session that reads it; the cell says which, and does not call it UTC."""
+    decide, spark = _decide()
+    spark.zone = "Asia/Tokyo"
+
+    exec(compile(decide, "decide_cell", "exec"), {"spark": spark})
+
+    assert "It expires at 2026-12-01 12:00:00 Asia/Tokyo: a tick has to run before then." in capsys.readouterr().out
 
 
 def test_the_decide_cell_says_until_when_an_approval_can_be_executed(ops_db, capsys):

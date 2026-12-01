@@ -1644,6 +1644,23 @@ def test_a_decision_is_identified_by_the_callers_time_and_judged_by_the_ledgers(
     offline = L.approve_sql("o.s", "ap1", "reviewer", now=at)
 
     stamp = L.lit(at)
-    assert f"approved_at = {stamp}" in live and f"expires_at > {L.UTC_AT_EXECUTION})" in live
+    assert f"approved_at = {stamp}" in live and f"expires_at > {L.LEDGER_NOW})" in live
     assert f"approved_at = {stamp}" in offline and f"expires_at > {stamp})" in offline
-    assert L.UTC_AT_EXECUTION in L.reject_sql("o.s", "ap1", "reviewer", now=at, at_execution=True)
+    assert L.LEDGER_NOW in L.reject_sql("o.s", "ap1", "reviewer", now=at, at_execution=True)
+
+
+def test_the_approve_script_names_the_time_zone_its_expiry_is_shown_in(capsys):
+    """A timestamp is shown in the zone of the session that reads it; the script says which, and does not call it UTC."""
+    class Elsewhere(_ScriptStore):
+        def run_sql(self, sql, timeout=300):
+            rows = super().run_sql(sql, timeout)
+            if sql.startswith("SELECT approval_id, status, approved_by, approved_at"):
+                return [(*rows[0][:5], "2026-12-02 20:47:09.123456", *rows[0][6:8], "Asia/Tokyo")]
+            return rows
+
+    store = Elsewhere()
+    aid = _pending_row(store)
+
+    assert _approve_script().main(["approve", aid, "--by", "reviewer"], io=store) == 0
+    out = capsys.readouterr().out
+    assert "it expires at 2026-12-02 20:47:09 Asia/Tokyo" in out and "UTC" not in out.split("it expires at")[1]

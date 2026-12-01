@@ -107,8 +107,9 @@ def main(argv: list[str] | None = None, io: Any | None = None) -> int:
         if not rows:
             print(f"no approval with id {args.approval_id}")
             return 1
-        _id, status, by, at, note, expires, still_live, mine = (list(rows[0]) + [None] * 8)[:8]
-        expires = str(expires)[:19] if expires else None
+        _id, status, by, at, note, expires, still_live, mine, zone = (list(rows[0]) + [None] * 9)[:9]
+        # the time is shown in the session's time zone, which is named with it
+        expires = f"{str(expires)[:19]} {zone or 'UTC'}" if expires else None
         print(json.dumps({"approval_id": _id, "status": status, "approved_by": by, "approved_at": str(at), "note": note},
                          indent=1, default=str))
         if not mine:
@@ -124,11 +125,11 @@ def main(argv: list[str] | None = None, io: Any | None = None) -> int:
                 print(f"approved: recorded; a tick has already picked the approval up (status={status})")
             elif status == "expired" or not still_live:
                 # ran out as it was written; a tick's sweep may already have turned the row expired
-                print(f"approved: recorded, but the approval expired at {expires} UTC before a tick could run: "
+                print(f"approved: recorded, but the approval expired at {expires} before a tick could run: "
                       "no tick will execute it")
             else:
                 print("approved: the next actuator tick executes it through the gate (python scripts/run_tick.py)"
-                      + (f"; it expires at {expires} UTC" if expires else ""))
+                      + (f"; it expires at {expires}" if expires else ""))
         return 0
     finally:
         close = getattr(io, "close", None)

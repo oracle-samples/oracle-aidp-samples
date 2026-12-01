@@ -370,18 +370,23 @@ def update_draft_status_sql(ops: str, draft_id: str, status: str, approval_id: s
     return f"UPDATE {ops}.repair_drafts SET {', '.join(sets)} WHERE draft_id = {lit(draft_id)}{guard}"
 
 
-def drafts_today_sql(ops: str, statement_sha256: str, now: datetime | None = None, runner: str | None = None) -> str:
+def drafts_today_sql(ops: str, statement_sha256: str, now: datetime | None = None, runner: str | None = None,
+                     at_execution: bool = False) -> str:
     """Three counts for a statement: n = model replies in the trailing 24 h (a reply the parser rejected counts, a
     call that failed before any reply and a claim row do not), safe = replay_safe drafts that still carry a live
     approval (pending and unexpired, approved, or executed), failed_recent = calls that failed inside the last hour
     by this runner when `runner` is given (the runner backs off instead of hammering a model service that fails for
-    it; another runner's failures neither back it off nor eat the cap it needs). A replay_safe draft the gate denied, a person rejected, or that lapsed does not suppress redrafting."""
+    it; another runner's failures neither back it off nor eat the cap it needs). A replay_safe draft the gate denied, a person rejected, or that lapsed does not suppress redrafting.
+
+    ``at_execution`` (the live ledger): whether a pending approval has lapsed is read off the ledger's clock, which
+    is what its expires_at was written with (``insert_approval``), not off ``now``."""
     end = _now(now)
+    expiry_clock = LEDGER_NOW if at_execution else lit(end)
     return (
         f"SELECT SUM(CASE WHEN d.validation <> 'claim' AND d.validation NOT LIKE 'rejected: ai_generate failed%'" + NL +
         f"                AND d.created_at >= {lit(end)} - INTERVAL 24 HOURS THEN 1 ELSE 0 END) AS n,\n"
         "       SUM(CASE WHEN d.verdict = 'replay_safe' AND a.status IN ('pending', 'approved', 'executing', 'executed')\n"
-        f"                 AND (a.status <> 'pending' OR a.expires_at IS NULL OR a.expires_at > {lit(end)})\n"
+        f"                 AND (a.status <> 'pending' OR a.expires_at IS NULL OR a.expires_at > {expiry_clock})\n"
         "                THEN 1 ELSE 0 END) AS safe,\n"
         f"       SUM(CASE WHEN d.validation LIKE 'rejected: ai_generate failed%' AND d.created_at >= {lit(end)} - INTERVAL 60 MINUTES\n"
         + (f"                 AND d.provenance = {lit(runner)}\n" if runner else "")
@@ -454,11 +459,15 @@ def graded_statements_sql(ops: str, hours: int = 24, now: datetime | None = None
     )
 
 
-def statements_needing_draft_sql(ops: str, hours: int = 24, now: datetime | None = None, cap: int = 3) -> str:
+def statements_needing_draft_sql(ops: str, hours: int = 24, now: datetime | None = None, cap: int = 3,
+                                 at_execution: bool = False) -> str:
     """Statement hashes whose latest verdict in the window is silent_wrong, that have no replay_safe draft with a live
     approval (pending and unexpired, approved, or executed), and fewer than `cap` drafts in the trailing 24 h. The
-    actuator's drafting pass hands these to the heartbeat, which applies the same checks again before any model call."""
+    actuator's drafting pass hands these to the heartbeat, which applies the same checks again before any model call.
+    ``at_execution`` (the live ledger): a pending approval's expiry is read off the ledger's clock, as in
+    ``drafts_today_sql``."""
     end = _now(now)
+    expiry_clock = LEDGER_NOW if at_execution else lit(end)
     latest = latest_replay_verdicts_sql(ops, hours, now)
     return (
         f"SELECT v.statement_sha256 FROM (" + NL + latest + NL + ") v" + NL +
@@ -466,7 +475,7 @@ def statements_needing_draft_sql(ops: str, hours: int = 24, now: datetime | None
         f"AND NOT EXISTS (SELECT 1 FROM {ops}.repair_drafts d LEFT JOIN {ops}.approvals a ON a.approval_id = d.approval_id" + NL +
         "                WHERE d.statement_sha256 = v.statement_sha256" + NL +
         "                AND ((d.verdict = 'replay_safe' AND a.status IN ('pending', 'approved', 'executing', 'executed')" + NL +
-        f"                      AND (a.status <> 'pending' OR a.expires_at IS NULL OR a.expires_at > {lit(end)}))" + NL +
+        f"                      AND (a.status <> 'pending' OR a.expires_at IS NULL OR a.expires_at > {expiry_clock}))" + NL +
         f"                     OR (d.validation = 'claim' AND d.status = 'drafting' AND d.updated_at >= {lit(end)} - INTERVAL {CLAIM_LEASE_MINUTES} MINUTES)))" + NL +
         f"AND (SELECT COUNT(*) FROM {ops}.repair_drafts d2 WHERE d2.statement_sha256 = v.statement_sha256" + NL +
         "     AND d2.validation <> 'claim' AND d2.validation NOT LIKE 'rejected: ai_generate failed%'" + NL +
@@ -529,8 +538,8 @@ def insert_approval(ops: str, approval: Mapping[str, Any], now: datetime | None 
         window = a.get("expires_at")
         if isinstance(window, datetime):
             seconds = int((_naive_utc(window) - _naive_utc(_now(now))).total_seconds())
-            a["expires_at"] = SqlExpr(f"{UTC_AT_EXECUTION} + INTERVAL {seconds} SECONDS")
-        a["requested_at"] = a["created_at"] = SqlExpr(UTC_AT_EXECUTION)
+            a["expires_at"] = SqlExpr(f"{LEDGER_NOW} + INTERVAL {seconds} SECONDS")
+        a["requested_at"] = a["created_at"] = SqlExpr(LEDGER_NOW)
     row = _with_defaults(a, {
         "approval_id": _sha16(a.get("tick_id"), a.get("action_signature")),
         "status": "pending", "requested_at": _now(now), "created_at": _now(now),
@@ -572,7 +581,7 @@ def _decide_approval_sql(ops: str, approval_id: str, status: str, approved_by: s
     return (
         f"UPDATE {ops}.approvals SET {', '.join(sets)}\n"
         f"WHERE approval_id = {lit(approval_id)} AND status = 'pending' "
-        f"AND (expires_at IS NULL OR expires_at > {UTC_AT_EXECUTION if at_execution else lit(_now(now))})"
+        f"AND (expires_at IS NULL OR expires_at > {LEDGER_NOW if at_execution else lit(_now(now))})"
     )
 
 
@@ -585,10 +594,11 @@ def approval_decision_sql(ops: str, approval_id: str, approved_by: str, decided_
     Columns: approval_id, status, approved_by, approved_at, note, expires_at (as text, NULL when the row never
     expires), still_live (not past expires_at as of ``now``, or, with ``at_execution``, as of the time the ledger runs
     the read), mine (the row carries this decision: who made it and when, whatever its status has become since; a tick
-    can pick an approved row up before the read)."""
+    can pick an approved row up before the read), zone (the session's time zone, which is the zone the expires_at
+    text is written in: a timestamp is shown in the zone of the session that reads it)."""
     return (f"SELECT approval_id, status, approved_by, approved_at, note, CAST(expires_at AS STRING), "
-            f"(expires_at IS NULL OR expires_at > {UTC_AT_EXECUTION if at_execution else lit(now)}), "
-            f"COALESCE(approved_by = {lit(approved_by)} AND approved_at = {lit(decided_at)}, FALSE) "
+            f"(expires_at IS NULL OR expires_at > {LEDGER_NOW if at_execution else lit(now)}), "
+            f"COALESCE(approved_by = {lit(approved_by)} AND approved_at = {lit(decided_at)}, FALSE), current_timezone() "
             f"FROM {ops}.approvals WHERE approval_id = {lit(approval_id)}")
 
 
@@ -619,14 +629,18 @@ def approved_unexecuted_sql(ops: str, now: datetime | None = None, at_execution:
     Columns: APPROVED_APPROVAL_COLUMNS."""
     return (
         f"SELECT {', '.join(APPROVED_APPROVAL_COLUMNS)} FROM {ops}.approvals\n"
-        f"WHERE status = 'approved' AND (expires_at IS NULL OR expires_at > {UTC_AT_EXECUTION if at_execution else lit(_now(now))})\n"
+        f"WHERE status = 'approved' AND (expires_at IS NULL OR expires_at > {LEDGER_NOW if at_execution else lit(_now(now))})\n"
         f"ORDER BY approved_at"
     )
 
 
-# The time it is when a statement runs, in the ledger's convention (UTC wall time as a plain timestamp): what a
-# literal built by the caller cannot be, since the statement runs some time after it was built.
-UTC_AT_EXECUTION = "to_utc_timestamp(current_timestamp(), current_timezone())"
+# The time it is when the ledger runs a statement: what a literal built by the caller cannot be, since the statement
+# runs some time after it was built. It is an instant, the same one in every session: a session's time zone changes
+# how a timestamp is shown and how a literal is read, not which instant ``current_timestamp()`` is. So what is written
+# with it in one session is judged right against it in any other. (Shifting it to UTC wall time with
+# ``to_utc_timestamp(..., current_timezone())`` moves the value by the session's offset: a deadline written from a
+# UTC session was then still open, hours after it had passed, for a session in a zone ahead of UTC.)
+LEDGER_NOW = "current_timestamp()"
 
 
 def ledger_is_live(store: Any) -> bool:
@@ -659,7 +673,7 @@ def claim_approval_sql(ops: str, approval_id: str, claim: str, now: datetime | N
     return (
         f"UPDATE {ops}.approvals SET status = 'executing', note = {_note_append_expr(suffix)}\n"
         f"WHERE approval_id = {lit(approval_id)} AND status = 'approved' "
-        f"AND (expires_at IS NULL OR expires_at > {UTC_AT_EXECUTION if at_execution else lit(ts)})"
+        f"AND (expires_at IS NULL OR expires_at > {LEDGER_NOW if at_execution else lit(ts)})"
     )
 
 
@@ -764,7 +778,7 @@ def expire_approvals_sql(ops: str, now: datetime | None = None, at_execution: bo
     Past as of ``now``, or, with ``at_execution`` (the live ledger, ``ledger_is_live``), as of the time the ledger
     runs the statement: a run told another time (``run_tick.py --now``) must not expire, on the real ledger, an
     approval that still has time left."""
-    end = UTC_AT_EXECUTION if at_execution else lit(_now(now))
+    end = LEDGER_NOW if at_execution else lit(_now(now))
     return (
         f"UPDATE {ops}.approvals SET status = 'expired'\n"
         f"WHERE expires_at IS NOT NULL AND ((status IN ('pending', 'approved') AND expires_at <= {end})\n"
