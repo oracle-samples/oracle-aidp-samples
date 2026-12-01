@@ -517,6 +517,42 @@ def test_runs_that_started_together_are_told_apart_the_same_way_by_the_ingest_an
     assert _row(con, ops)[0][:2] == (2, greater)
 
 
+def test_an_incident_recovered_without_its_error_text_gets_it_from_a_later_ingest(ops_db):
+    """An ingest writes run-1's wake event (out of memory) and dies. The next one lists run-1 with another message and
+    recovers the incident, without a sample. A third lists run-1 with the out-of-memory message again: the incident
+    is counted right, and still incomplete, so the ingest does not skip it."""
+    ops, con = ops_db
+    mod = _load_script()
+    other = "org.apache.spark.sql.AnalysisException: [TABLE_OR_VIEW_NOT_FOUND] The table or view `x` cannot be found"
+    run = _failed_run("run-1", NOW - timedelta(hours=1))
+    con.execute(mod.plan_ingest([run], ops, NOW)[0][0])
+    described = f"SELECT occurrences, last_run_key, label, sample_error, confidence FROM {ops}.incidents"
+
+    _ingest(mod, ops, con, [_failed_run("run-1", NOW - timedelta(hours=1), message=other)], now=NOW + timedelta(hours=1))
+    assert con.execute(described).fetchall() == [(1, "run-1", "OUT_OF_MEMORY", None, None)]
+
+    written = _ingest(mod, ops, con, [run], now=NOW + timedelta(hours=2))
+
+    (count, name, label, sample, confidence), = con.execute(described).fetchall()
+    assert len(written) == 1 and (count, name, label, sample) == (1, "run-1", "OUT_OF_MEMORY", OOM) and confidence is not None
+    assert _ingest(mod, ops, con, [run], now=NOW + timedelta(hours=3)) == []          # complete now: nothing to write
+
+
+def test_a_known_run_with_the_incidents_own_message_is_the_one_whose_text_fills_it(ops_db):
+    """Two known runs of one incident are listed, the newer one with another message. The incident has no sample.
+    The run that carries the incident's own message is the one the statement is written for."""
+    ops, con = ops_db
+    mod = _load_script()
+    other = "org.apache.spark.sql.AnalysisException: [TABLE_OR_VIEW_NOT_FOUND] The table or view `x` cannot be found"
+    runs = [_failed_run("run-1", NOW - timedelta(hours=2)), _failed_run("run-2", NOW - timedelta(hours=1))]
+    _ingest(mod, ops, con, runs)
+    con.execute(f"UPDATE {ops}.incidents SET sample_error = NULL, confidence = NULL")
+
+    _ingest(mod, ops, con, [runs[0], _failed_run("run-2", NOW - timedelta(hours=1), message=other)], now=NOW + timedelta(hours=1))
+
+    assert con.execute(f"SELECT occurrences, sample_error FROM {ops}.incidents").fetchall() == [(2, OOM)]
+
+
 def test_print_only_planning_reads_no_ledger_and_lists_every_run_as_new():
     mod = _load_script()
     failures = [_failed_run(f"run-{n}", NOW - timedelta(hours=n)) for n in (1, 2)]

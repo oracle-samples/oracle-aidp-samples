@@ -59,7 +59,8 @@ def plan_ingest(failures: list[dict], ops: str, now: dt.datetime, already_ingest
       by start time (of runs that started together, or whose start is not known, the one with the greater event id:
       the same order a recovery from the events uses);
     * with no new run: nothing when the ledger has the incident with nothing to put right (``settled``); else one
-      statement. When the incident has an event it never saw (an earlier run of the script died between a run's event
+      statement, written for a run that carries the incident's own message when there is one (the newest such run),
+      since that message is what fills an incident recovered without its sample. When the incident has an event it never saw (an earlier run of the script died between a run's event
       and its incident) the statement recovers that sighting, from the event; when only the count is wrong it is put
       right and nothing else changes.
 
@@ -95,7 +96,8 @@ def plan_ingest(failures: list[dict], ops: str, now: dt.datetime, already_ingest
             "first_seen": now, "last_seen": now, "status": "open", "occurrences": 1,
         }.items() if k in inc_cols}
         group = seen.setdefault(incident["incident_key"], {"events": [], "new": None, "known": None})
-        kind, started = ("new" if is_new else "known"), _started_ms(r)
+        # order of the runs of one incident: among known runs, one whose message is the incident's own comes first
+        kind, started = ("new" if is_new else "known"), (sample is not None and not is_new, _started_ms(r))
         if group[kind] is None or (started, event_id) >= (group[kind][0], group[kind][2]):
             group[kind] = (started, incident, event_id)
         if not is_new:

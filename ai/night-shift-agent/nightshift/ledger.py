@@ -878,8 +878,9 @@ def upsert_incident(ops: str, incident: Mapping[str, Any], now: datetime | None 
 
 
 def incidents_settled_sql(ops: str) -> str:
-    """The incidents with nothing to put right: ``occurrences`` is the number of their wake events and none of those
-    events is later than the last sighting. For a caller that writes a statement for a known run
+    """The incidents with nothing to put right: ``occurrences`` is the number of their wake events, none of those
+    events is later than the last sighting, and the row has its sample (one recovered from a wake event alone has
+    none until a run brings the error text). For a caller that writes a statement for a known run
     (``upsert_incident(run_is_new=False)``) only where one is needed. A join on plain columns, not a correlated
     subquery, so it does not depend on how the cluster is set to rewrite those. Columns: incident_key."""
     return (f"SELECT i.incident_key FROM {ops}.incidents i\n"
@@ -888,7 +889,8 @@ def incidents_settled_sql(ops: str) -> str:
             f"           FROM {ops}.wake_events w\n"
             f"           GROUP BY w.pipeline, get_json_object(w.payload, '$.fingerprint_key')) e\n"
             f"  ON e.pipeline = i.pipeline AND e.fingerprint_key = i.fingerprint_key\n"
-            f"WHERE i.occurrences = COALESCE(e.runs, 0) AND (e.newest IS NULL OR e.newest <= i.last_seen)")
+            f"WHERE i.occurrences = COALESCE(e.runs, 0) AND (e.newest IS NULL OR e.newest <= i.last_seen)\n"
+            f"  AND i.sample_error IS NOT NULL")
 
 
 RETRY_PAUSES_S: tuple[float, ...] = (0.5, 1.5, 3.0)   # waits before the second, third and fourth try of a statement
