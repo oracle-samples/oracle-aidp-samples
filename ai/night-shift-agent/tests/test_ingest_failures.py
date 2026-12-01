@@ -352,6 +352,50 @@ def test_a_sighting_is_recovered_from_an_ingest_event_by_the_other_script(ops_db
     assert _row(con, ops) == [(2, "run-B", "open", (NOW + timedelta(hours=1)).replace(tzinfo=None))]
 
 
+def test_a_known_run_listed_with_another_message_is_made_good_under_the_error_it_was_recorded_with(ops_db):
+    """An ingest wrote run-1's wake event (out of memory) and died. The next listing gives run-1 another message. The
+    run is in the ledger under the first error: that incident is the one to make good."""
+    ops, con = ops_db
+    mod = _load_script()
+    other = "org.apache.spark.sql.AnalysisException: [TABLE_OR_VIEW_NOT_FOUND] The table or view `x` cannot be found"
+    statements, _, _ = mod.plan_ingest([_failed_run("run-1", NOW - timedelta(hours=1))], ops, NOW)
+    con.execute(statements[0])
+
+    _ingest(mod, ops, con, [_failed_run("run-1", NOW - timedelta(hours=1), message=other)], now=NOW + timedelta(hours=1))
+
+    described = f"SELECT occurrences, last_run_key, label, sample_error, confidence FROM {ops}.incidents"
+    assert con.execute(described).fetchall() == [(1, "run-1", "OUT_OF_MEMORY", None, None)]
+
+
+def test_a_run_record_incident_wrote_the_event_of_is_made_good_by_the_ingest_under_that_error(ops_db):
+    ops, con = ops_db
+    mod = _load_script()
+    spec = importlib.util.spec_from_file_location("ns_record_incident", ROOT / "scripts" / "record_incident.py")
+    rec = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rec)
+    other = "org.apache.spark.sql.AnalysisException: [TABLE_OR_VIEW_NOT_FOUND] The table or view `x` cannot be found"
+    con.execute(rec.plan_record("orders_silver", "run-1", OOM, ops, NOW)[2][0])        # its event; the call died
+
+    written = _ingest(mod, ops, con, [_failed_run("run-1", NOW - timedelta(hours=1), message=other)], now=NOW + timedelta(hours=1))
+
+    assert len(written) == 1
+    assert con.execute(f"SELECT occurrences, last_run_key, label FROM {ops}.incidents").fetchall() == [(1, "run-1", "OUT_OF_MEMORY")]
+
+
+def test_the_summary_says_when_a_listed_run_is_in_the_ledger_under_another_error():
+    mod = _load_script()
+    other = "org.apache.spark.sql.AnalysisException: [TABLE_OR_VIEW_NOT_FOUND] The table or view `x` cannot be found"
+    first = mod.plan_ingest([_failed_run("run-1", NOW - timedelta(hours=1))], "default.nightshift_ops", NOW)
+    event_id = mod.ledger._sha16("failure", "orders_silver", "run-1")
+    known = {event_id: {"fingerprint_key": "the-oom-fingerprint", "label": "OUT_OF_MEMORY"}}
+    assert first[1][0].get("recorded_as") is None
+
+    _, summary, labels = mod.plan_ingest([_failed_run("run-1", NOW - timedelta(hours=1), message=other)], "default.nightshift_ops", NOW, known)
+
+    assert summary[0]["recorded_as"] == "OUT_OF_MEMORY" and summary[0]["label"] != "OUT_OF_MEMORY"
+    assert dict(labels) == {summary[0]["label"]: 1}          # the label count is of what the listing says
+
+
 def _listed(key, started, field, as_text):
     value = started.isoformat().replace("+00:00", "Z") if as_text else int(started.timestamp() * 1000)
     return {"key": key, "jobName": "orders_silver", field: value, "state": {"status": "FAILED", "stateMessage": OOM}}

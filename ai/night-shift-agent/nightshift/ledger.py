@@ -826,10 +826,13 @@ def upsert_incident(ops: str, incident: Mapping[str, Any], now: datetime | None 
     source_exprs = {"occurrences": f"CAST((SELECT COUNT(DISTINCT w.event_id) {events}) AS INT)",
                     "first_seen": f"COALESCE((SELECT MIN(w.created_at) {events}), {lit(row['first_seen'])})"}
     extra_source = {"run_is_counted": f"{this_run} IS NOT NULL", "newest_event_at": newest}
+    # what a row recovered under another error text could not be given, filled by a later call that has the text
+    fill = {"sample_error": "COALESCE(t.sample_error, s.sample_error)", "confidence": "COALESCE(t.confidence, s.confidence)"}
     count_fixes = [("s.occurrences > t.occurrences",
-                    {"occurrences": "s.occurrences", "status": "COALESCE(s.status, t.status)", "updated_at": "s.updated_at"}),
+                    {"occurrences": "s.occurrences", "status": "COALESCE(s.status, t.status)", **fill, "updated_at": "s.updated_at"}),
                    ("s.occurrences > 0 AND s.occurrences < t.occurrences",
-                    {"occurrences": "s.occurrences", "updated_at": "s.updated_at"})]
+                    {"occurrences": "s.occurrences", **fill, "updated_at": "s.updated_at"}),
+                   ("t.sample_error IS NULL AND s.sample_error IS NOT NULL", {**fill, "updated_at": "s.updated_at"})]
     if run_is_new:
         update_set["occurrences"] = "s.occurrences"
         # this run's sighting, unless an event later than its own is already counted: then that one is the last
@@ -843,7 +846,7 @@ def upsert_incident(ops: str, incident: Mapping[str, Any], now: datetime | None 
         source_exprs["last_run_key"] = f"COALESCE({run_of_newest}, {caller_run})"
         source_exprs["last_seen"] = f"COALESCE({newest}, {caller_seen})"
         update_set = {"occurrences": "s.occurrences", "last_seen": "s.last_seen", "last_run_key": "s.last_run_key",
-                      "status": "COALESCE(s.status, t.status)", "updated_at": "s.updated_at"}
+                      "status": "COALESCE(s.status, t.status)", **fill, "updated_at": "s.updated_at"}
         matched_when = "s.newest_event_at IS NOT NULL AND (t.last_seen IS NULL OR s.newest_event_at > t.last_seen)"
     return _merge(ops, "incidents", row, "incident_key", update_set, source_exprs, extra_source, matched_when,
                   count_fixes, "s.run_is_counted")

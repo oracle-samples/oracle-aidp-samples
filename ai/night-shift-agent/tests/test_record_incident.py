@@ -435,3 +435,51 @@ def test_an_incident_with_no_last_sighting_takes_it_from_its_events(ops_db):
     _record(mod, ops, con, "orders_silver", "run-A", now=NOW + timedelta(hours=1))
 
     assert _incident(con, ops) == [(1, "run-A", "open", _at(NOW))]
+
+
+# ----------------------------------------------------------------------------- a retry with another error text
+def test_a_run_whose_call_died_is_recovered_under_the_error_it_was_first_recorded_with(ops_db):
+    """The first call wrote the run's wake event (for the out-of-memory error) and died before the incident. The retry
+    is given another error text. The run is in the ledger under the first error, and that is the incident to make
+    good: a retry must not leave a wake event with no incident at all."""
+    ops, con = ops_db
+    mod = _load_script()
+    _run_sql(con)(_new_run(mod, ops, "orders_silver", "drift-1")[0])
+    notes: list[str] = []
+
+    again = mod.record_run(_run_sql(con), "orders_silver", "drift-1", OTHER_ERROR, ops, NOW + timedelta(hours=1), notes)
+
+    described = "SELECT occurrences, last_run_key, status, label, sample_error, confidence FROM {ops}.incidents".format(ops=ops)
+    assert again is False and con.execute(described).fetchall() == [(1, "drift-1", "open", "OUT_OF_MEMORY", None, None)]
+    assert _events(con, ops) == 1 and any("OUT_OF_MEMORY" in n and "is not recorded" in n for n in notes)
+
+    # the error text the incident is for arrives with a later call: it fills what the recovery could not
+    mod.record_run(_run_sql(con), "orders_silver", "drift-1", OOM, ops, NOW + timedelta(hours=2))
+    (count, run, status, label, sample, confidence), = con.execute(described).fetchall()
+    assert (count, run, status, label, sample) == (1, "drift-1", "open", "OUT_OF_MEMORY", OOM) and confidence is not None
+
+
+def test_a_run_the_ingest_recorded_is_made_good_by_this_script_under_the_error_it_was_recorded_with(ops_db):
+    """The other script wrote the run's wake event and died. This script is called for the run with another text."""
+    ops, con = ops_db
+    mod = _load_script()
+    spec = importlib.util.spec_from_file_location("ns_ingest_failures", ROOT / "scripts" / "ingest_failures.py")
+    ing = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ing)
+    run = {"key": "run-1", "jobName": "orders_silver", "startTime": 1763640000000, "state": {"status": "FAILED", "stateMessage": OOM}}
+    _run_sql(con)(ing.plan_ingest([run], ops, NOW)[0][0])
+
+    assert mod.record_run(_run_sql(con), "orders_silver", "run-1", OTHER_ERROR, ops, NOW + timedelta(hours=1)) is False
+
+    assert con.execute(f"SELECT occurrences, last_run_key, label FROM {ops}.incidents").fetchall() == [(1, "run-1", "OUT_OF_MEMORY")]
+
+
+def test_a_known_run_given_the_same_error_again_says_nothing_about_another_error(ops_db):
+    ops, con = ops_db
+    mod = _load_script()
+    _record(mod, ops, con, "orders_silver", "drift-1")
+    notes: list[str] = []
+
+    mod.record_run(_run_sql(con), "orders_silver", "drift-1", OOM, ops, NOW + timedelta(hours=1), notes)
+
+    assert notes == []

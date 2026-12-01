@@ -27,10 +27,18 @@ from nightshift.config import Env  # noqa: E402
 SOURCE = "list_job_runs"   # wake_events.source of the events this script writes
 
 
-def ingested_event_ids(run_sql: Callable[[str], list], ops: str) -> set[str]:
-    """Event ids of the failed runs already in the ledger, whichever script recorded them (record_incident.py gives
-    the same run the same event id)."""
-    return {str(r[0]) for r in run_sql(f"SELECT event_id FROM {ops}.wake_events WHERE reason LIKE 'job_failed:%'")}
+def ingested_event_ids(run_sql: Callable[[str], list], ops: str) -> dict[str, dict]:
+    """The failed runs already in the ledger, whichever script recorded them (record_incident.py gives the same run
+    the same event id): event id -> the event's payload, which holds the fingerprint and label the run was recorded
+    under."""
+    known: dict[str, dict] = {}
+    for r in run_sql(f"SELECT event_id, payload FROM {ops}.wake_events WHERE reason LIKE 'job_failed:%'"):
+        try:
+            payload = json.loads(r[1] or "{}")
+        except (TypeError, ValueError):
+            payload = {}
+        known[str(r[0])] = payload if isinstance(payload, dict) else {}
+    return known
 
 
 def incidents_settled(run_sql: Callable[[str], list], ops: str) -> set[str]:
@@ -53,10 +61,15 @@ def plan_ingest(failures: list[dict], ops: str, now: dt.datetime, already_ingest
     * with no new run: nothing when the ledger has the incident with nothing to put right (``settled``); else one
       statement. When the incident has an event it never saw (an earlier run of the script died between a run's event
       and its incident) the statement recovers that sighting, from the event; when only the count is wrong it is put
-      right and nothing else changes."""
+      right and nothing else changes.
+
+    ``already_ingested`` maps the event ids in the ledger to their payloads (a plain collection of ids works too). A
+    known run belongs to the incident of the error it was recorded with, whatever message the listing gives it now:
+    the fingerprint and label in its event are used."""
     inc_cols = {c for c, _ in ledger.COLUMNS["incidents"]}
     ev_cols = {c for c, _ in ledger.COLUMNS["wake_events"]}
     counted = set(already_ingested)
+    recorded = already_ingested if isinstance(already_ingested, dict) else {}
     labels: Counter = Counter()
     seen: dict[str, dict] = {}          # incident key -> its new events, and the newest new / newest known run
     summary: list[dict] = []
@@ -68,11 +81,17 @@ def plan_ingest(failures: list[dict], ops: str, now: dt.datetime, already_ingest
         event_id = ledger._sha16("failure", job, run_key)
         is_new = event_id not in counted
         labels[label] += 1
-        summary.append({"job": job, "run": run_key[:8], "label": label, "conf": conf, "new": is_new,
-                        "msg": msg[:160].replace("\n", " ")})
+        row = {"job": job, "run": run_key[:8], "label": label, "conf": conf, "new": is_new, "msg": msg[:160].replace("\n", " ")}
+        summary.append(row)
+        sample: str | None = msg[:2000]
+        stored = (recorded.get(event_id) or {}).get("fingerprint_key") if not is_new else None
+        if stored and stored != key:
+            # in the ledger under another error: that incident is the run's, and this message is not its sample
+            label, conf, key, sample = str(recorded[event_id].get("label") or label), None, str(stored), None
+            row["recorded_as"] = label
         incident = {k: v for k, v in {
             "incident_key": ledger.incident_key(key, job), "fingerprint_key": key, "pipeline": job,
-            "label": label, "confidence": conf, "sample_error": msg[:2000], "last_run_key": run_key,
+            "label": label, "confidence": conf, "sample_error": sample, "last_run_key": run_key,
             "first_seen": now, "last_seen": now, "status": "open", "occurrences": 1,
         }.items() if k in inc_cols}
         group = seen.setdefault(incident["incident_key"], {"events": [], "new": None, "known": None})
