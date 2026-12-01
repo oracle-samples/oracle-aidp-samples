@@ -849,9 +849,19 @@ def upsert_incident(ops: str, incident: Mapping[str, Any], now: datetime | None 
     caller found the run's event missing and wrote it, or found it there.
 
     A new run (``run_is_new``) whose event is one of the incident's is a new sighting: the row is rewritten for it
-    (count, last sighting, sample, status). The last sighting it leaves is never earlier than an event the row has
-    counted: when another call's event carries a later time (that call read its clock later and landed first), the
-    row keeps that event's run and time.
+    (count, last sighting, sample, status). The last sighting it leaves is the time of the newest event the ledger
+    holds for the incident, not the caller's clock: this run's own event, or, when another call's event carries a
+    later time (that call read its clock later and landed first), that event, with its run.
+
+    That holds only for a run the incident does not have yet. Two callers can both find a run's event missing, and
+    each then writes the statement of a new run; the ledger keeps one event. Whichever statement lands second is for
+    a run the incident already has, possibly long after, and after a person resolved the incident: it must not
+    reopen it or move its last sighting. So the statement asks the row what it has: the run is new to the incident
+    when its event is later than the last sighting, or the count is not the number of events: short of them (a run
+    whose event carries a time no later than the last sighting, which another call's later event set), or above
+    them (a row from an earlier version, or changed by hand: it cannot say which runs it has, and the first new run
+    puts the count right). Otherwise the row is left to the checks below, which change nothing for a run that is
+    counted.
 
     A run already in the ledger is not a new sighting. Its statement looks at the incident instead, first match:
 
@@ -907,7 +917,7 @@ def upsert_incident(ops: str, incident: Mapping[str, Any], now: datetime | None 
     caller_run, caller_seen = lit(row.get("last_run_key")), lit(row["last_seen"])
     source_exprs = {"occurrences": f"CAST((SELECT COUNT(DISTINCT w.event_id) {events}) AS INT)",
                     "first_seen": f"COALESCE((SELECT MIN(w.created_at) {events}), {lit(row['first_seen'])})"}
-    extra_source = {"run_is_counted": f"{this_run} IS NOT NULL", "newest_event_at": newest}
+    extra_source = {"run_is_counted": f"{this_run} IS NOT NULL", "run_event_at": this_run, "newest_event_at": newest}
     # what a row recovered under another error text could not be given, filled by a later call that has the text
     fill = {"sample_error": "COALESCE(t.sample_error, s.sample_error)", "confidence": "COALESCE(t.confidence, s.confidence)"}
     count_fixes = [("s.occurrences > t.occurrences",
@@ -920,8 +930,10 @@ def upsert_incident(ops: str, incident: Mapping[str, Any], now: datetime | None 
         # this run's sighting, unless an event later than its own is already counted: then that one is the last
         source_exprs["last_run_key"] = (f"CASE WHEN COALESCE({this_run} >= {newest}, TRUE) THEN {caller_run} "
                                         f"ELSE COALESCE({run_of_newest}, {caller_run}) END")
-        source_exprs["last_seen"] = f"GREATEST({caller_seen}, COALESCE({newest}, {caller_seen}))"
-        matched_when = "s.run_is_counted"
+        # the time of the newest event the ledger holds, never the caller's clock: a caller that lost the race to
+        # write the run's event has a later clock than the event that was kept
+        source_exprs["last_seen"] = f"COALESCE({newest}, {caller_seen})"
+        matched_when = "s.run_is_counted AND (s.run_event_at > t.last_seen OR s.occurrences <> t.occurrences)"
     else:
         # the row a recovered sighting gives: the run and the time of the newest event; the sample and the label stay
         # the incident's, which has one fingerprint

@@ -483,3 +483,81 @@ def test_a_known_run_given_the_same_error_again_says_nothing_about_another_error
     mod.record_run(_run_sql(con), "orders_silver", "drift-1", OOM, ops, NOW + timedelta(hours=1), notes)
 
     assert notes == []
+
+
+# ----------------------------------------------------------------------------- two reports of one run that overlap
+@pytest.mark.parametrize("event_written_by", ["the first report", "the second report"])
+def test_two_overlapping_reports_of_one_run_do_not_reopen_an_incident_resolved_in_between(ops_db, event_written_by):
+    """Two callers both find the run's event missing and each prepares the statements of a new run. The ledger keeps
+    one event. The incident is resolved after the first caller's statement; the second caller's, which arrives later,
+    is for a run the incident already has: it neither reopens it nor moves its last sighting."""
+    ops, con = ops_db
+    mod, run = _load_script(), _run_sql(con)
+    first = _new_run(mod, ops, "orders_silver", "drift-1", now=NOW)
+    second = _new_run(mod, ops, "orders_silver", "drift-1", now=NOW + timedelta(minutes=5))
+    events = [first[0], second[0]] if event_written_by == "the first report" else [second[0], first[0]]
+    seen = NOW if event_written_by == "the first report" else NOW + timedelta(minutes=5)
+
+    for statement in (*events, first[1]):
+        run(statement)
+    # the last sighting is the time of the event the ledger kept, whichever caller wrote it
+    assert _events(con, ops) == 1 and _incident(con, ops) == [(1, "drift-1", "open", _at(seen))]
+    con.execute(f"UPDATE {ops}.incidents SET status = 'resolved'")
+    run(second[1])
+
+    assert _incident(con, ops) == [(1, "drift-1", "resolved", _at(seen))]
+
+
+def test_a_report_that_arrives_late_for_a_run_the_incident_has_changes_nothing_after_a_later_run(ops_db):
+    ops, con = ops_db
+    mod, run = _load_script(), _run_sql(con)
+    late = _new_run(mod, ops, "orders_silver", "drift-1", now=NOW + timedelta(minutes=5))
+    _record(mod, ops, con, "orders_silver", "drift-1", now=NOW)
+    _record(mod, ops, con, "orders_silver", "drift-2", now=NOW + timedelta(minutes=2))
+    con.execute(f"UPDATE {ops}.incidents SET status = 'resolved'")
+
+    for statement in late:
+        run(statement)
+
+    assert _incident(con, ops) == [(2, "drift-2", "resolved", _at(NOW + timedelta(minutes=2)))]
+
+
+def test_a_report_whose_event_another_caller_wrote_dates_the_sighting_by_that_event(ops_db):
+    """The first caller wrote the run's event and died. The second, which also found the event missing, writes the
+    incident five minutes later: the sighting is the event the ledger kept, so it carries that event's time."""
+    ops, con = ops_db
+    mod, run = _load_script(), _run_sql(con)
+    first = _new_run(mod, ops, "orders_silver", "drift-1", now=NOW)
+    second = _new_run(mod, ops, "orders_silver", "drift-1", now=NOW + timedelta(minutes=5))
+
+    for statement in (first[0], *second):
+        run(statement)
+
+    assert _events(con, ops) == 1 and _incident(con, ops) == [(1, "drift-1", "open", _at(NOW))]
+
+
+def test_a_second_run_recorded_with_the_same_time_as_the_first_is_a_sighting_of_its_own(ops_db):
+    """Its event is no later than the incident's last sighting, but the incident does not have it: the count is one
+    short. That makes it a sighting, so the incident names it and is open again."""
+    ops, con = ops_db
+    mod = _load_script()
+    _record(mod, ops, con, "orders_silver", "drift-1")
+    con.execute(f"UPDATE {ops}.incidents SET status = 'resolved'")
+
+    _record(mod, ops, con, "orders_silver", "drift-2")
+
+    assert _incident(con, ops) == [(2, "drift-2", "open", _at(NOW))]
+
+
+def test_a_new_run_is_a_sighting_also_when_the_count_is_too_high_and_its_clock_is_behind(ops_db):
+    """The row's count is above its events (written by an earlier version, or by hand) and the incident is resolved.
+    A new run's event carries a time before the last sighting. The row cannot tell that run from one it has, except
+    that its count is not the number of events: that is enough for a run new to the ledger to count as a sighting."""
+    ops, con = ops_db
+    mod = _load_script()
+    _record(mod, ops, con, "orders_silver", "drift-1")
+    con.execute(f"UPDATE {ops}.incidents SET occurrences = 5, status = 'resolved'")
+
+    _record(mod, ops, con, "orders_silver", "drift-2", now=NOW - timedelta(minutes=1))
+
+    assert _incident(con, ops) == [(2, "drift-1", "open", _at(NOW))]
