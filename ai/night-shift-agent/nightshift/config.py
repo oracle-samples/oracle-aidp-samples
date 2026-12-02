@@ -36,7 +36,7 @@ def _env(name: str, default: str = "") -> str:
 
 
 DEFAULT_OPS = "default.nightshift_ops"
-_OPS_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?$")
+_OPS_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?")   # matched whole (fullmatch): `$` would let a trailing newline through
 
 
 @dataclass(frozen=True)
@@ -53,7 +53,7 @@ class Env:
     probe_notebook: str = _env("NS_NOTEBOOK", "Shared/nightshift/_nightshift_runner.ipynb")
 
     def __post_init__(self) -> None:
-        if not _OPS_RE.match(self.ops):
+        if not _OPS_RE.fullmatch(self.ops):
             raise ValueError(f"NS_OPS must be <catalog>.<schema> (plain identifiers), got {self.ops!r}")
 
     @property
@@ -63,6 +63,12 @@ class Env:
     @property
     def ops_schema(self) -> str:
         return self.ops.rsplit(".", 1)[-1]
+
+    @property
+    def ops_qualified(self) -> str:
+        """The ledger as `<catalog>.<schema>`, also when NS_OPS names the schema alone (the catalog is then `default`).
+        What has to recognise the ledger's own tables compares against this name, not against NS_OPS as it was written."""
+        return f"{self.catalog}.{self.ops_schema}"
 
     def require_live(self) -> None:
         """Raise a clear error before any live call when the instance identifiers are missing."""

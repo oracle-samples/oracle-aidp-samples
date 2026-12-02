@@ -80,6 +80,8 @@ class FakeIO:
 class FakeStore:
     """Records every SQL string; answers the actuator's reads from scripted data."""
 
+    simulated_time = True       # a stand-in for the ledger: it lives in the time the test gives the tick
+
     def __init__(self, budget_rows: list | None = None, budget_error: Exception | None = None,
                  wake_rows: list | None = None, replayed: bool = False, fail_on: str | None = None) -> None:
         self.budget_rows = budget_rows if budget_rows is not None else [ROW_NORMAL]
@@ -94,7 +96,8 @@ class FakeStore:
         if self.fail_on and self.fail_on in sql:
             raise RuntimeError(f"write failed: {self.fail_on}")
         if f"FROM {OPS}.ticks WHERE tick_id" in sql:
-            return [("seen",)] if self.replayed else []
+            # the row under this run's own key (the first id the statement names), mode not recorded
+            return [(re.search(r"'([0-9a-f]{64})'", sql).group(1), None)] if self.replayed else []
         if "used_ocpu_hours" in sql:
             if self.budget_error:
                 raise self.budget_error
@@ -103,6 +106,10 @@ class FakeStore:
             return list(self.wake_rows)
         if "COUNT(*) AS n" in sql:
             return [(0,)]
+        if sql.startswith(f"SELECT status FROM {OPS}.actions WHERE action_id"):
+            # the read-back of a deferred stop's outcome row: this scripted ledger took the row the tick just wrote
+            written = next(s for s in reversed(self.sql[:-1]) if s.startswith(f"INSERT INTO {OPS}.actions"))
+            return [(re.search(r"'(applied|failed|unconfirmed)'", written).group(1),)]
         return []
 
     def idx(self, needle: str) -> int:
@@ -221,7 +228,11 @@ def _to_duckdb(sql: str) -> str:
     sql = re.sub(r"\nPARTITIONED BY \([^)]*\)", "", sql)
     sql = re.sub(r"\nTBLPROPERTIES \([^)]*\)", "", sql)
     sql = re.sub(r"\bSTRING\b", "VARCHAR", sql)
-    sql = sql.replace("current_timestamp()", "current_timestamp")
+    # the time a statement runs (ledger.LEDGER_NOW). These tables keep their times without a zone, as UTC wall time,
+    # so the instant is given as that; test_ledger.py has the tables with a zone and sessions in several zones
+    sql = sql.replace("current_timestamp()", "(now() AT TIME ZONE 'UTC')")
+    sql = sql.replace("current_timezone()", "'UTC'")
+    sql = sql.replace("get_json_object(", "json_extract_string(")
     # Spark string escapes (\\ and \') -> duckdb standard strings (literal backslash, doubled quote)
     return sql.replace("\\\\", "\x00").replace("\\'", "''").replace("\x00", "\\")
 
@@ -238,6 +249,8 @@ class DuckStore:
     """The actuator's store over real ledger tables in duckdb: every decision, approval, action and tick row the tick
     writes is really there, and every read (pending, approved, the approval binding, the claim, the rate count) is the
     real statement. Only the budget read is scripted, like the other fakes. ``sql`` keeps the statements that ran."""
+
+    simulated_time = True       # a stand-in for the ledger: it lives in the time the test gives the tick
 
     def __init__(self, budget_row=ROW_LOW) -> None:
         import duckdb

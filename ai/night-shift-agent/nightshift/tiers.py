@@ -1,6 +1,8 @@
 """Budget -> tier ladder with two-tick hysteresis and two-tick grace before paused.
 
-Pure functions only: no I/O, no clock reads. ``compute_tier`` returns the kv updates it wants persisted.
+Pure functions only: no I/O, no clock reads. ``compute_tier`` returns the kv updates it wants persisted;
+``stateless_tier`` is the ladder for a caller with nowhere to persist them (the scheduled job);
+``release_resume_lock`` applies an approval that arrives after a check was counted.
 """
 from __future__ import annotations
 
@@ -63,6 +65,22 @@ def raw_tier(
     return "normal"
 
 
+def stateless_tier(
+    remaining_pct: float | None,
+    projected_overrun_pct: float | None,
+    budget_source: str,
+    thresholds: dict[str, Any] = DEFAULT_THRESHOLDS,
+) -> str:
+    """One compute-budget reading as a tier, for a caller that keeps no state between ticks (the scheduled job).
+
+    It is ``raw_tier`` with one difference: a spent budget is ``critical``, never ``paused``. ``paused`` carries the
+    resume lock, and only a caller that keeps the state ``compute_tier`` needs can honour the grace period on the way
+    in and release the lock on the way out. There is no hysteresis either: the tier is what this reading says.
+    """
+    tier = raw_tier(remaining_pct, projected_overrun_pct, budget_source, thresholds)
+    return "critical" if tier == "paused" else tier
+
+
 def compute_tier(
     ctx: TickContext,
     prev_tier: str | None,
@@ -75,7 +93,9 @@ def compute_tier(
       consecutive ticks of the same raw tier (``kv['pending_tier']`` / ``kv['pending_ticks']``).
     * Grace: ``paused`` additionally needs ``grace_ticks`` consecutive zero-remaining ticks
       (``kv['exhausted_since']`` / ``kv['exhausted_ticks']``); until then the tier is ``critical``.
-    * Resume lock: leaving ``paused`` requires ``kv['resume_approved']`` truthy; it is consumed on exit.
+    * Resume lock: leaving ``paused`` requires ``kv['resume_approved']`` truthy; it is consumed on exit. The
+      actuator sets it when a person runs ``scripts/run_tick.py --resume``. An approval is for the pause it was
+      given in: one found on a tick that did not start ``paused`` is dropped.
     * First tick (``prev_tier is None``) adopts the candidate directly (grace still applies).
 
     Returns ``(tier, kv_updates)``; the caller merges ``kv_updates`` into its kv store.
@@ -122,12 +142,31 @@ def compute_tier(
             updates[KV_RESUME_APPROVED] = False
         else:
             tier = "paused"
+    # An approval found on a tick that did not start paused is left from an earlier pause: dropped, so it cannot end
+    # a later one with nobody asked.
+    if prev_tier != "paused" and kv.get(KV_RESUME_APPROVED):
+        updates[KV_RESUME_APPROVED] = False
 
     if tier == candidate:
         pending_tier, pending_ticks = None, 0
     updates[KV_PENDING_TIER] = pending_tier
     updates[KV_PENDING_TICKS] = pending_ticks
     return tier, updates
+
+
+def release_resume_lock(kv: dict[str, Any], thresholds: dict[str, Any] = DEFAULT_THRESHOLDS) -> tuple[str | None, dict[str, Any]]:
+    """An approval that arrives after the check ``compute_tier`` counted, for a caller that counts no new reading (the
+    actuator counts one per half hour). The check left the tier the budget read and for how many checks in a row
+    (``kv['pending_tier']`` / ``kv['pending_ticks']``); when that was enough for a tier change and only the approval was
+    missing, the paused ladder leaves for that tier. No counter advances.
+
+    Returns ``(tier, kv_updates)``, the same tier and state ``compute_tier`` would have reached with the approval in
+    ``kv`` when it counted that check, or ``(None, {})`` when the ladder stays ``paused``.
+    """
+    pending, ticks = kv.get(KV_PENDING_TIER), int(kv.get(KV_PENDING_TICKS) or 0)
+    if not kv.get(KV_RESUME_APPROVED) or pending is None or ticks < int(thresholds["hysteresis_ticks"]):
+        return None, {}
+    return pending, {KV_RESUME_APPROVED: False, KV_PENDING_TIER: None, KV_PENDING_TICKS: 0}
 
 
 def policy_for(tier: str, pipeline_class: str, policy_rows: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -205,6 +244,6 @@ def default_policy_rows() -> list[dict[str, Any]]:
 
 
 __all__ = [
-    "DEFAULT_THRESHOLDS", "SEVERITY", "PIPELINE_CLASSES", "worse", "raw_tier", "compute_tier",
-    "policy_for", "default_policy_rows",
+    "DEFAULT_THRESHOLDS", "SEVERITY", "PIPELINE_CLASSES", "worse", "raw_tier", "stateless_tier", "compute_tier",
+    "release_resume_lock", "policy_for", "default_policy_rows",
 ]

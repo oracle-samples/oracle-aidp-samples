@@ -21,6 +21,12 @@ Expected client: a class importable as ``aidp_agent.AIDPClient``, constructed wi
   nb_save_notebook(path, nb_dict)                                        (scripts/stage_approvals_notebook.py)
   client._base._ws_path(workspace_id)                                   -> "workspaces/{ws}" path prefix
   client._base._request_checked(method, path, body=, params=)           -> generic signed request
+
+Errors. When the platform answers a request with an error status, the client is expected to raise an error that
+carries that status: as ``status_code`` or ``status`` on the error or on its ``response`` (what
+``requests``, ``urllib`` and the OCI SDK do), or written as a status in its text ("HTTP 409", "409 Client Error").
+The actuator records an action as ``failed`` only for a 4xx it can see that way; an error with no status (a timeout,
+a dropped connection) is recorded as ``unconfirmed``, since the request may have been carried out.
 """
 from __future__ import annotations
 

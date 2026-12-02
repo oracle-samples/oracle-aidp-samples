@@ -58,12 +58,14 @@ def format_pending(rows: list) -> str:
     return "\n".join(lines)
 
 
-def build_sql(args: argparse.Namespace, env: Env, now: dt.datetime) -> str:
+def build_sql(args: argparse.Namespace, env: Env, now: dt.datetime, live: bool = True) -> str:
+    """``live``: the statement is for the ledger itself, which holds the decision to its own clock when it runs the
+    UPDATE; ``now`` is then only what the decision is known by afterwards."""
     if args.cmd == "list":
         return ledger.pending_approvals_sql(env.ops)
     note = f"profile={env.config_profile}" + (f"; {args.note}" if args.note else "")
     fn = ledger.approve_sql if args.cmd == "approve" else ledger.reject_sql
-    return fn(env.ops, args.approval_id, args.by, note=note, now=now)
+    return fn(env.ops, args.approval_id, args.by, note=note, now=now, at_execution=live)
 
 
 def main(argv: list[str] | None = None, io: Any | None = None) -> int:
@@ -91,21 +93,43 @@ def main(argv: list[str] | None = None, io: Any | None = None) -> int:
         if args.cmd == "list":
             print(format_pending(io.run_sql(sql)))
             return 0
-        io.run_sql(sql)
-        rows = io.run_sql(f"SELECT approval_id, status, approved_by, approved_at, note FROM {env.ops}.approvals "
-                          f"WHERE approval_id = {ledger.lit(args.approval_id)}")
+        # the first statement opens the kernel session, which takes a while. The decision's clock is read after it:
+        # that clock is what the row's expires_at is held to, and what the read-back knows the decision by
+        io.run_sql("SELECT 1")
+        now = dt.datetime.now(dt.timezone.utc)
+        live = ledger.ledger_is_live(io)
+        io.run_sql(build_sql(args, env, now, live))
+        # one read of the row says what happened: whether this call decided it (who and when, not its status: a tick
+        # can pick an approved row up before the read), what it is now, and how long it has left. An approved row is
+        # executed by a tick, and only before its expires_at
+        rows = io.run_sql(ledger.approval_decision_sql(env.ops, args.approval_id, args.by, now, dt.datetime.now(dt.timezone.utc),
+                                                       at_execution=live))
         if not rows:
             print(f"no approval with id {args.approval_id}")
             return 1
-        row = rows[0]
-        status = row[1]
-        print(json.dumps({"approval_id": row[0], "status": status, "approved_by": row[2],
-                          "approved_at": str(row[3]), "note": row[4]}, indent=1, default=str))
-        if status != {"approve": "approved", "reject": "rejected"}[args.cmd]:
-            print(f"row was not pending (status={status}); nothing changed")
+        _id, status, by, at, note, expires, still_live, mine, zone = (list(rows[0]) + [None] * 9)[:9]
+        # the time is shown in the session's time zone, which is named with it
+        expires = f"{str(expires)[:19]} {zone or 'UTC'}" if expires else None
+        print(json.dumps({"approval_id": _id, "status": status, "approved_by": by, "approved_at": str(at), "note": note},
+                         indent=1, default=str))
+        if not mine:
+            if status == "pending" and not still_live:
+                print("row is still pending but past its expires_at (no tick executes it any more); nothing changed")
+            elif status == "pending":
+                print("row is still pending: this call's update did not match it; nothing changed")
+            else:
+                print(f"row was not pending (status={status}); nothing changed")
             return 1
         if args.cmd == "approve":
-            print("approved: the next actuator tick executes it through the gate (python scripts/run_tick.py)")
+            if status in ("executing", "executed", "failed"):
+                print(f"approved: recorded; a tick has already picked the approval up (status={status})")
+            elif status == "expired" or not still_live:
+                # ran out as it was written; a tick's sweep may already have turned the row expired
+                print(f"approved: recorded, but the approval expired at {expires} before a tick could run: "
+                      "no tick will execute it")
+            else:
+                print("approved: the next actuator tick executes it through the gate (python scripts/run_tick.py)"
+                      + (f"; it expires at {expires}" if expires else ""))
         return 0
     finally:
         close = getattr(io, "close", None)

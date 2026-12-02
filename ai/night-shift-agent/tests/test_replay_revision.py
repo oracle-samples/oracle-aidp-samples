@@ -1,6 +1,9 @@
 """The revision hazard: same key, later ordering value, one changed payload column (a correction)."""
 from __future__ import annotations
 
+from datetime import date, timedelta
+from decimal import Decimal
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -386,6 +389,40 @@ def test_a_column_the_check_cannot_change_is_reported_not_passed(events):
         R.make_hazard_batches(events, KEYS, TS, R.HazardConfig(revise_col="tags"))
     # narrowed to one column by choice: nothing is reported
     assert R.replay_verdict(R.merge_on_keys(KEYS, TS), events, KEYS, TS, R.HazardConfig(revise_col="v"))["verdict"] == "replay_safe"
+
+
+def test_an_array_column_that_is_null_in_the_corrected_rows_is_still_left_alone(events):
+    """What a column holds is read from the whole table, not from the rows a correction happens to pick. When those are
+    all NULL in an array column it is still an array column: passed through and reported by name, as the live plan does."""
+    picked = set(R.make_hazard_batches(events, KEYS, TS, R.HazardConfig())["revision"][-2]["k"])
+    events["tags"] = [None if k in picked else ["a", str(k)] for k in events["k"]]
+    corr = R.make_hazard_batches(events, KEYS, TS, R.HazardConfig())["revision"][-2]
+    assert set(corr["k"]) == picked and corr["tags"].isna().all()
+    assert R.unrevised_columns(events, KEYS, TS, R.HazardConfig()) == ["tags"]
+    with pytest.raises(TypeError):
+        R.make_hazard_batches(events, KEYS, TS, R.HazardConfig(revise_col="tags"))
+
+
+@pytest.mark.parametrize("values,change,for_null", [
+    ([True, False], lambda v: not v, True),
+    ([Decimal("1.50"), Decimal("2.25")], lambda v: v + 1, Decimal(1)),
+    ([date(2026, 11, 1), date(2026, 11, 2)], lambda v: v + timedelta(days=1), date(1970, 1, 2)),
+])
+def test_values_held_as_objects_are_changed_within_their_own_type(events, values, change, for_null):
+    """A nullable boolean column, and a DECIMAL or DATE column read from Spark, arrive as Python objects. The live plan
+    changes them as what they are (NOT x, x + 1, date_add); the local harness must not turn them into text."""
+    picked = list(R.make_hazard_batches(events, KEYS, TS, R.HazardConfig())["revision"][-2]["k"])
+    held = [values[k % 2] for k in events["k"]]
+    held[picked[0]] = None                                        # k is the row position: one corrected row is NULL
+    events["x"] = pd.Series(held, dtype=object)
+    corr = R.make_hazard_batches(events, KEYS, TS, R.HazardConfig())["revision"][-2].set_index("k")
+    assert list(corr["x"]) == [for_null if held[k] is None else change(held[k]) for k in corr.index]
+    assert all(type(v) is type(for_null) for v in corr["x"])
+    assert R.replay_verdict(R.merge_on_keys(KEYS, TS), events, KEYS, TS)["verdict"] == "replay_safe"
+    # every corrected row NULL: the type still comes from the whole column
+    events["x"] = pd.Series([None if k in picked else values[k % 2] for k in events["k"]], dtype=object)
+    corr = R.make_hazard_batches(events, KEYS, TS, R.HazardConfig())["revision"][-2]
+    assert list(corr["x"]) == [for_null] * len(picked) and all(type(v) is type(for_null) for v in corr["x"])
 
 
 def test_settle_verdict_lists_an_unrevised_column_only_for_the_revision_check():

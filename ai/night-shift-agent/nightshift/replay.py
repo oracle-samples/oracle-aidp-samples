@@ -42,7 +42,7 @@ import math
 from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -198,13 +198,42 @@ def _is_complex_series(s: pd.Series) -> bool:
     return s.dtype == object and any(isinstance(v, _COMPLEX_VALUES) for v in s.dropna())
 
 
-def _mutate_series(s: pd.Series) -> pd.Series | None:
+def _object_change(s: pd.Series) -> tuple[Callable[[Any], Any], Any] | None:
+    """For a column pandas holds as Python objects (a nullable boolean, a DECIMAL or a DATE read from Spark): how one
+    value of its type is changed and the fixed value a NULL becomes. Booleans are negated, numbers get +1, dates and
+    datetimes +1 day. None for text, for mixed values and for a column that is NULL throughout."""
+    if s.dtype != object:
+        return None
+    present = [v for v in s if not pd.isna(v)]
+    if not present:
+        return None
+    first = present[0]
+    if all(isinstance(v, (bool, np.bool_)) for v in present):
+        return (lambda v: not v), True
+    if all(isinstance(v, (int, float, Decimal, np.number)) and not isinstance(v, (bool, np.bool_)) for v in present):
+        return (lambda v: v + 1), type(first)(1)
+    if all(isinstance(v, datetime) for v in present):
+        return (lambda v: v + timedelta(days=1)), first.replace(year=1970, month=1, day=2, hour=0, minute=0, second=0, microsecond=0)
+    if all(isinstance(v, date) and not isinstance(v, datetime) for v in present):
+        return (lambda v: v + timedelta(days=1)), date(1970, 1, 2)
+    return None
+
+
+def _mutate_series(s: pd.Series, like: pd.Series | None = None) -> pd.Series | None:
     """A visibly different value of the same type, for every row: numbers +1, booleans flipped, datetimes +1 day,
     text gets a '_rev' suffix. A NULL becomes a fixed value of the type (1, True, 1970-01-02, 'ns_rev'), so a
     column that is NULL in the corrected rows still changes. None for a column of arrays, maps, structs or binary
-    values. Same rule as the live plan (spark_mutate_expr), so the local tests prove no more than the plan does."""
-    if _is_complex_series(s):
+    values. Same rule as the live plan (spark_mutate_expr), so the local tests prove no more than the plan does.
+
+    `like` is the whole column the rows of `s` were taken from. What an object column holds is read from it, the way
+    the live plan reads the column's type: the rows a correction picks can all be NULL there."""
+    whole = s if like is None else like
+    if _is_complex_series(whole):
         return None
+    typed = _object_change(whole)
+    if typed is not None:
+        change, for_null = typed
+        return s.map(lambda v: for_null if pd.isna(v) else change(v)).astype(object)
     if pd.api.types.is_bool_dtype(s):
         return (~s.astype("boolean")).fillna(True).astype(s.dtype)
     if pd.api.types.is_datetime64_any_dtype(s):
@@ -255,7 +284,7 @@ def make_revision_batch(df_ordered: pd.DataFrame, key_cols: list[str], ts_col: s
     else:
         cols = [c for c in df_ordered.columns if c not in key_cols and c != ts_col]
     for col in cols:
-        changed = _mutate_series(rev[col])
+        changed = _mutate_series(rev[col], like=df_ordered[col])
         if changed is None:
             if cfg.revise_col is not None:
                 raise TypeError(f"revise_col {col!r} holds arrays, maps, structs or binary values, which the harness cannot mutate")

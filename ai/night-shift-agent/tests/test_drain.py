@@ -217,3 +217,29 @@ def test_an_outcome_write_that_fails_after_the_claim_is_reported_not_raised():
     assert store.count(f"MERGE INTO {OPS}.runbooks") == 1
     row_writes = [s for s in store.sql if s.startswith(f"UPDATE {OPS}.approvals SET status") and "'ap-1'" in s]
     assert len(row_writes) == 1 and row_writes[0].startswith(f"UPDATE {OPS}.approvals SET status = 'executing'")
+
+
+@pytest.mark.parametrize("live", [True, False])
+def test_the_scheduled_drain_holds_its_claim_to_the_time_the_ledger_runs_it(live):
+    """The heartbeat captures its clock when it starts and reaches a claim later; the statement then still has to run.
+    On the ledger itself the claim's expiry test is the ledger's own clock at that moment, not the captured time. A
+    stand-in used offline lives in the time the drain is given."""
+    from nightshift import ledger as L
+
+    class Ledger(RepairStore):
+        simulated_time = not live
+
+    a = _repair()
+    store = Ledger([(DSHA, "replay_safe", 0.5)], budget_rows=[ROW_NORMAL], approved_rows=[_approved_row(a)])
+    engine, wd = _engine(store, [])
+
+    drain_approvals(store, OPS, _ctx(FakeIO()), engine, wd, "tick0000", T0)
+
+    claim = store.sql[store.idx("SET status = 'executing'")]
+    assert (f"expires_at > {L.LEDGER_NOW})" in claim) is live
+    assert ("expires_at > TIMESTAMP '" in claim) is (not live)
+    # the sweep of expired rows and the listing of approved ones are held to the same clock
+    sweep = store.sql[store.idx("SET status = 'expired'")]
+    listing = next(q for q in store.sql if q.startswith("SELECT") and "WHERE status = 'approved'" in q)
+    for statement in (sweep, listing):
+        assert (L.LEDGER_NOW in statement) is live and ("TIMESTAMP '" in statement) is (not live)

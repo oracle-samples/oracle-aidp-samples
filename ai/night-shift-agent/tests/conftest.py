@@ -32,3 +32,9 @@ def ops_db():
         con.execute(stmt)
     yield ops, con
     con.close()
+
+
+@pytest.fixture(autouse=True)
+def _no_pause_between_tries(monkeypatch):
+    """ledger.run_statements waits a little before it sends a refused statement again; the suite does not."""
+    monkeypatch.setattr(L, "RETRY_PAUSES_S", (0, 0, 0))

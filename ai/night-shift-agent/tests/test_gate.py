@@ -157,8 +157,16 @@ def test_default_rules_cover_report_table():
         ("sla disable at paused",
          Action("job_disable", "gold_kpis", {"sla_protected": True}), ctx("paused"), "deny", "protect.sla"),
         # protect.self
-        ("self steward job", Action("job_disable", "steward_tick", {}), ctx("paused"), "deny", "protect.self"),
-        ("self steward cluster", Action("cluster_stop", "steward-cluster", {}), ctx(), "deny", "protect.self"),
+        # the agent's own job, by the name the planner puts on a job action (the target is the job's key)
+        ("self own job", Action("job_disable", "job-key-4711", {"job_name": "nightshift_heartbeat"}), ctx("paused"), "deny", "protect.self"),
+        ("self own job, schedule", schedule(target="job-key-4711", job_name="NightShift_Heartbeat"), ctx(), "deny", "protect.self"),
+        ("self own job, name as key", Action("job_disable", "nightshift_heartbeat", {}), ctx("paused"), "deny", "protect.self"),
+        ("self another job", Action("job_disable", "job-1", {"job_name": "bronze_orders"}), ctx("paused"), "allow", None),
+        ("self job with no name", Action("job_disable", "job-1", {}), ctx("paused"), "allow", None),
+        ("self own job, padded name", Action("job_disable", "job-key-4711", {"job_name": " nightshift_heartbeat "}), ctx("paused"), "deny", "protect.self"),
+        ("self job with a name that is no text", Action("job_disable", "job-1", {"job_name": 7}), ctx("paused"), "allow", None),
+        # 'steward' is no name of anything: a target that starts with it is a target like any other
+        ("self steward is nothing", Action("cluster_stop", "steward-cluster"), ctx(active_runs={"steward-cluster": 0}), "allow", None),
         ("self ops table",
          Action("statement_repair", "job9", {"table": f"{Env().ops_schema}.ticks"}), ctx(), "deny", "protect.self"),
         ("self ops table qualified",
@@ -444,3 +452,69 @@ def test_the_self_protection_rule_follows_ns_ops_and_ignores_case(monkeypatch):
     for bad in ("a.b.c", "lake.night ops", "x; DROP", ""):
         with pytest.raises(ValueError, match="NS_OPS"):
             Env(ops=bad)
+
+
+@pytest.mark.parametrize("ops,other", [("main.ops", "main.ops_sales.orders"), ("main.ops", "ops_sales.orders"),
+                                       ("main.ops", "ops.sales.orders"),          # `ops` is a catalog here, not the ledger schema
+                                       ("default.nightshift", "default.nightshift_demo.orders_silver")])
+def test_the_self_protection_rule_compares_whole_names_not_the_start_of_the_text(monkeypatch, ops, other):
+    """A schema whose name only starts like the ledger's is not the ledger: a repair on a table there is judged by the
+    other rules. The ledger's own tables are still refused, written with or without the catalog."""
+    from nightshift import gate
+    monkeypatch.setenv("NS_OPS", ops)
+    eng = gate.PolicyEngine(gate.default_rules(), lambda d, a: None, decision_counter=lambda *a: 0)
+    assert eng.evaluate(Action("statement_repair", "job9", {"table": other}), ctx()).rule_id != "protect.self"
+    for own in (f"{ops}.approvals", f"{ops.split('.')[1]}.ticks", ops):
+        d = eng.evaluate(Action("statement_repair", "job9", {"table": own}), ctx())
+        assert (d.decision, d.rule_id) == ("deny", "protect.self"), own
+
+
+def test_a_ledger_named_without_a_catalog_is_guarded_under_the_default_catalog(monkeypatch):
+    """NS_OPS=night_ops is the schema night_ops in the `default` catalog (the same rule as NS_SBX). A watched table is
+    always written catalog.schema.table, so the rule has to know the ledger by that name too."""
+    from nightshift import gate
+    monkeypatch.setenv("NS_OPS", "night_ops")
+    assert (Env().catalog, Env().ops_schema, Env().ops_qualified) == ("default", "night_ops", "default.night_ops")
+    eng = gate.PolicyEngine(gate.default_rules(), lambda d, a: None, decision_counter=lambda *a: 0)
+    for own in ("default.night_ops.approvals", "DEFAULT.Night_Ops.ticks", "night_ops.ticks"):
+        d = eng.evaluate(Action("statement_repair", "job9", {"table": own}), ctx())
+        assert (d.decision, d.rule_id) == ("deny", "protect.self"), own
+    assert eng.evaluate(Action("statement_repair", "job9", {"table": "lake.night_ops.approvals"}), ctx()).rule_id != "protect.self"
+    monkeypatch.setenv("NS_OPS", "lake.night_ops")
+    assert Env().ops_qualified == "lake.night_ops"
+
+
+@pytest.mark.parametrize("bad", ["lake.night_ops\n", "night_ops\n", "lake.night_ops ", ".night_ops", "lake."])
+def test_the_ledger_name_is_matched_whole(bad):
+    """`$` also matches before a trailing newline, so a value read with one would pass and then be written into SQL."""
+    with pytest.raises(ValueError, match="NS_OPS"):
+        Env(ops=bad)
+
+
+def test_the_agents_own_job_is_also_the_one_ns_job_name_names(monkeypatch):
+    """The job is known by its name. NS_JOB_NAME adds the name the agent's job has where it is not the default; the
+    default name stays protected, since the variable is also used as a runner label."""
+    monkeypatch.setenv("NS_JOB_NAME", " gold_night_agent\n")
+    eng, _ = engine()
+    own = eng.evaluate(Action("job_disable", "job-9", {"job_name": "gold_night_agent"}), ctx("paused"))
+    assert (own.decision, own.rule_id) == ("deny", "protect.self") and "gold_night_agent" in own.reason
+    default = eng.evaluate(Action("job_disable", "job-8", {"job_name": "nightshift_heartbeat"}), ctx("paused"))
+    assert (default.decision, default.rule_id) == ("deny", "protect.self")
+    assert eng.evaluate(Action("job_disable", "job-1", {"job_name": "bronze_orders"}), ctx("paused")).rule_id != "protect.self"
+
+
+@pytest.mark.parametrize("value", ["", "   "])
+def test_an_empty_ns_job_name_protects_the_default_job_and_no_other(monkeypatch, value):
+    monkeypatch.setenv("NS_JOB_NAME", value)
+    eng, _ = engine()
+    assert eng.evaluate(Action("job_disable", "job-8", {"job_name": "nightshift_heartbeat"}), ctx("paused")).rule_id == "protect.self"
+    for nameless in (Action("job_disable", "job-1", {}), Action("job_disable", "job-1", {"job_name": ""}), Action("job_disable", "", {})):
+        assert eng.evaluate(nameless, ctx("paused")).rule_id != "protect.self"
+
+
+@pytest.mark.parametrize("target", [None, 7])
+def test_protect_self_does_not_fail_on_a_target_that_is_no_text(target):
+    eng, _ = engine()
+    for kind in ("job_disable", "cluster_stop"):
+        d = eng.evaluate(Action(kind, target, {}), ctx("paused", active_runs={target: 0}))
+        assert "CHECK_ERROR" not in (d.reason or "") and d.rule_id != "protect.self"
