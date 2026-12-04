@@ -17,6 +17,7 @@ class A2AppApplication:
         self.config, self.definition = config, config.definition
         self.app_id = config.values['agentKey']
         self.call = call or OciTransport(config)
+        self.read_call = call or OciTransport(config, read_timeout=20, timeout_retries=1)
         self.lock = threading.Lock()
         self.db = sqlite3.connect(private_file(config.state_directory / 'client.sqlite'), check_same_thread=False)
         self.db.execute('CREATE TABLE IF NOT EXISTS client_binding (id INTEGER PRIMARY KEY, value TEXT NOT NULL)')
@@ -43,6 +44,30 @@ class A2AppApplication:
         self.db.execute('INSERT OR REPLACE INTO a2app_contexts VALUES (?,?,?)',
             (self.app_id, self.config.revision, encoded(context)))
         self.db.commit()
+
+    def _wait_for_read_task(self, task, context):
+        task_id = task.get('id')
+        deadline = time.monotonic() + 180
+        delay = 0.2
+        while True:
+            if (task.get('kind') != 'task' or not isinstance(task_id, str) or not task_id
+                    or task.get('id') != task_id or task.get('contextId') != context['contextId']):
+                raise ValueError('A2A returned an unrelated application read task')
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ValueError('Native A2App read task timed out after 180 seconds')
+            if task.get('status', {}).get('state') not in {'submitted', 'working'}:
+                return task
+            time.sleep(min(delay, remaining))
+            if time.monotonic() >= deadline:
+                raise ValueError('Native A2App read task timed out after 180 seconds')
+            _, packet = self.read_call('POST', self.config.endpoint, {'jsonrpc': '2.0', 'id': str(uuid.uuid4()),
+                'method': 'tasks/get', 'params': {'id': task_id}},
+                headers={'x-aidp-a2a-interrupts': 'true'})
+            if packet.get('error'):
+                raise ValueError('Native A2App read task polling returned an A2A error')
+            task = packet.get('result', {})
+            delay = min(delay * 2, 1)
 
     def _task_value(self, task, request, context):
         if task.get('kind') != 'task' or task.get('contextId') != context['contextId']:
@@ -94,6 +119,7 @@ class A2AppApplication:
             context = self._context()
             semantic = {k: v for k, v in request.items() if k not in {'requestId', 'presentation', 'channel'}}
             key = request.get('idempotencyKey')
+            previous = None
             if key:
                 previous = self.db.execute('SELECT request,response FROM app_commands WHERE app=? AND revision=? AND id=?',
                     (self.app_id, revision, key)).fetchone()
@@ -101,9 +127,10 @@ class A2AppApplication:
                     if previous[0] != encoded(semantic):
                         return error_response(request, revision, ProtocolError('IDEMPOTENCY_CONFLICT',
                             'Idempotency key was used for different input'))
-                    return json.loads(previous[1]) | {'requestId': request['requestId'], 'replayed': True}
+                    if json.loads(previous[1])['status'] != 'accepted':
+                        return json.loads(previous[1]) | {'requestId': request['requestId'], 'replayed': True}
             if context.get('taskState') in {'submitted', 'working'} and context.get('taskId'):
-                _, polled = self.call('POST', self.config.endpoint, {'jsonrpc': '2.0', 'id': str(uuid.uuid4()),
+                _, polled = self.read_call('POST', self.config.endpoint, {'jsonrpc': '2.0', 'id': str(uuid.uuid4()),
                     'method': 'tasks/get', 'params': {'id': context['taskId']}},
                     headers={'x-aidp-a2a-interrupts': 'true'})
                 task = polled.get('result', {})
@@ -119,12 +146,17 @@ class A2AppApplication:
                     if terminal_key:
                         self.db.execute('UPDATE app_commands SET response=? WHERE app=? AND revision=? AND id=?',
                             (encoded(finished), self.app_id, revision, terminal_key))
-                    if finished['status'] == 'error':
+                    if finished['status'] == 'error' and not (previous and terminal_key == key):
                         context['actionError'] = finished['error']
                     elif context['taskState'] == 'failed':
                         context['transportWarning'] = finished['telemetry']['taskFinalizationWarning']
                     context.pop('pendingRequest', None)
-            mutation = action is not None and action['effect'] == 'process'
+            if previous:
+                self._save_context(context)
+                saved = self.db.execute('SELECT response FROM app_commands WHERE app=? AND revision=? AND id=?',
+                    (self.app_id, revision, key)).fetchone()
+                return json.loads(saved[0]) | {'requestId': request['requestId'], 'replayed': True}
+            mutation = action is not None and action['effect'] != 'read'
             if mutation and context.get('taskState') in {'submitted', 'working'}:
                 self._save_context(context)
                 return error_response(request, revision, ProtocolError('PROCESS_BUSY',
@@ -140,12 +172,15 @@ class A2AppApplication:
             message = {'messageId': str(uuid.uuid4()), 'role': 'user',
                 'contextId': context['contextId'], 'parts': [part],
                 'metadata': {'a2uiClientCapabilities': {'supportedCatalogIds': [self.definition['catalogId']]}}}
-            _, packet = self.call('POST', self.config.endpoint, {'jsonrpc': '2.0', 'id': str(uuid.uuid4()),
-                'method': 'message/send', 'params': {'configuration': {'blocking': not mutation}, 'message': message}},
+            call = self.call if mutation else self.read_call
+            _, packet = call('POST', self.config.endpoint, {'jsonrpc': '2.0', 'id': str(uuid.uuid4()),
+                'method': 'message/send', 'params': {'configuration': {'blocking': False}, 'message': message}},
                 headers={'x-aidp-a2a-interrupts': 'true', 'X-A2A-Extensions': A2UI_EXTENSION})
             if packet.get('error'):
                 raise ValueError('Native agent returned an A2A error')
             task = packet.get('result', {})
+            if not mutation:
+                task = self._wait_for_read_task(task, context)
             task_state = task.get('status', {}).get('state')
             value = self._task_value(task, request, context)
             if mutation:

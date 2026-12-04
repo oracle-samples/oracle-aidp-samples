@@ -125,8 +125,9 @@ class BuilderTest(unittest.TestCase):
         self.assertNotEqual(first['runtimeRevision'], second['runtimeRevision'])
         self.assertEqual((self.output / 'workspace/versions/build-001/contracts/overview.md').read_bytes(), previous)
         with zipfile.ZipFile(self.output / 'agent-source.zip') as archive:
-            self.assertIn('versions/build-002/main.py', archive.namelist())
-            self.assertFalse(any(p.count('versions/') > 1 for p in archive.namelist()))
+            self.assertIn('main.py', archive.namelist())
+            self.assertFalse(any(p.startswith('versions/') for p in archive.namelist()))
+        self.assertTrue((self.output / 'workspace/versions/build-002/main.py').is_file())
 
     def test_output_workspace_refuses_unmanaged_files_and_symlinks(self):
         builder.package(self.source, self.output)
@@ -150,6 +151,57 @@ class BuilderTest(unittest.TestCase):
         self.assertEqual((self.output / 'workspace/contracts/overview.md').read_bytes(), current)
         self.assertFalse((self.output / 'workspace/versions/build-002').exists())
 
+    def test_plan_uploads_history_outside_the_deployable_folder(self):
+        config = {'aiDataPlatformId': 'platform', 'workspaceKey': 'workspace',
+            'agentComputeKey': 'compute', 'workspacePath': '/Workspace/example'}
+        path = self.root / 'publish.json'
+        path.write_text(json.dumps(config))
+        builder.plan(self.source, path, self.output)
+        (self.source / 'contracts/overview.md').write_text('# Revised overview\n')
+        planned = builder.plan(self.source, path, self.output)
+        result = planned['result']
+        operations = {op['id']: op for op in planned['operations']}
+        runtime = operations['upload']['arguments']
+        history = operations['upload-archives']['arguments']
+        self.assertEqual(runtime['workspacePath'], '/Workspace/example')
+        self.assertEqual(set(runtime['includeGlobs']), set(result['runtimeUploadFiles']))
+        self.assertFalse(any(n.startswith('versions/') for n in runtime['includeGlobs']))
+        self.assertEqual(history['localPath'], result['workspace'])
+        self.assertEqual(history['workspacePath'], '/Workspace/example_history')
+        self.assertEqual(set(history['includeGlobs']), set(result['archiveUploadFiles']))
+        self.assertIn('versions/build-001/main.py', history['includeGlobs'])
+        self.assertIn('versions/build-002/main.py', history['includeGlobs'])
+        self.assertEqual(history['maxFiles'], len(history['includeGlobs']))
+        self.assertTrue(all(n.startswith('versions/') and '..' not in Path(n).parts
+            for n in history['includeGlobs']))
+        self.assertEqual(operations['create-agent']['arguments']['pathInfo'], '/Workspace/example')
+        self.assertEqual(operations['create-agent']['dependsOn'], ['upload', 'upload-archives'])
+        self.assertEqual(json.loads((self.output / 'archive-upload-request.json').read_text()), history)
+        self.assertEqual(result['archivePath'], 'versions/build-002')
+        self.assertEqual(result['workspaceArchivePath'], '/Workspace/example_history/versions/build-002')
+        saved = json.loads((self.output / 'workspace/versions/build-002/tool-package.json').read_text())
+        self.assertEqual(saved['toolConfig']['packagePath'], '/Workspace/example_history/versions/build-002/components.zip')
+        with zipfile.ZipFile(self.output / 'agent-source.zip') as archive:
+            self.assertEqual(set(archive.namelist()), set(result['runtimeUploadFiles']))
+            self.assertFalse(any(n.startswith('versions/') for n in archive.namelist()))
+        self.assertEqual(set(result['uploadFiles']), set(result['runtimeUploadFiles']) |
+            set(result['archiveUploadFiles']))
+
+    def test_existing_snapshot_bytes_are_retained_when_history_location_changes(self):
+        builder.package(self.source, self.output)
+        folder = self.output / 'workspace/versions/build-001'
+        before = {p.relative_to(folder).as_posix(): p.read_bytes() for p in folder.rglob('*') if p.is_file()}
+        config = {'workspacePath': '/Workspace/example'}
+        builder.package(self.source, self.output, config)
+        after = {p.relative_to(folder).as_posix(): p.read_bytes() for p in folder.rglob('*') if p.is_file()}
+        self.assertEqual(after, before)
+        (self.source / 'contracts/overview.md').write_text('# New source\n')
+        builder.package(self.source, self.output, config)
+        self.assertEqual({p.relative_to(folder).as_posix(): p.read_bytes()
+            for p in folder.rglob('*') if p.is_file()}, before)
+        current = json.loads((self.output / 'workspace/versions/build-002/tool-package.json').read_text())
+        self.assertEqual(current['toolConfig']['packagePath'], '/Workspace/example_history/versions/build-002/components.zip')
+
     def test_plan_uses_public_tool_payloads_without_claiming_deployment(self):
         config = {'aiDataPlatformId': 'ocid1.aidataplatform.example', 'workspaceKey': 'workspace-key',
             'agentComputeKey': 'compute-key', 'workspacePath': '/Workspace/Agents/example-agent',
@@ -161,14 +213,20 @@ class BuilderTest(unittest.TestCase):
         self.assertEqual(result['unresolvedInputs'], ['created-agent-key'])
         operations = result['operations']
         self.assertEqual([op['tool'] for op in operations],
-            ['aidp_upload_workspace_code', 'aidp_create_agent', 'aidp_deploy_agent'])
+            ['aidp_upload_workspace_code', 'aidp_upload_workspace_code', 'aidp_create_agent', 'aidp_deploy_agent'])
         self.assertTrue(all(op['arguments']['dryRun'] for op in operations))
-        self.assertEqual(operations[1]['arguments']['agentType'], 'CODE')
-        self.assertEqual(operations[1]['arguments']['computeKey'], 'compute-key')
-        self.assertEqual(operations[1]['arguments']['entryFilePath'], 'main.py')
+        self.assertEqual(operations[2]['arguments']['agentType'], 'CODE')
+        self.assertEqual(operations[2]['arguments']['computeKey'], 'compute-key')
+        self.assertEqual(operations[2]['arguments']['entryFilePath'], 'main.py')
+        card = operations[2]['arguments']['agentCardConfig']
+        self.assertEqual(card['name'], self.manifest['title'])
+        self.assertEqual(card['skills'][0]['id'], 'aidp.a2app')
+        self.assertEqual(card['skills'][0]['name'], 'A2App')
+        self.assertIn('a2app-v1', card['skills'][0]['tags'])
+        self.assertEqual(json.loads((self.output / 'create-agent.json').read_text())['agentCardConfig'], card)
         self.assertEqual(operations[0]['arguments']['config']['instanceId'], config['aiDataPlatformId'])
-        self.assertEqual(operations[2]['resolve']['agentKey'], 'create-agent.key')
-        self.assertEqual(operations[2]['arguments']['agentKey'], '<created-agent-key>')
+        self.assertEqual(operations[3]['resolve']['agentKey'], 'create-agent.key')
+        self.assertEqual(operations[3]['arguments']['agentKey'], '<created-agent-key>')
         for name in ['create-agent.json', 'deploy-agent.json', 'upload-request.json', 'plan.json']:
             self.assertTrue((self.output / name).is_file())
         tool = json.loads((self.output / 'workspace/tool-package.json').read_text())

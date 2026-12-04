@@ -29,9 +29,39 @@ The component-definition root contains exactly `protocol: "aidp.a2app"`,
 is an opaque catalog identifier, not a service endpoint to contact. A component
 contains `id`, `label`, `contract` and `actions`; its contract path is
 `contracts/<stable-id>.md`. Actions contain `label`, `handler`,
-`effect: read|process|artifact` and `inputSchema`, with optional `parentAction`.
+`effect: read|process|artifact` and `inputSchema`, with optional `parentAction`
+and `trigger`.
 Use closed object input schemas with supported primitive fields. Let the bundled
 validator reject unsupported keywords/types rather than claiming full JSON Schema.
+
+### UI action triggers
+
+The optional `trigger` object has one of these exact shapes:
+
+| Trigger object | Interaction |
+| --- | --- |
+| `{"type": "button-click"}` | Explicit button activation |
+| `{"type": "form-submit"}` | Validated submission of related inputs |
+| `{"type": "selection-change", "input": "period"}` | A changed choice invokes a read action |
+
+`input` belongs only to
+`selection-change` and must name a declared primitive action input. That action
+must have `effect: "read"`; the displayed input must have selectable values from
+its schema enum or the view's dynamic `choices`. Bind or supply the other
+required inputs before an automatic read can run. Unknown trigger types/fields
+and selection-triggered process/artifact actions fail validation.
+
+Omitting `trigger` preserves the existing controls. `button-click`
+requires explicit button activation; `form-submit` submits a validated group by its submit button or
+Enter; `selection-change` submits after the user changes the named choice,
+without an extra Apply button. Initialization, restored defaults and option
+updates do not submit. Trigger metadata remains in `public_definition`; it
+chooses UI behavior and does not alter CLI commands, effect validation or
+workflow authorization.
+
+Use the current bundled protocol/helper and shared clients when generating
+trigger-aware definitions. Older definitions remain supported; an older client
+is not qualified for the new trigger behaviors.
 
 Expose model-free discovery/initialization. Discovery lists actual capabilities
 without implementation secrets. Initialization returns initial views and current
@@ -61,6 +91,28 @@ become an operational request. Default chat is read-only; mutations use declared
 actions and explicit human authorization. If language is interpreted as an
 action, summarize exact proposed arguments/effects before execution.
 
+The shared UI displays **Ask question** above component navigation. It sends
+`context.componentId` and, when available, `context.runId`. To include a
+displayed selection, return `result.chatContext` alongside an A2UI update for
+one surface. For example, return `{"month":"2025-01"}` with its chart or
+`{"productId":1867}` with the product's review form. Include the current
+context on every response that renders that view, including status and queue
+progression. The shared client returns the rendered context in `context.view`
+when the user asks from that view. Use up to twelve scalar fields. Keys begin
+with a letter, use ASCII letters, digits, underscores or hyphens, and are at
+most 64 characters. String values have at most 256 characters. A view which
+omits `result.chatContext` uses the existing component and run context.
+
+Treat view values as hints. Validate a displayed filter against the component
+scope and derive the current case from the authenticated native checkpoint.
+If the case has advanced since the user submitted the question, identify the
+scope mismatch before answering. For calculations use the resolved measure,
+time grain and filters. For case questions use saved evidence and applicable
+rules. Use a bounded read when a question needs an additional value and the
+source supports the requested grain. State what the evidence supports. Return
+the answer in the response's `message`. The shared question field leaves the
+current view and unsaved decision inputs in place.
+
 Channel labels are presentation metadata, not authentication. Bind process/run
 identity to the native authenticated context, not an arbitrary client or model ID.
 
@@ -82,9 +134,12 @@ custom widgets. Custom display schemas cannot install renderer code.
 For this renderer use A2UI0.8 `surfaceUpdate` followed by `beginRendering`, with
 the business component ID as `surfaceId`, explicit child references and a
 declared root ID. Standard controls are Column, Row, Text, Button, TextField,
-CheckBox and MultipleChoice. The bundled display extensions are Metric,
-BarChart, Markdown, Table and RuleSection. Prefer `action_nodes` to construct
-bound form controls. See [client catalog](client-catalog.md) for exact Table,
+CheckBox and MultipleChoice. The bundled extensions are Metric, BarChart,
+Markdown, Table, RuleSection and the schema-driven `Action` control. Prefer
+`action_nodes` to construct bound controls. It emits ordinary Button/input nodes
+for legacy or button-click actions and the catalog's `Action` extension for
+form-submit and selection-change. Do not add unsupported event fields to a
+standard A2UI 0.8 MultipleChoice. See [client catalog](client-catalog.md) for exact Table,
 chart and other display properties and a complete surface example.
 Do not assume an Agent Hub `OAChart` or `OADataGrid` works
 in this renderer. Replacing its catalog/visual implementation is a platform

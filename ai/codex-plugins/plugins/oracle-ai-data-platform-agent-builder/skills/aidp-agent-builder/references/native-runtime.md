@@ -51,6 +51,11 @@ Record the selected instance/workspace/compute and runtime version:
 | Persistence, if needed | Native saver and state after reconnect |
 | Human input, if needed | Python interrupt, matching resume/context and retained state |
 
+Resolve the model compartment from verified workbench/model configuration. The
+operator profile's tenancy can differ from the selected workbench's compartment;
+never assume they are interchangeable. Verify model discovery in that compartment
+and a real invocation with the native execution identity.
+
 Begin with deterministic probes so model latency cannot hide transport problems.
 If a required feature is missing, retain the source/plan and report the exact
 blocker. Building a business agent does not authorize changing service images,
@@ -62,10 +67,90 @@ Use the actual target's SQLTool, RAGTool, selected DI endpoint or other supporte
 service. Ontology/DI bindings are independent capabilities, neither assumed.
 Label an explicitly selected compatibility mode when a requested route is absent.
 
+For compatible DI A2A integrations, copy the bundled plugin
+`runtime/di_a2a.py` unchanged to generated `agent/di_a2a.py` and include that
+path explicitly in `app.json.files`. Generate business queries, filters and
+preparation plans in separate helpers that call its `query` function with the
+verified endpoint and bound DI Agent ID. This preserves the maintained transport,
+strict typed financial-result parser, limits and provenance instead of
+regenerating authentication code. The numerical helper is not a parser for
+text-only business definitions or KB answers.
+
+Its native A2A POST and full-cache GET select the SDK's trusted, lake-scoped
+LakeProxy routes up front. Both sign with the compute resource principal and
+forward trusted `AuthContext.dh_user_principal` unchanged as `dh-user-principal`,
+with `x-aidp-source: compute`. The query route must verify the signed execution
+identity and workspace USER permission before forwarding its represented user
+to DI. The cache route preserves API-handler workspace and DFL ownership checks.
+Missing native routes are an unsupported target capability, not permission to
+retry the advertised WebSocket gateway or another identity. Missing primary or
+signer fails closed. Preserve endpoint binding and disabled redirects. A GenAI
+remote signer alone does not forward the effective identity to DI.
+
+The effective primary is not necessarily the chat caller. In the verified AIDP
+Gateway profile it comes from `deployment.metadata.userPrincipal`; without a
+run-as override, the fallback is the **deployer**, not necessarily the agent's
+creator or current user. The original invoking identity is carried separately
+as `aidp-caller-principal` and can populate
+`AuthContext.caller_dh_user_principal`. Do not substitute one identity for the
+other or populate either from app arguments. Record and verify the selected
+deployment's run-as behavior before describing its data-access policy. A
+successful same-user query does not prove per-caller DI authorization or
+multi-user isolation.
+
 Use typed complete aggregates for calculations; do not extract financial values
 from prose or treat preview rows as a whole dataset. Retain arguments/query,
 timestamp, source, request ID and completeness. Bound model inputs. Large data
 needs an explicit paginated/reference contract outside model messages.
+
+A2A inline artifacts can cap rows and column metadata below the requested
+`maxResultRows`. That is a transport preview, not evidence that the query returned
+only those rows. The shared `query` helper follows a valid `cache_key` to the
+bound workspace's read-only `deepinsights/cache/{cacheKey}` endpoint and decodes
+the complete Arrow result. Include `pyarrow` in generated agent dependencies.
+For operator-side reads, pass the verified binding's `target.dataPlaneEndpoint`
+as `data_plane_endpoint`: an advertised workbench A2A host may not route the cache
+REST API for that caller. The helper keeps the bound workspace path and accepts
+only a trusted HTTPS OCI data-plane origin. Native cache GET selects the SDK's
+trusted, lake-scoped LakeProxy endpoint before sending the request. It preserves
+the compute RP signer and the original signed effective-principal assertion,
+checks the runtime lake/workspace and disables redirects. The target must
+register the exact native DI A2A POST and cache GET operations and verify the
+signed execution identity before forwarding. The POST requires explicit current
+workspace USER access; the GET retains API-handler workspace RBAC and DFL cache
+ownership. Do not unwrap the assertion in generated clients.
+
+Qualify a result larger than the inline preview through this native path using
+the actual execution identity. A successful A2A query or operator cache read
+does not establish native full-result access. A 404 can mean an unregistered
+operation or an authorization denial: correlate the returned request ID and
+server operation before choosing a scoped platform resolution. Retain failures;
+do not switch signers, identities or routes after denial, or inject operator
+results. Platform changes need their own authorization. Qualify full native
+preparation before claiming the agent ready.
+
+A successful POST followed by a matching-key `found:false` is not proof of
+pagination or lost data. Compare that key's writer and reader partitions on the
+same backend using the exact deployed hashing version. Client headers alone do
+not prove the identity DI receives: a gateway can replace a supplied assertion
+with its authenticated compute principal. A large serialized compute principal
+can also exceed a downstream identity-header limit after DI signs it, leaving an
+anonymous cache writer. Use sizes, fixed validation markers and identity-equality
+booleans; never expose principals or credentials. Correct the verified identity
+handoff instead of increasing limits or reading another owner's partition.
+The helper verifies the cache key, declared and decoded row counts, schema and
+byte limits; missing, evicted or inconsistent full results fail visibly. Both
+requests use the same trusted native identity. No preview or prose fallback.
+
+`row_limit` bounds complete retrieval (at most 10,000 rows). The default
+`result_budget_bytes` remains 32 KiB for model-bound output; preparation can
+explicitly choose a larger bounded budget, such as 1 MiB, without passing the
+full dataset to a model. A result exceeding the row limit remains visibly
+truncated; callers must not publish it as complete. Use documented pagination
+or references when a required result exceeds the configured bounds. Preserve
+the requested grain: a daily requirement still needs actual daily source data.
+Qualify the largest expected result through full retrieval and reconciliation,
+not by changing the business query to fit an inline artifact.
 
 Native packaging snapshots source for deployment. Running processes do not
 automatically execute later workspace edits. A tool ZIP is a matching build

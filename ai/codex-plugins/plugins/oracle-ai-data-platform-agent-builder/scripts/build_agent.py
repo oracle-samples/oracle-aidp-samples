@@ -156,20 +156,23 @@ def package(source, output, config=None):
     if not isinstance(tool_config, dict) or not isinstance(tool_config.get('toolConfig'), dict):
         raise ValueError('tool-package.json requires toolConfig')
     home = config.get('workspacePath', '').rstrip('/')
+    history_home = home + '_history' if home else ''
     tool_config['toolConfig']['packagePath'] = (home + '/' if home else '') + 'components.zip'
     flat['tool-package.json'] = encoded(tool_config)
     metadata = {'buildName': build, 'sourceRevision': revision, 'runtimeRevision': runtime,
         'toolPackageSha256': hashlib.sha256(tool_zip).hexdigest(), 'archivePath': archive,
+        'workspaceArchivePath': history_home + '/' + archive if history_home else None,
         'contracts': manifest['contracts'],
         'files': sorted(set(flat) | {'components.zip', 'build-info.json', 'README.md'})}
     flat.update({'components.zip': tool_zip, 'build-info.json': encoded(metadata),
         'README.md': ('# Current generated agent\n\nCurrent source is at this level, with English contracts in contracts/.\n'
             'AIDP snapshots this source at deployment; Python imports provide the CODE tool implementations.\n'
             'components.zip is a matching build artifact, not a per-call code download.\n'
-            'Saved copies are under versions/. Current saved build: ' + build + '.\n').encode()})
+            'Local saved copies are under versions/; published history is outside this deployable folder.\n'
+            'Current saved build: ' + build + '.\n').encode()})
     snapshot = dict(flat)
     saved_tools = json.loads(encoded(tool_config))
-    saved_tools['toolConfig']['packagePath'] = (home + '/' if home else '') + archive + '/components.zip'
+    saved_tools['toolConfig']['packagePath'] = ((history_home + '/' + archive) if history_home else archive) + '/components.zip'
     snapshot['tool-package.json'] = encoded(saved_tools)
     snapshot['README.md'] = ('# Saved ' + build + '\n\nSee build-info.json for exact source/runtime revision and tool ZIP hash.\n').encode()
     workspace = output / 'workspace'
@@ -206,12 +209,15 @@ def package(source, output, config=None):
             raise ValueError('Missing or oversized saved build file')
         bundle[name] = path.read_bytes()
     bundle.update(flat)
-    bundle.update({archive + '/' + name: data for name, data in snapshot.items()})
-    source_zip = zipped(bundle)
+    archive_exists = (workspace / archive / 'build-info.json').is_file()
+    if not archive_exists:
+        bundle.update({archive + '/' + name: data for name, data in snapshot.items()})
+    source_zip = zipped(flat)
     if len(source_zip) > MAX_PACKAGE:
-        raise ValueError('Retained build history exceeds the 10 MiB deployment ZIP limit')
-    for name, data in snapshot.items():
-        write(workspace / archive / name, data)
+        raise ValueError('Generated runtime exceeds the 10 MiB deployment ZIP limit')
+    if not archive_exists:
+        for name, data in snapshot.items():
+            write(workspace / archive / name, data)
     for name, data in flat.items():
         write(workspace / name, data)
     for name in previous - current:
@@ -219,7 +225,9 @@ def package(source, output, config=None):
     write(state_path, encoded(builds))
     write(output / 'agent-source.zip', source_zip)
     return metadata | {'workspace': str(workspace), 'id': manifest['id'], 'title': manifest['title'],
-        'uploadFiles': sorted(bundle),
+        'uploadFiles': sorted(bundle), 'runtimeUploadFiles': sorted(flat),
+        'archiveUploadFiles': sorted(n for n in bundle if n.startswith('versions/')),
+        'archiveWorkspacePath': history_home or None,
         'entryFilePath': manifest['entrypoint'].removeprefix('agent/'),
         'dependenciesFilePath': manifest['requirements'].removeprefix('agent/')}
 
@@ -237,17 +245,25 @@ def plan(source, config_path, output):
     result = package(source, output, config)
     output = Path(output).expanduser().resolve()
     common = {'instanceId': config['aiDataPlatformId'], 'workspaceKey': config['workspaceKey']}
+    card = {'name': result['title'], 'skills': [{'id': 'aidp.a2app', 'name': 'A2App',
+        'description': 'Application components and typed actions for the shared UI, CLI and chat.',
+        'tags': ['a2app-v1']}]}
     create = {'displayName': result['title'], 'type': 'CODE', 'pathInfo': str(home),
-        'entryFilePath': result['entryFilePath'], 'dependenciesFilePath': result['dependenciesFilePath'], 'computeKey': config['agentComputeKey']}
+        'entryFilePath': result['entryFilePath'], 'dependenciesFilePath': result['dependenciesFilePath'], 'computeKey': config['agentComputeKey'], 'agentCardConfig': card}
     deploy = {'agentKey': '<created-agent-key>', 'agentComputeKey': config['agentComputeKey']}
     upload = {'localPath': result['workspace'], 'workspacePath': str(home), 'recursive': True, 'overwrite': True,
-        'includeGlobs': result['uploadFiles'], 'maxFiles': len(result['uploadFiles']), 'config': common, 'dryRun': True}
+        'includeGlobs': result['runtimeUploadFiles'], 'maxFiles': len(result['runtimeUploadFiles']), 'config': common, 'dryRun': True}
+    archive_upload = {'localPath': result['workspace'],
+        'workspacePath': result['archiveWorkspacePath'], 'recursive': True, 'overwrite': True,
+        'includeGlobs': result['archiveUploadFiles'], 'maxFiles': len(result['archiveUploadFiles']), 'config': common, 'dryRun': True}
     operations = [{'id': 'upload', 'tool': 'aidp_upload_workspace_code', 'arguments': upload},
-        {'id': 'create-agent', 'dependsOn': ['upload'], 'tool': 'aidp_create_agent',
+        {'id': 'upload-archives', 'tool': 'aidp_upload_workspace_code', 'arguments': archive_upload},
+        {'id': 'create-agent', 'dependsOn': ['upload', 'upload-archives'], 'tool': 'aidp_create_agent',
          'arguments': {k: v for k, v in create.items() if k != 'type'} | {'agentType': 'CODE', 'config': common, 'dryRun': True}},
         {'id': 'deploy-agent', 'dependsOn': ['create-agent'], 'resolve': {'agentKey': 'create-agent.key'},
          'tool': 'aidp_deploy_agent', 'arguments': deploy | {'config': common, 'dryRun': True}}]
-    for filename, value in [('create-agent.json', create), ('deploy-agent.json', deploy), ('upload-request.json', upload)]:
+    for filename, value in [('create-agent.json', create), ('deploy-agent.json', deploy),
+            ('upload-request.json', upload), ('archive-upload-request.json', archive_upload)]:
         write(output / filename, encoded(value))
     prepared = {'status': 'plan-only', 'experimentalProfile': 'native-a2app', 'result': result,
         'unresolvedInputs': ['created-agent-key'], 'operations': operations,

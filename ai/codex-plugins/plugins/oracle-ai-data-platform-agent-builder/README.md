@@ -114,12 +114,20 @@ manifest and operator sequence. `plan` prepares artifacts; it does not claim to
 upload, create or deploy a cloud resource. Codex uses the existing public AIDP
 operations after checking that plan and the user's authorization.
 
-Current deployed-source bundles have Python/configuration, `contracts/`, the
-tool ZIP, README and build metadata at their top level. Saved snapshots use
-readable `versions/build-001/` names. Full revision IDs remain metadata. The
-CODE process uses its deployed Python snapshot; it does not refetch a mutable
-tool ZIP on every invocation. Retained snapshots count toward the platform's
-deployment-package size limit.
+The deployment ZIP and runtime upload contain only current Python/configuration,
+`contracts/`, tool ZIP, README and build metadata. Local saved builds remain at
+`workspace/versions/build-001/`; a separate archive upload publishes them under
+`/Workspace/my-agent_history/versions/build-001/` when the current code home is
+`/Workspace/my-agent`. Full revision IDs remain metadata. The CODE process uses
+its deployed Python snapshot; it does not refetch a mutable tool ZIP per call.
+
+AIDP recursively snapshots `codePathInfo`, so an upload allowlist alone does not
+exclude old remote history. Keep archive and, for new agents, prepared-data
+storage roots outside the code prefix. Preserve existing archives byte-for-byte
+and existing prepared/review evidence paths during refinement; do not delete
+history or reset a process to narrow a package. The plan emits separate
+`upload-request.json` and `archive-upload-request.json`; see
+[publishing layout](skills/aidp-agent-builder/references/publishing.md#current-source-history-and-readiness).
 
 ## Run the shared UI and CLI
 
@@ -136,9 +144,13 @@ private client configuration. This is a template; use real selected values:
   "stateDirectory": ".local-agent-client",
   "ociProfile": "DEFAULT",
   "region": "YOUR_REGION",
-  "title": "My business agent"
+  "title": "My business agent",
+  "displayTimeZone": "America/Chicago"
 }
 ```
+
+`displayTimeZone` is an optional IANA display time zone; omit it to use the browser
+time zone. It changes presentation without changing saved review identity.
 
 Definition/state paths are relative to the configuration file. The config schema
 is [runtime/config.schema.json](runtime/config.schema.json). Use the endpoint
@@ -161,8 +173,10 @@ The gateway signs calls, carries Parts/task/continuation metadata and stores
 private transport receipts. Native checkpoints own business state and process
 progress. The shared renderer supports its bundled catalog, not arbitrary custom
 A2UI schemas. Its progress polling leaves controls usable and preserves focused
-input. Explain shows the declared component contracts; it is not proof that the
-implementation satisfies every sentence.
+input. Explain shows saved component contracts, registered tools and a graph derived
+from the saved Python declarations, with node types and conditional routing.
+It works as the first browser link. Static inspection is not an execution trace
+or proof that the implementation satisfies every contract sentence.
 
 ## Change and republish
 

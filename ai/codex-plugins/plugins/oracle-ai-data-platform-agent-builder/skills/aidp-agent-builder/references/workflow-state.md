@@ -29,6 +29,18 @@ Distinguish business-process state from one A2A task. A platform input-required
 task and an explicit checkpoint-command continuation have different wire contracts.
 Do not claim either works on a target without an actual probe.
 
+For the checkpoint-command profile, retain the actual interrupt ID returned by
+`graph.ainvoke()` in `__interrupt__` and return it as the continuation receipt.
+A native proxy saver may omit interrupt details from a later `aget_state()`
+snapshot even when an in-memory saver preserves them. Do not discard the invoke
+result and rely only on `snapshot.tasks`. Never manufacture an interrupt ID.
+When recovering a receipt, only replay a verified waiting node whose first
+operation is `interrupt()`; this must not run business work or resume a command.
+Compare the caller's receipt with that genuine native ID before mutation.
+Test this at the invoke/response boundary with a proxy-shaped snapshot, then
+verify initialization and the first real command in AIDP. Rendering the empty
+app alone does not prove that its action can resume the graph.
+
 Define the order required by the business. A service case may loop through
 diagnosis/workarounds before return/exchange options. An exception review may
 repeat evidence, reasoning and validation for each item. Both can branch and

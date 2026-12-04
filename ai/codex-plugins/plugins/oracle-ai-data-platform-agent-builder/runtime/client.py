@@ -102,7 +102,8 @@ def main(argv=None):
                 raise TimeoutError('Agent remains active; use its declared status action to reconnect')
             time.sleep(2)
             component = next(c for c in description['result']['definition']['components'] if c['id'] == args.component)
-            result = send({'type': 'command', 'definitionRevision': revision, 'componentId': args.component,
+            result = send(packet if action['effect'] == 'artifact' else {
+                'type': 'command', 'definitionRevision': revision, 'componentId': args.component,
                 'actionId': 'status' if 'status' in component['actions'] else 'display', 'arguments': {}})
         if args.output:
             report = result.get('result', {}).get('markdown')

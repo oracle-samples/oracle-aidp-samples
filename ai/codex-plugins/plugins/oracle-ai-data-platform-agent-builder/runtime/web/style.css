@@ -18,7 +18,14 @@ label {display: block; font-size: 12px; font-weight: 650; margin: 14px 0;}
 input, select, textarea {display: block; width: min(100%, 650px); font: inherit; font-size: 14px; background: white; border: 1px solid #c7d9d1; border-radius: 6px; padding: 10px; margin-top: 5px;}
 input[type=checkbox] {width: auto;}
 nav {display: flex; flex-wrap: wrap; align-items: center; margin: 22px 0;}
+.ask-question h2 {margin: 0 0 8px;}
+.ask-question form {display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; max-width: 760px;}
+.ask-question input, .ask-question button {width: 100%; margin: 0;}
+.question-answer p {max-width: 760px; white-space: pre-wrap;}
 .status {font-size: 12px; color: #4d756a;}
+.spinner {display: inline-block; width: 1em; height: 1em; margin-right: .6em; vertical-align: -.1em; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: a2app-spin .8s linear infinite;}
+@keyframes a2app-spin {to {transform: rotate(360deg);}}
+@media (prefers-reduced-motion: reduce) {.spinner {animation: none;}}
 .error {background: #fff1ee; color: #982f20; border: 1px solid #efc3ba; padding: 15px; border-radius: 8px;}
 pre {white-space: pre-wrap; overflow-wrap: anywhere; background: #f5f8f6; padding: 16px; border-radius: 7px; font: 12px/1.65 ui-monospace, monospace;}
 .row {display: flex; gap: 20px;}
@@ -49,3 +56,9 @@ td, th {padding: 7px; text-align: left; border-bottom: 1px solid #edf2ef; overfl
   .plot {gap: 1px;}
   .row {flex-direction: column;}
 }
+
+.data-readiness {border-left: 5px solid #276a5c; background: #f8fcfa;}
+.data-readiness h2 {margin: 0 0 8px;}
+.readiness-state {font-size: 21px; font-weight: 700; margin: 6px 0 14px;}
+.readiness-time, .readiness-age {margin: 6px 0; color: #425e56;}
+.readiness-age {font-variant-numeric: tabular-nums;}

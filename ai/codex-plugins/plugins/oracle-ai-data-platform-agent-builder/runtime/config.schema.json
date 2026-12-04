@@ -18,6 +18,7 @@
     "ociConfigFile": {"type": "string", "minLength": 1},
     "expectedHostname": {"type": "string", "pattern": "^[A-Za-z0-9.-]+$", "description": "Optional exact, user-approved endpoint hostname for a sovereign/other OCI realm. No wildcards."},
     "agentCardUrl": {"type": "string", "format": "uri", "description": "Optional advertised Agent Card URL under endpoint; no discovery path is guessed."},
-    "title": {"type": "string", "minLength": 1}
+    "title": {"type": "string", "minLength": 1},
+    "displayTimeZone": {"type": "string", "minLength": 1, "description": "Optional IANA presentation time zone, such as America/Chicago. Uses the browser time zone when omitted; does not change saved review identity."}
   }
 }

@@ -6,13 +6,120 @@ function el(tag, text, css) {
         item.className = css;
     return item;
 }
-export async function a2appClient(appId, target, chart, initialCatalog = 'https://aidp.local/catalogs/a2app-v1') {
+export async function a2appClient(appId, target, chart, initialCatalog = 'https://aidp.local/catalogs/a2app-v1', options = {}) {
+    let disposed = false;
     let definition, revision = '', process = {}, selected = '', pending = false;
     let failure = '', warning = '', timer;
-    let backgroundRequest;
-    let last = {}, chatAnswer = '';
+    let backgroundRequest, pendingArtifact, pendingProcess;
+    let last = {}, chatDraft = '', chatAnswer;
     const surfaces = new Map(), models = new Map(), roots = new Map();
+    const chatViews = new Map();
     let lastRequest = {}, lastUserAction = {};
+    const actionDrafts = new Map(), selectionDefaults = new Map(), selectionVersions = new Map(), selectionQueue = [];
+    let selectionRunning = false;
+    const renderedActionKeys = new Set();
+    function queueSelection(key, cid, aid, args, event) {
+      if (disposed || (pending && !selectionRunning)) return;
+      const version = (selectionVersions.get(key) || 0) + 1;
+      selectionVersions.set(key, version);
+      const next = { key, cid, aid, args, event, version };
+      const index = selectionQueue.findIndex(item => item.key === key);
+      if (index < 0) selectionQueue.push(next); else selectionQueue[index] = next;
+      if (!selectionRunning) void drainSelections();
+    }
+    async function drainSelections() {
+      selectionRunning = true;
+      try {
+        while (!disposed && selectionQueue.length) {
+          const next = selectionQueue.shift();
+          if (!renderedActionKeys.has(next.key)) continue;
+          await invoke(next.cid, next.aid, next.args, true, next.event,
+            () => selectionVersions.get(next.key) === next.version);
+        }
+      } finally { selectionRunning = false; }
+    }
+    const readinessSnapshots = new Map();
+    let readinessTimer;
+    function preparationAction(reference, ownerId) {
+        if (typeof reference !== 'string') return;
+        const parts = reference.split('.');
+        const cid = parts.length === 1 ? ownerId : parts.length === 2 ? parts[0] : '';
+        const aid = parts.at(-1), component = definition.components.find(item => item.id === cid);
+        if (component?.actions[aid]) return {cid, aid, component, action: component.actions[aid]};
+    }
+    function readinessPlans() {
+        const plans = [];
+        for (const owner of definition?.components || []) {
+            const status = preparationAction(owner.dataPreparation?.statusAction, owner.id);
+            const prepare = preparationAction(owner.dataPreparation?.prepareAction, owner.id);
+            if (status?.action.effect === 'read')
+                plans.push({status, prepare: prepare?.action.effect === 'process' ? prepare : undefined});
+        }
+        return plans;
+    }
+    function readinessComponents() {
+        return new Map(readinessPlans().map(plan => [plan.status.cid, plan.status.component]));
+    }
+    function recordReadiness(request, value) {
+        const plans = readinessPlans(), providers = new Set(plans.map(plan => plan.status.cid));
+        let cid = request.componentId, aid = request.actionId;
+        if (request.data?.userAction) [cid, aid] = request.data.userAction.name.split('.');
+        const initialize = cid === '@app' && aid === 'initialize';
+        // A legacy initialize timestamp has no component scope when several providers exist.
+        const targets = initialize ? providers.size === 1 ? [...providers] : [] : new Set(plans
+            .filter(plan => (cid === plan.status.cid && (aid === plan.status.aid
+                    || (aid === 'display' && plan.status.component.actions.display?.effect === 'read')))
+                || (plan.prepare && cid === plan.prepare.cid && aid === plan.prepare.aid))
+            .map(plan => plan.status.cid));
+        for (const id of targets) {
+            const previous = readinessSnapshots.get(id) || {};
+            const valuePresent = Object.hasOwn(value.result || {}, 'dataAsOf');
+            const asOf = value.result?.dataAsOf;
+            const timestamp = typeof asOf === 'string'
+                && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(asOf)
+                ? Date.parse(asOf) : NaN;
+            const check = value.status === 'error' ? 'error' : value.status !== 'ok' ? 'checking'
+                : !valuePresent ? 'unknown' : asOf === null ? 'missing'
+                : Number.isFinite(timestamp) ? 'available' : 'invalid';
+            readinessSnapshots.set(id, {check, snapshot: check === 'available' ? {asOf, timestamp} : previous.snapshot});
+        }
+    }
+    function elapsedAge(timestamp) {
+        const difference = Date.now() - timestamp, minutes = Math.floor(Math.abs(difference) / 60000);
+        const days = Math.floor(minutes / 1440), hours = Math.floor(minutes % 1440 / 60), remainder = minutes % 60;
+        const parts = [[days, 'day'], [hours, 'hour'], [remainder, 'minute']]
+            .filter(([amount]) => amount).map(([amount, unit]) => `${amount} ${unit}${amount === 1 ? '' : 's'}`);
+        const duration = parts.join(' ') || 'less than 1 minute';
+        return difference < 0 ? `${duration} ahead of this device` : `${duration} old`;
+    }
+    function readinessCard() {
+        const state = readinessSnapshots.get(selected) || {check: 'unknown'};
+        const card = el('section', undefined, 'card data-readiness');
+        card.setAttribute('aria-label', 'Data readiness snapshot');
+        const labels = {available: 'Prepared snapshot available', missing: 'No prepared snapshot reported',
+            invalid: 'Prepared snapshot timestamp unavailable', error: 'Snapshot status could not be confirmed',
+            checking: 'Checking prepared snapshot', unknown: 'Prepared snapshot information not reported'};
+        card.append(el('h2', 'Data readiness'), el('p', labels[state.check], 'readiness-state'));
+        if (state.snapshot) {
+            const formatter = new Intl.DateTimeFormat('en-US', {
+                timeZone: options.timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone,
+                year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit', timeZoneName: 'short',
+            });
+            const prepared = el('p', undefined, 'readiness-time');
+            const time = el('time', formatter.format(new Date(state.snapshot.timestamp)));
+            time.dateTime = state.snapshot.asOf;
+            prepared.append(document.createTextNode(state.check === 'available' ? 'Prepared as of: ' : 'Last confirmed snapshot prepared: '), time);
+            const age = el('p', elapsedAge(state.snapshot.timestamp), 'readiness-age');
+            card.append(prepared, age);
+            const updateAge = () => {
+                if (disposed || !target.contains(age)) return;
+                age.textContent = elapsedAge(state.snapshot.timestamp);
+                readinessTimer = setTimeout(updateAge, 60000);
+            };
+            readinessTimer = setTimeout(updateAge, 60000);
+        }
+        return card;
+    }
     function pathKeys(path) {
         const keys = path.split('/').filter(Boolean).map(k => k.replaceAll('~1', '/').replaceAll('~0', '~'));
         if (keys.some(k => ['__proto__', 'constructor', 'prototype'].includes(k)))
@@ -58,27 +165,45 @@ export async function a2appClient(appId, target, chart, initialCatalog = 'https:
         return key ? value[key] : undefined;
     }
     const base = '/api/apps/' + encodeURIComponent(appId) + '/a2app';
+    const dispose = () => { disposed = true; clearTimeout(timer); clearTimeout(readinessTimer); selectionQueue.length = 0; target.replaceChildren(); };
+    options.signal?.addEventListener('abort', dispose, {once: true});
+    if (options.signal?.aborted) {dispose(); return dispose;}
     function editing() {
         const active = document.activeElement;
-        return !!active && target.contains(active) && active.matches('input, select, textarea');
+        return !!active && !active.disabled && target.contains(active) && active.matches('input, select, textarea');
     }
-    async function send(packet, background = false) {
+    async function send(packet, background = false, current = () => true) {
         const request = packet.kind ? packet : { protocol: 'aidp.a2app', protocolVersion: 1, requestId: crypto.randomUUID(),
             channel: 'ui', ...packet };
         lastRequest = request;
         if (request.kind === 'data' && request.data?.userAction)
             lastUserAction = request;
-        const response = await fetch(base, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(request) });
-        const value = await response.json();
-        if (!response.ok)
+        let response, value;
+        try {
+            response = await fetch(base, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(request), signal: options.signal });
+            value = await response.json();
+        } catch (error) {
+            if (current()) recordReadiness(request, {status: 'error'});
+            throw error;
+        }
+        if (disposed) throw new DOMException('Aborted', 'AbortError');
+        if (!response.ok) {
+            if (current()) recordReadiness(request, {status: 'error'});
             throw new Error(value.error || 'A2App transport failed');
+        }
         revision = value.definitionRevision;
         if (value.result?.definition)
             definition = value.result.definition;
         if (value.process)
             process = value.process;
+      if (!current()) return value;
+        recordReadiness(request, value);
+        // Keep the mutation lock until its terminal view can replace the old form.
+        const deferPresentation = background && editing();
         // A status response arriving during typing must not reset input bindings.
-        for (const message of background && editing() ? [] : value.presentation?.a2ui || []) {
+        const messages = deferPresentation || request.type === 'chat' ? [] : value.presentation?.a2ui || [];
+        const updates = messages.filter(message => message.surfaceUpdate);
+        for (const message of messages) {
             if (message.surfaceUpdate) {
                 const update = message.surfaceUpdate, previous = surfaces.get(update.surfaceId);
                 const nodes = new Map((previous?.components || []).map((n) => [n.id, n]));
@@ -89,6 +214,11 @@ export async function a2appClient(appId, target, chart, initialCatalog = 'https:
                 }
                 surfaces.set(update.surfaceId, { ...update, components: [...nodes.values()] });
                 models.set(update.surfaceId, model);
+                const view = value.result?.chatContext;
+                if (value.status !== 'error' && updates.length === 1 && view && typeof view === 'object' && !Array.isArray(view))
+                    chatViews.set(update.surfaceId, view);
+                else
+                    chatViews.delete(update.surfaceId);
             }
             else if (message.dataModelUpdate) {
                 const update = message.dataModelUpdate, model = models.get(update.surfaceId) || {}, values = entries(update.contents);
@@ -109,10 +239,13 @@ export async function a2appClient(appId, target, chart, initialCatalog = 'https:
                 surfaces.delete(id);
                 models.delete(id);
                 roots.delete(id);
+                chatViews.delete(id);
             }
             else
                 throw new Error('Unsupported A2UI message');
         }
+        if (pendingProcess === request.componentId && background && !deferPresentation && value.status !== 'accepted')
+            pendingProcess = undefined;
         warning = value.telemetry?.taskFinalizationWarning || '';
         last = value;
         if (value.status === 'error')
@@ -120,18 +253,51 @@ export async function a2appClient(appId, target, chart, initialCatalog = 'https:
         return value;
     }
     function poll(componentId = selected) {
+        if (disposed) return;
         clearTimeout(timer);
         timer = setTimeout(() => {
             if (pending || backgroundRequest || editing()) {
                 poll(componentId);
                 return;
             }
-            backgroundRequest = invoke(componentId, 'status', {}, false)
+            backgroundRequest = (pendingArtifact ? resumeArtifact() : invoke(componentId, 'status', {}, false))
                 .finally(() => { backgroundRequest = undefined; });
         }, 2500);
     }
-    async function invoke(componentId, actionId, args = {}, human = true, event) {
-        if (pending && human)
+    function download(value) {
+        if (!value.result?.markdown) return;
+        const url = URL.createObjectURL(new Blob([value.result.markdown], { type: 'text/markdown;charset=utf-8' }));
+        const a = el('a');
+        a.href = url;
+        a.download = value.result.filename || 'report.md';
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+    async function resumeArtifact() {
+        const artifact = pendingArtifact;
+        try {
+            // Replay the saved command identity to retrieve its terminal receipt.
+            const value = await send(artifact.packet, true);
+            if (value.status === 'accepted') {
+                poll(artifact.componentId);
+                return;
+            }
+            pendingArtifact = undefined;
+            download(value);
+            // A saved receipt can predate a more recent action or navigation.
+            await invoke(selected || artifact.componentId, 'status', {}, false);
+        }
+        catch (e) {
+            pendingArtifact = undefined;
+            failure = e instanceof Error ? e.message : String(e);
+        }
+        finally {
+            if (!pending && !editing()) render();
+        }
+    }
+    async function invoke(componentId, actionId, args = {}, human = true, event, current = () => true) {
+        if (disposed || (pending && human) || (human && pendingProcess
+            && definition.components.find(c => c.id === componentId)?.actions[actionId]?.effect !== 'read'))
             return;
         if (human) {
             pending = true;
@@ -143,6 +309,7 @@ export async function a2appClient(appId, target, chart, initialCatalog = 'https:
             // Serialize the click behind a status read, then use its latest version.
             if (human) {
                 await backgroundRequest;
+                if (disposed || !current()) return;
                 clearTimeout(timer);
             }
             // A component without status can always refresh its display.
@@ -152,50 +319,108 @@ export async function a2appClient(appId, target, chart, initialCatalog = 'https:
             const metadata = { protocolVersion: 1, requestId: crypto.randomUUID(), channel: 'ui', definitionRevision: revision,
                 idempotencyKey: crypto.randomUUID(), process: { runId: process.runId, expectedStateVersion: process.stateVersion },
                 presentation: { a2uiVersion: '0.8', catalogId: definition.catalogId } };
-            const value = await send(event ? { kind: 'data', data: { userAction: event },
+            const packet = event ? { kind: 'data', data: { userAction: event },
                 metadata: { mimeType: 'application/json+a2ui', 'aidp.a2app': metadata } } :
-                { protocol: 'aidp.a2app', type: 'command', ...metadata, componentId, actionId, arguments: args }, !human);
-            if (value.result?.markdown) {
-                const url = URL.createObjectURL(new Blob([value.result.markdown], { type: 'text/markdown;charset=utf-8' }));
-                const a = el('a');
-                a.href = url;
-                a.download = value.result.filename || 'report.md';
-                a.click();
-                setTimeout(() => URL.revokeObjectURL(url), 1000);
-            }
-            if (value.status === 'accepted' || (!human && editing()))
+                { protocol: 'aidp.a2app', type: 'command', ...metadata, componentId, actionId, arguments: args };
+            const value = await send(packet, !human, current);
+            if (action?.effect === 'process' && value.status === 'accepted')
+                pendingProcess = componentId;
+            if (action?.effect === 'artifact' && value.status === 'accepted')
+                pendingArtifact = {packet, componentId};
+            download(value);
+            if (current() && (value.status === 'accepted' || (!human && editing())))
                 poll(componentId);
         }
         catch (e) {
-            failure = e instanceof Error ? e.message : String(e);
+            if (current()) failure = e instanceof Error ? e.message : String(e);
         }
         finally {
             if (human)
                 pending = false;
+            if (pendingArtifact) poll(pendingArtifact.componentId);
+            else if (pendingProcess) poll(pendingProcess);
             if (human || (!pending && !editing()))
                 render();
         }
     }
+    function questionBox() {
+        const componentId = selected, view = chatViews.get(componentId);
+        const scope = JSON.stringify([componentId, view]);
+        const section = el('section', undefined, 'ask-question');
+        section.append(el('h2', 'Ask question'));
+        const form = el('form'), input = el('input');
+        input.placeholder = 'Ask about this view';
+        input.required = true;
+        input.maxLength = 4000;
+        input.value = chatDraft;
+        input.setAttribute('aria-label', 'Ask question');
+        input.oninput = () => { chatDraft = input.value; };
+        const ask = el('button', 'Send');
+        ask.type = 'submit';
+        ask.disabled = pending;
+        form.append(input, ask);
+        form.onsubmit = async event => {
+            event.preventDefault();
+            if (pending || disposed || !input.value.trim()) return;
+            const text = input.value.trim();
+            chatDraft = input.value;
+            pending = true;
+            failure = '';
+            clearTimeout(timer);
+            render();
+            try {
+                await backgroundRequest;
+                if (disposed) return;
+                clearTimeout(timer);
+                const context = {componentId, runId: process.runId};
+                if (view) context.view = view;
+                const value = await send({type: 'chat', definitionRevision: revision, text, context});
+                if (chatDraft.trim() === text) chatDraft = '';
+                chatAnswer = {scope, text: value.message};
+                if (value.status === 'accepted') poll();
+            } catch (error) {
+                failure = error instanceof Error ? error.message : String(error);
+            } finally {
+                pending = false;
+                if (pendingArtifact) poll(pendingArtifact.componentId);
+                else if (pendingProcess) poll(pendingProcess);
+                render();
+            }
+        };
+        section.append(form);
+        const answer = el('div', undefined, 'question-answer');
+        answer.setAttribute('aria-live', 'polite');
+        if (chatAnswer?.scope === scope && chatAnswer.text) answer.append(el('p', chatAnswer.text));
+        section.append(answer);
+        return section;
+    }
     function render() {
-        if (!definition)
+        if (disposed || !definition)
             return;
+        clearTimeout(readinessTimer);
+        renderedActionKeys.clear();
         target.replaceChildren();
-        const nav = el('nav');
+        target.append(questionBox());
+        const nav = el('nav'), readiness = readinessComponents();
         for (const c of definition.components) {
-            const b = el('button', c.label, selected === c.id ? '' : 'secondary');
+            const b = el('button', readiness.has(c.id) && !c.dataPreparation ? c.actions.display?.label || 'Data readiness' : c.label, selected === c.id ? '' : 'secondary');
             b.disabled = pending;
             b.onclick = () => { selected = c.id; render(); void invoke(c.id, 'display'); };
             nav.append(b);
         }
         target.append(nav);
+        if (readiness.has(selected)) target.append(readinessCard());
         if (failure) {
             const alert = el('p', failure, 'error');
             alert.setAttribute('role', 'alert');
             target.append(alert);
         }
-        if (pending || last.status === 'accepted') {
-            const status = el('p', `Agent is working${process.completed !== undefined ? ` · ${process.completed} / ${process.total}` : ''}…`, 'status');
+        if (pending || pendingProcess || last.status === 'accepted') {
+            const status = el('p', undefined, 'status'), spinner = el('span', undefined, 'spinner');
+            spinner.setAttribute('aria-hidden', 'true');
+            status.append(spinner, document.createTextNode(`Agent is working${process.completed !== undefined ? ` · ${process.completed} / ${process.total}` : ''}… Please wait.`));
             status.setAttribute('role', 'status');
+            status.setAttribute('aria-live', 'polite');
             target.append(status);
         }
         const cdef = definition.components.find(c => c.id === selected);
@@ -229,12 +454,14 @@ export async function a2appClient(appId, target, chart, initialCatalog = 'https:
                             option.value = choice.value;
                             input.append(option);
                         }
+                        input.disabled = pending || !!pendingProcess;
                         input.value = bound(binding, model)?.[0] ?? '';
                         input.onchange = () => write(model, binding.path, [input.value]);
                         box.append(input);
                     }
                     else {
                         const input = el('input');
+                        input.disabled = pending || !!pendingProcess;
                         input.type = kind === 'CheckBox' ? 'checkbox' : p.textFieldType === 'number' ? 'number' : 'text';
                         input.setAttribute('aria-label', label);
                         if (kind === 'CheckBox') {
@@ -254,7 +481,7 @@ export async function a2appClient(appId, target, chart, initialCatalog = 'https:
                         throw new Error('View references an undeclared action');
                     const button = el('button');
                     button.append(component(p.child));
-                    button.disabled = pending;
+                    button.disabled = pending || (!!pendingProcess && cdef.actions[aid].effect !== 'read');
                     button.onclick = () => {
                         const args = {};
                         for (const entry of p.action.context || []) {
@@ -279,7 +506,7 @@ export async function a2appClient(appId, target, chart, initialCatalog = 'https:
                         ? new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(p.value) : String(p.value)));
                 }
                 else if (kind === 'Action')
-                    box = actionControl(p.componentId, p.actionId, p.arguments, p.defaults);
+                    box = actionControl(p.componentId, p.actionId, p.arguments, p.defaults, p.choices, id);
                 else if (kind === 'BarChart') {
                     box = chart(p);
                 }
@@ -308,7 +535,7 @@ export async function a2appClient(appId, target, chart, initialCatalog = 'https:
                             for (const [key, val] of Object.entries(p.rowAction.arguments))
                                 args[key] = typeof val === 'string' && val.startsWith('$row.') ? row[val.slice(5)] : val;
                             const td = el('td');
-                            td.append(actionControl(p.rowAction.componentId, p.rowAction.actionId, args));
+                            td.append(actionControl(p.rowAction.componentId, p.rowAction.actionId, args, undefined, undefined, id));
                             tr.append(td);
                         }
                         tbody.append(tr);
@@ -323,84 +550,121 @@ export async function a2appClient(appId, target, chart, initialCatalog = 'https:
             }
             target.append(component(roots.get(selected) || 'root'));
         }
-        function actionControl(cid, aid, bound, defaults = {}) {
-            const action = definition.components.find(c => c.id === cid)?.actions[aid];
-            if (!action)
-                throw new Error('View references an undeclared action');
-            const form = el('form'), inputs = new Map();
-            for (const [key, schema] of Object.entries(action.inputSchema.properties)) {
-                if (key in bound)
-                    continue;
-                const control = schema.enum ? el('select') : el('input');
-                if (schema.enum)
-                    for (const value of schema.enum) {
-                        const option = el('option', value);
-                        option.value = value;
-                        control.append(option);
-                    }
-                else if (control instanceof HTMLInputElement) {
-                    control.type = schema.type === 'boolean' ? 'checkbox' : (['integer', 'number'].includes(schema.type) ? 'number' : 'text');
-                    control.placeholder = schema.description || key;
-                    if (schema.maxLength)
-                        control.maxLength = schema.maxLength;
-                }
-                if (schema.type === 'boolean' && control instanceof HTMLInputElement)
-                    control.checked = defaults[key] === true;
-                else if (key in defaults)
-                    control.value = String(defaults[key]);
-                control.required = schema.type !== 'boolean' && !!action.inputSchema.required?.includes(key);
-                control.setAttribute('aria-label', key);
-                const label = el('label', key.replaceAll(/([A-Z])/g, ' $1'));
-                label.append(control);
-                form.append(label);
-                inputs.set(key, control);
+        function actionControl(cid, aid, boundArgs = {}, defaults = {}, choices = {}, sourceId = cid + '.' + aid) {
+          const action = definition.components.find(c => c.id === cid)?.actions[aid];
+          if (!action) throw new Error('View references an undeclared action');
+          const invalid = () => { throw new Error('Invalid app action trigger or input'); };
+          const object = value => value && typeof value === 'object' && !Array.isArray(value);
+          if (!object(boundArgs) || !object(defaults) || !object(choices)) invalid();
+          const properties = action.inputSchema.properties ?? {};
+          if (!object(properties)) invalid();
+          const legacy = action.trigger === undefined;
+          const trigger = legacy ? {type: 'button-click'} : action.trigger;
+          if (!object(trigger) || typeof trigger.type !== 'string'
+              || !['button-click', 'form-submit', 'selection-change'].includes(trigger.type)
+              || Object.keys(trigger).some(key => key !== 'type' && !(trigger.type === 'selection-change' && key === 'input'))) invalid();
+          const scalar = (value, schema) => schema.type === 'string' ? typeof value === 'string'
+            : schema.type === 'boolean' ? typeof value === 'boolean'
+            : ['number', 'integer'].includes(schema.type) && typeof value === 'number' && Number.isFinite(value)
+              && (schema.type !== 'integer' || Number.isInteger(value));
+          if (trigger.type === 'selection-change' && (action.effect !== 'read' || typeof trigger.input !== 'string' || !trigger.input
+              || !Object.hasOwn(properties, trigger.input) || Object.hasOwn(boundArgs, trigger.input)
+              || !['string', 'number', 'integer', 'boolean'].includes(properties[trigger.input].type))) invalid();
+          if (Object.keys(choices).some(key => !Object.hasOwn(properties, key) || Object.hasOwn(boundArgs, key))) invalid();
+          const key = JSON.stringify([selected, sourceId, cid, aid, boundArgs]);
+          if (!actionDrafts.has(key)) actionDrafts.set(key, {});
+          const draft = actionDrafts.get(key), form = el('form'), inputs = new Map();
+          if (trigger.type === 'selection-change' && Object.hasOwn(defaults, trigger.input)
+              && selectionDefaults.get(key) !== defaults) {
+            // Reconcile a new native view, without resetting a choice on local rerenders.
+            draft[trigger.input] = defaults[trigger.input];
+            selectionDefaults.set(key, defaults);
+          }
+          for (const [field, schema] of Object.entries(properties)) {
+            if (Object.hasOwn(boundArgs, field)) continue;
+            pathKeys('/' + field);
+            if (!['string', 'number', 'integer', 'boolean'].includes(schema.type)) invalid();
+            const options = Object.hasOwn(choices, field) ? choices[field]
+              : schema.enum?.map(value => ({label: String(value), value}));
+            if (options !== undefined && (!Array.isArray(options) || !options.length
+                || options.some(option => !object(option) || Object.keys(option).some(name => !['label', 'value'].includes(name))
+                  || typeof option.label !== 'string' || !scalar(option.value, schema)
+                  || (schema.enum && !schema.enum.some(value => Object.is(value, option.value))))
+                || new Set(options.map(option => JSON.stringify(option.value))).size !== options.length)) invalid();
+            if (!Object.hasOwn(draft, field)) draft[field] = Object.hasOwn(defaults, field) ? defaults[field]
+              : options ? options[0].value : schema.type === 'boolean' ? false : '';
+            const control = el(options ? 'select' : 'input');
+            let value;
+            if (options) {
+              for (const [index, option] of options.entries()) {
+                const node = el('option', option.label); node.value = String(index); control.append(node);
+              }
+              let selectedIndex = options.findIndex(option => Object.is(option.value, draft[field]));
+              if (selectedIndex < 0) {
+                // A refreshed option list may remove a saved draft; restoring is not a user action.
+                const fallback = Object.hasOwn(defaults, field) ? defaults[field] : options[0].value;
+                selectedIndex = options.findIndex(option => Object.is(option.value, fallback));
+                if (selectedIndex < 0) invalid();
+                draft[field] = fallback;
+              }
+              control.value = String(selectedIndex);
+              value = () => options.find((_option, index) => String(index) === control.value)?.value;
+            } else {
+              control.type = schema.type === 'boolean' ? 'checkbox' : ['integer', 'number'].includes(schema.type) ? 'number' : 'text';
+              if (schema.type === 'boolean') control.checked = draft[field] === true;
+              else control.value = String(draft[field]);
+              if (schema.minLength !== undefined) control.minLength = schema.minLength;
+              if (schema.maxLength !== undefined) control.maxLength = schema.maxLength;
+              if (schema.minimum !== undefined) control.min = String(schema.minimum);
+              if (schema.maximum !== undefined) control.max = String(schema.maximum);
+              if (['integer', 'number'].includes(schema.type)) control.step = schema.type === 'integer' ? '1' : 'any';
+              value = () => schema.type === 'boolean' ? control.checked
+                : control.value === '' ? '' : ['integer', 'number'].includes(schema.type) ? Number(control.value) : control.value;
             }
-            const b = el('button', action.label);
-            b.type = 'submit';
-            b.disabled = pending;
-            form.append(b);
-            form.onsubmit = e => { e.preventDefault(); const args = { ...bound }; for (const [key, input] of inputs) {
-                const kind = action.inputSchema.properties[key].type;
-                if (kind === 'boolean') {
-                    args[key] = input instanceof HTMLInputElement ? input.checked : input.value === 'true';
-                    continue;
-                }
-                if (!input.value && !input.required)
-                    continue;
-                args[key] = ['integer', 'number'].includes(kind) ? Number(input.value) : input.value;
-            } void invoke(cid, aid, args); };
-            return form;
+            control.required = schema.type !== 'boolean' && !!action.inputSchema.required?.includes(field);
+            control.disabled = (pending && !(trigger.type === 'selection-change' && selectionRunning))
+              || (!!pendingProcess && action.effect !== 'read');
+            control.setAttribute('aria-label', field);
+            const label = el('label', schema.description || field.replaceAll(/([A-Z])/g, ' $1'));
+            label.append(control); form.append(label); inputs.set(field, {control, value});
+            const remember = () => { draft[field] = value(); };
+            control.oninput = remember;
+            control.onchange = () => {
+              remember();
+              if (trigger.type === 'selection-change' && trigger.input === field) submit();
+            };
+          }
+          if (trigger.type === 'selection-change' && !inputs.get(trigger.input)?.control.matches('select')) invalid();
+          function submit() {
+            if (disposed || (pending && !(trigger.type === 'selection-change' && selectionRunning))
+                || (pendingProcess && action.effect !== 'read')) return;
+            if (form.reportValidity && !form.reportValidity()) return;
+            const args = {...boundArgs};
+            for (const [field, {control, value}] of inputs) {
+              const input = value(), schema = properties[field];
+              if (input === '' && !control.required && schema.type !== 'boolean' && !control.matches('select')) continue;
+              if (!scalar(input, schema)) invalid();
+              args[field] = input; draft[field] = input;
+            }
+            const event = {name: cid + '.' + aid, surfaceId: cid, sourceComponentId: sourceId,
+              timestamp: new Date().toISOString(), context: args};
+            if (trigger.type === 'selection-change') queueSelection(key, cid, aid, args, event);
+            else void invoke(cid, aid, args, true, event);
+          }
+          form.onsubmit = event => {
+            event.preventDefault();
+            if (legacy || trigger.type === 'form-submit') submit();
+          };
+          if (trigger.type !== 'selection-change') {
+            const button = el('button', action.label);
+            button.type = legacy || trigger.type === 'form-submit' ? 'submit' : 'button';
+            button.disabled = pending || (!!pendingProcess && action.effect !== 'read');
+            if (button.type === 'button') button.onclick = submit;
+            form.append(button);
+          }
+          renderedActionKeys.add(key);
+          return form;
         }
-        const chat = el('details');
-        chat.append(el('summary', 'Chat with this agent · read-only'));
-        const form = el('form'), input = el('input');
-        input.placeholder = 'Ask about the saved results or available capabilities';
-        input.required = true;
-        input.maxLength = 4000;
-        input.setAttribute('aria-label', 'Chat message');
-        const ask = el('button', 'Send');
-        ask.type = 'submit';
-        ask.disabled = pending;
-        form.append(input, ask);
-        form.onsubmit = e => {
-            e.preventDefault();
-            if (pending)
-                return;
-            pending = true;
-            failure = '';
-            const text = input.value;
-            clearTimeout(timer);
-            render();
-            void (async () => { await backgroundRequest; clearTimeout(timer); return send({ type: 'chat', definitionRevision: revision, text, context: { componentId: selected, runId: process.runId } }); })()
-                .then(v => { chatAnswer = v.message; if (v.status === 'accepted')
-                poll(); }).catch(e => { failure = String(e); }).finally(() => { pending = false; render(); });
-        };
-        chat.append(form);
-        if (chatAnswer) {
-            chat.open = true;
-            chat.append(el('p', chatAnswer));
-        }
-        target.append(chat);
         const info = el('details');
         info.append(el('summary', 'A2App contract and runtime details'), el('pre', JSON.stringify({ definitionRevision: revision, process, telemetry: last.telemetry, lastRequest, lastUserAction, definition }, null, 2)));
         if (warning)
@@ -409,12 +673,17 @@ export async function a2appClient(appId, target, chart, initialCatalog = 'https:
     }
     try {
         await send({ type: 'command', componentId: '@app', actionId: 'initialize', arguments: {}, presentation: { a2uiVersion: '0.8', catalogId: initialCatalog } });
+        if (disposed) return dispose;
         selected = definition.components[0].id;
         render();
         if (last.status === 'accepted')
             poll();
+        else if (definition.components[0].actions.display?.effect === 'read'
+            && (!surfaces.has(selected) || !roots.has(selected)))
+            await invoke(selected, 'display');
     }
     catch (e) {
-        target.replaceChildren(el('p', e instanceof Error ? e.message : String(e), 'error'));
+        if (!disposed) target.replaceChildren(el('p', e instanceof Error ? e.message : String(e), 'error'));
     }
+    return dispose;
 }

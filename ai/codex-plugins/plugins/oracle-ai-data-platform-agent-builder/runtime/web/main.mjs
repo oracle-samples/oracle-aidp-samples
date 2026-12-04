@@ -12,7 +12,7 @@ try {
   const title = typeof config.title === 'string' ? config.title : 'Agent application';
   document.title = title;
   document.querySelector('#title').textContent = title;
-  await a2appClient(config.agentKey, target, chart, config.catalogId);
+  await a2appClient(config.agentKey, target, chart, config.catalogId, {timeZone: config.displayTimeZone});
 } catch (error) {
   const alert = document.createElement('p');
   alert.className = 'error';

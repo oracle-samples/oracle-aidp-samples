@@ -9,8 +9,9 @@ MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 
 
 class OciTransport:
-    def __init__(self, config, run=subprocess.run):
+    def __init__(self, config, run=subprocess.run, *, read_timeout=180, timeout_retries=0):
         self.config, self.run = config, run
+        self.read_timeout, self.timeout_retries = read_timeout, timeout_retries
 
     def __call__(self, method, url, body=None, *, headers=None):
         endpoint = self.config.endpoint
@@ -32,7 +33,7 @@ class OciTransport:
         command = ['oci', '--profile', values['ociProfile'], '--auth', values['authType'],
                    '--region', values['region'], 'raw-request', '--http-method', method,
                    '--target-uri', url, '--output', 'json', '--connection-timeout', '10',
-                   '--read-timeout', '180', '--max-retries', '0']
+                   '--read-timeout', str(self.read_timeout), '--max-retries', '0']
         if values.get('ociConfigFile'):
             command[1:1] = ['--config-file', str(Path(values['ociConfigFile']).expanduser())]
         if headers:
@@ -43,19 +44,28 @@ class OciTransport:
                 request.write_text(json.dumps(body, allow_nan=False), encoding='utf-8')
                 request.chmod(0o600)
                 command += ['--request-body', 'file://' + str(request)]
-            try:
-                result = self.run(command, stdin=subprocess.DEVNULL, capture_output=True,
-                                  timeout=200, check=False)
-            except FileNotFoundError:
-                raise ValueError('OCI CLI is required; install it and configure the selected profile') from None
-            except (OSError, subprocess.TimeoutExpired):
-                raise ValueError('Agent request timed out; inspect status before retrying a process action') from None
-        if result.returncode:
-            # CLI diagnostics can contain signed headers; never relay them.
-            diagnostic = result.stderr[:MAX_RESPONSE_BYTES] + result.stdout[:MAX_RESPONSE_BYTES]
-            if re.search(rb'(?i)(expired|notauthenticated|security.token)', diagnostic):
-                raise ValueError('OCI authentication is unavailable or expired; renew the configured profile')
-            raise ValueError('OCI CLI agent request failed; inspect OCI configuration and service status')
+            for attempt in range(self.timeout_retries + 1):
+                try:
+                    result = self.run(command, stdin=subprocess.DEVNULL, capture_output=True,
+                                      timeout=self.read_timeout + 20, check=False)
+                except FileNotFoundError:
+                    raise ValueError('OCI CLI is required; install it and configure the selected profile') from None
+                except subprocess.TimeoutExpired:
+                    if attempt < self.timeout_retries:
+                        continue
+                    raise ValueError('Agent request timed out; inspect status before retrying a process action') from None
+                except OSError:
+                    raise ValueError('Agent request timed out; inspect status before retrying a process action') from None
+                if not result.returncode:
+                    break
+                # CLI diagnostics can contain signed headers; never relay them.
+                diagnostic = result.stderr[:MAX_RESPONSE_BYTES] + result.stdout[:MAX_RESPONSE_BYTES]
+                if re.search(rb'(?i)(expired|notauthenticated|security.token)', diagnostic):
+                    raise ValueError('OCI authentication is unavailable or expired; renew the configured profile')
+                if attempt < self.timeout_retries and re.search(
+                        rb'(?i)(ReadTimeout|ConnectTimeout|read timed out|connection timed out|read operation timed out)', diagnostic):
+                    continue
+                raise ValueError('OCI CLI agent request failed; inspect OCI configuration and service status')
         if len(result.stdout) > MAX_RESPONSE_BYTES:
             raise ValueError('Agent response exceeds the client byte limit')
         try:

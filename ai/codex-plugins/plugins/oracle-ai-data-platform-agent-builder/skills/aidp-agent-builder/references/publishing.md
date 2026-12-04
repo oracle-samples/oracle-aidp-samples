@@ -67,11 +67,35 @@ or platform-service patches.
 
 ## Current source, history and readiness
 
-Keep current entrypoint, helpers, JSON definitions, requirements, contracts and
-tool artifact in one readable home. If retaining saved builds, give directories
-readable names with full source/runtime revision IDs in metadata. Keep current
-and archived package references coherent. Never copy old history recursively
-inside a new snapshot. Do not reset an existing process for file organization.
+AIDP recursively collects the directory selected by `codePathInfo`; upload
+include filters do not exclude old descendants already in that directory.
+Keep only the current explicit runtime files in the code home: entrypoint,
+helpers, JSON definitions, requirements, contracts and tool artifact. The
+`agent-source.zip` deployment bundle contains those current files, not history.
+
+The publisher separates runtime and archive uploads. For a selected code home
+`/Workspace/my-agent`, archives live in the sibling workspace-volume directory
+`/Workspace/my-agent_history/versions/build-001/`. Both upload plans use the
+local `workspace/` directory, with disjoint allowlists: `runtimeUploadFiles`
+contains current files and `archiveUploadFiles` contains `versions/...` paths.
+`uploadFiles` remains the full local inventory, not the runtime upload list.
+`archive-upload-request.json` records the separate `upload-archives` operation;
+agent creation waits for both uploads. Local `archivePath` remains
+`versions/build-001`; remote `workspaceArchivePath` records the history path.
+Keep full source/runtime revisions in saved metadata.
+
+For new agents, keep prepared datasets/manifests/claims in a separate app-owned
+volume root outside the code prefix as well. Source definitions and prepared
+result schemas remain runtime files; actual prepared data is not source code.
+When refining an existing agent, preserve its prepared paths and saved-review
+bindings. Do not move or delete evidence merely to reorganize deployment files.
+Move existing archives outside the code prefix only through an authorized
+workspace-volume operation, preserve their bytes and verify the resulting
+paths/hashes. Do not delete history or rewrite old snapshots. Legacy archive
+manifests may retain their original `packagePath` strings; preserve those bytes.
+Verify the remote code prefix, not only the new upload list, before deploying.
+To restore history, stage only the selected build's explicit runtime with verified
+paths; never deploy the history root.
 
 Check the real deployment and Agent Card/endpoint, not an old Active field.
 Verify model-free initialization where designed, real bounded data, supported

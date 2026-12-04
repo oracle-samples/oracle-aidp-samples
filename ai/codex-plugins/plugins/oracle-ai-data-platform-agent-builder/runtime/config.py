@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from a2app_protocol import validate_definition
 
@@ -62,7 +63,7 @@ def load_configuration(filename):
     values = json.loads(filename.read_text(encoding='utf-8'))
     required = {'endpoint', 'agentKey', 'workspaceKey', 'runtimeRevision', 'definitionFile',
                 'stateDirectory', 'ociProfile', 'region'}
-    optional = {'authType', 'ociConfigFile', 'expectedHostname', 'agentCardUrl', 'title'}
+    optional = {'authType', 'ociConfigFile', 'expectedHostname', 'agentCardUrl', 'title', 'displayTimeZone'}
     if not isinstance(values, dict) or not required <= values.keys() or set(values) - required - optional:
         raise ValueError('Configuration requires exactly the documented target and client fields')
     for key in required:
@@ -87,6 +88,14 @@ def load_configuration(filename):
         if (card.scheme != 'https' or card.netloc != endpoint.netloc or card.username or
                 card.password or card.query or card.fragment or not card.path.startswith(endpoint.path.rstrip('/') + '/')):
             raise ValueError('agentCardUrl must be advertised under the configured A2A endpoint')
+    if 'displayTimeZone' in values:
+        zone = values['displayTimeZone']
+        if not isinstance(zone, str) or not zone.strip():
+            raise ValueError('displayTimeZone must be a supported IANA time zone')
+        try:
+            ZoneInfo(zone)
+        except (ZoneInfoNotFoundError, ValueError):
+            raise ValueError('displayTimeZone must be a supported IANA time zone') from None
     values.setdefault('authType', 'security_token')
     if values['authType'] not in {'api_key', 'security_token', 'instance_principal', 'resource_principal'}:
         raise ValueError('Unsupported OCI authentication type')
