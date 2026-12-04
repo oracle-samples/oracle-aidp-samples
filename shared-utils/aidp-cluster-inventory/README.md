@@ -3,7 +3,9 @@
 `aidp_cluster_inventory.py` is a single-file, read-only script that lists every
 workspace of one Oracle AI Data Platform (AIDP) instance and every compute
 cluster in each workspace, and writes a formatted Excel workbook with each
-cluster's configuration — plus derived sizing and cost columns.
+cluster's configuration — plus derived sizing and cost columns. The sheets are
+native Excel tables (banded rows, filter buttons, pivot-ready) with a frozen
+styled header, state colors, auto-sized columns and numeric formats.
 
 Typical uses: a fleet/capacity review ("what is running, how big, who created
 it"), a cost review before right-sizing, or an environment snapshot to attach

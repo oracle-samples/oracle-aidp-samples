@@ -216,13 +216,21 @@ def workspace_summary(rows: list[dict]) -> list[dict]:
 HEADER_FILL = "305496"      # dark blue
 STATE_FILLS = {"ACTIVE": "C6EFCE", "FAILED": "FFC7CE", "DELETING": "FFC7CE"}
 MAX_COL_WIDTH = 48
+TABLE_STYLE = "TableStyleMedium2"   # blue, banded rows (rendered by Excel)
+NUMBER_FORMATS = {"Est. USD/h (min scale)": "0.000",
+                  "Est. USD/h (max scale)": "0.000",
+                  "Max Mem (GB)": "#,##0", "Max OCPUs": "#,##0",
+                  "Max Spark Slots": "#,##0"}
 
 
-def _write_sheet(ws, headers: list[str], rows: list[list]):
+def _write_sheet(ws, headers: list[str], rows: list[list],
+                 table_name: str | None = None):
     from openpyxl.styles import Alignment, Font, PatternFill
     from openpyxl.utils import get_column_letter
 
     ws.append(headers)
+    # Explicit header style so the sheet also looks right in viewers that
+    # don't render Excel table styles (Numbers, LibreOffice, Sheets).
     for cell in ws[1]:
         cell.font = Font(bold=True, color="FFFFFF")
         cell.fill = PatternFill("solid", fgColor=HEADER_FILL)
@@ -236,6 +244,10 @@ def _write_sheet(ws, headers: list[str], rows: list[list]):
             if fill:
                 ws.cell(r, col).fill = PatternFill("solid", fgColor=fill)
     for i, header in enumerate(headers, 1):
+        fmt = NUMBER_FORMATS.get(header)
+        if fmt:
+            for r in range(2, ws.max_row + 1):
+                ws.cell(r, i).number_format = fmt
         width = max([len(str(header))] +
                     [len(str(v)) for v in
                      [ws.cell(r, i).value for r in range(2, ws.max_row + 1)]
@@ -243,7 +255,16 @@ def _write_sheet(ws, headers: list[str], rows: list[list]):
         ws.column_dimensions[get_column_letter(i)].width = min(width + 3,
                                                                MAX_COL_WIDTH)
     ws.freeze_panes = "A2"
-    if rows:
+    if rows and table_name:
+        # A native Excel table: banded rows, styled header, filter buttons,
+        # and ready to point a pivot table at.
+        from openpyxl.worksheet.table import Table, TableStyleInfo
+
+        table = Table(displayName=table_name, ref=ws.dimensions)
+        table.tableStyleInfo = TableStyleInfo(name=TABLE_STYLE,
+                                              showRowStripes=True)
+        ws.add_table(table)
+    elif rows:
         ws.auto_filter.ref = ws.dimensions
 
 
@@ -251,13 +272,15 @@ def build_workbook(rows: list[dict], errors: list[str], meta: dict):
     from openpyxl import Workbook
 
     wb = Workbook()
-    _write_sheet(wb.active, COLUMNS, [[r[c] for c in COLUMNS] for r in rows])
     wb.active.title = "Clusters"
+    _write_sheet(wb.active, COLUMNS, [[r[c] for c in COLUMNS] for r in rows],
+                 table_name="Clusters")
 
     summary = workspace_summary(rows)
     sum_cols = list(summary[0].keys()) if summary else ["Workspace"]
     _write_sheet(wb.create_sheet("Workspaces"), sum_cols,
-                 [[s[c] for c in sum_cols] for s in summary])
+                 [[s[c] for c in sum_cols] for s in summary],
+                 table_name="Workspaces")
 
     info = [("Generated (UTC)", meta.get("generated")),
             ("AIDP instance", meta.get("instance")),

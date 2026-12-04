@@ -116,5 +116,9 @@ def test_workbook_sheets_headers_and_rows(tmp_path):
     assert wb2.sheetnames == ["Clusters", "Workspaces", "Info"]
     assert [c.value for c in wb2["Clusters"][1]] == inv.COLUMNS
     assert wb2["Clusters"].max_row == 2
+    assert "Clusters" in wb2["Clusters"].tables          # native Excel table
+    assert "Workspaces" in wb2["Workspaces"].tables
+    cost_col = inv.COLUMNS.index("Est. USD/h (max scale)") + 1
+    assert wb2["Clusters"].cell(2, cost_col).number_format == "0.000"
     info = [(r[0].value, r[1].value) for r in wb2["Info"].iter_rows(min_row=2)]
     assert ("Errors", 1) in info
