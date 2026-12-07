@@ -5,6 +5,23 @@ All notable changes to this plugin are documented here. Format loosely follows [
 ## [Unreleased]
 
 ### Fixed (fix-forward on 0.3.0)
+- **Dependency-confusion guard in `%pip` handling**: a pip install that names
+  a custom index or wheel source (`-i/--index-url`, `--extra-index-url`,
+  `-f/--find-links`, spaced / `=` / attached forms) never projects its bare
+  package names for installation — resolving them against the DEFAULT index
+  would fetch whatever same-named distribution public PyPI carries. The gap is
+  reported as an unresolved finding, not silently dropped.
+- **The sensitive-info scan tool no longer echoes matched text** into model
+  context: it reports pattern type, cell index and 1-based line number only,
+  so a credential found in a notebook is never itself sent to the model
+  provider.
+- **Unmapped import names never leave the machine**: PyPI is consulted only to
+  validate curated mappings; the speculative `google → google-cloud-storage`
+  mapping is removed (shared namespace — no single package can be inferred).
+- Three residual source-workspace name fragments (an internal endpoint
+  alias, a workspace folder fragment, a job-name fragment) replaced with
+  neutral fixtures in regex and prose sites; PRIVACY.md now names the
+  curated-only PyPI validation and exactly what reaches the model provider.
 - Restored the 0.2.x curated-only dependency rule lost in the engine re-sync:
   an import name with no curated mapping is never installed just because a
   same-named PyPI package exists (pinned by `tests/test_curated_pip_mappings.py`).

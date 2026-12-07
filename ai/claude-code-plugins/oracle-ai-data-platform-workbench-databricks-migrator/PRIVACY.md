@@ -37,7 +37,8 @@ All of this is under **your own** credentials, against **your own** infrastructu
 
 - **No telemetry.** The plugin sends nothing to the author or to any third party. No analytics, no error reporting, no usage metrics.
 - **No credential collection.** OCI authentication, Databricks PATs, and `ANTHROPIC_API_KEY` are read from **your** local environment by the bundled engine. The plugin cannot collect or transmit them.
-- **No phone-home.** The skills make no outbound calls to the author. Every network call goes to **your** Databricks workspace, **your** AIDP REST endpoint, and Anthropic's API under **your** key.
+- **No phone-home.** The skills make no outbound calls to the author. The engine's network destinations are: **your** Databricks workspace, **your** AIDP REST endpoint, Anthropic's API under **your** key, and the **public PyPI index** (used only to validate the names of the engine's own curated import→package mappings — an import name found in your notebooks that has no curated mapping is never sent to PyPI and never auto-installed).
+- **What reaches the model provider.** Model requests carry notebook source and paths and, through tool results, cell output and error text — cell output can include table schemas and data rows from your workspace. The sensitive-info scan tool reports pattern type, cell index and line number only; the matched text (a credential, token or endpoint) is never echoed into model context. Provider data-handling is governed by your own Anthropic account terms.
 
 ## Data flow
 

@@ -33,16 +33,27 @@ def _fresh(monkeypatch, exists):
     monkeypatch.setattr(cl, "_pypi_reachable", lambda: True)
 
 
-def test_unmapped_name_on_pypi_is_not_installed(monkeypatch, capsys):
-    _fresh(monkeypatch, exists=True)
+def test_unmapped_name_is_not_installed_and_never_leaves_the_box(monkeypatch, capsys):
+    """An unmapped import is never installed — and the (possibly internal)
+    name is never sent to pypi.org just to pick a log message (#184 nit)."""
+    calls = []
+    monkeypatch.setattr(cl, "_pypi_cache", {})
+    monkeypatch.setattr(cl, "_pypi_exists", lambda name: calls.append(name) or True)
+    monkeypatch.setattr(cl, "_pypi_reachable", lambda: calls.append("HEAD") or True)
     assert cl._resolve_pip_name("totally_unmapped_import") is None
-    assert "will NOT be installed automatically" in capsys.readouterr().out
+    assert "NOT installed" in capsys.readouterr().out
+    assert calls == []  # no network decision, no name egress
 
 
-def test_unmapped_name_not_on_pypi_is_not_installed(monkeypatch, capsys):
-    _fresh(monkeypatch, exists=False)
-    assert cl._resolve_pip_name("no_such_pkg_anywhere") is None
-    assert "not installed" in capsys.readouterr().out
+def test_google_namespace_is_not_guessed(monkeypatch, capsys):
+    """google.* is a shared namespace (protobuf, bigquery, storage, …): no
+    single package can be inferred, so 'google' must stay unmapped — the old
+    google→google-cloud-storage guess installed the storage client for ANY
+    missing google.* import (#184 should-fix 5)."""
+    _fresh(monkeypatch, exists=True)
+    assert "google" not in cl._IMPORT_TO_PIP
+    assert cl._resolve_pip_name("google") is None
+    assert "NOT installed" in capsys.readouterr().out
 
 
 def test_curated_mapping_still_resolves(monkeypatch):
