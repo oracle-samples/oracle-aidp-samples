@@ -3,8 +3,8 @@
 `aidp_cluster_inventory.py` is a single-file, read-only script that lists every
 workspace of one Oracle AI Data Platform (AIDP) instance and every compute
 cluster in each workspace, and writes a formatted Excel workbook with each
-cluster's configuration — plus derived sizing and cost columns. The sheets are
-native Excel tables (banded rows, filter buttons, pivot-ready) with a frozen
+cluster's configuration — plus derived sizing and cost columns. The Clusters
+and Workspaces sheets are native Excel tables (banded rows, filter buttons, pivot-ready) with a frozen
 styled header, state colors, auto-sized columns and numeric formats.
 
 Typical uses: a fleet/capacity review ("what is running, how big, who created
@@ -37,14 +37,24 @@ administrator and ask for the workbook back.
     included).
   - **Est. USD/h (min / max scale)** — optional list-price estimate from the
     rates in the configuration block. See the caveat below.
-  - **Replicas** — AI-compute replica counts are reported as-is; they are
-    **not** multiplied into totals, because their sizing semantics are not
-    publicly documented.
+  - **Replicas** — AI-compute replica bounds (`minReplica`/`maxReplica`;
+    unspecified means one replica). Sizing totals (nodes, OCPUs, memory,
+    vCPUs) are multiplied per replica, as the REST reference documents; the
+    **cost estimate stays blank for multi-replica clusters**, because replica
+    pricing is not publicly documented (they are counted under "Clusters w/o
+    Estimate").
+  - Totals are never partial: when a component is unknown (an unrecognized
+    shape, missing sizing), the row's total is blank rather than a
+    driver-only number under a "Max" heading, and the workspace rollup
+    counts it in **Clusters w/ Unknown Size**.
+  - When a per-cluster detail fetch fails, detail-only cells (Auto-Term)
+    show `?` and the Info sheet reports how many detail reads succeeded.
 - **Workspaces** — per-workspace rollup: cluster counts by state, total OCPUs,
   memory, and estimated cost at full scale. Every workspace appears — empty
-  ones with zeros, failed ones flagged in a Status column — so the row count
-  always matches the Info sheet. **Clusters w/o Estimate** counts clusters
-  excluded from the cost total (a workspace with no estimable cluster shows a
+  ones with zero counts, failed ones flagged in a Status column with blank
+  numbers — so the row count always matches the Info sheet. **Clusters w/o
+  Estimate** and **Clusters w/ Unknown Size** count the clusters excluded
+  from the cost and size totals (a workspace with nothing to sum shows a
   blank total, never a misleading 0).
 - **Info** — run metadata, the settings and pricing rates used (so a workbook
   can be audited later), any errors/warnings, and the caveats.
@@ -57,7 +67,9 @@ administrator and ask for the workbook back.
 > [AIDP pricing documentation](https://docs.oracle.com/en/cloud/paas/ai-data-platform/aidug/pricing.html)
 > and your own contract before using them in any decision. The rates used are
 > written to the Info sheet. The estimate is the cluster's hourly list price
-> while running; it says nothing about how many hours it runs.
+> while running; it says nothing about how many hours it runs. Clusters with
+> more than one AI Compute replica are sized but not priced (replica pricing
+> is not publicly documented).
 
 ## Prerequisites
 
@@ -87,8 +99,8 @@ Edit the `CONFIGURATION` block at the top of the script:
 | `OCI_PROFILE` | `DEFAULT` | Profile in the OCI configuration file. |
 | `AUTH` | auto | `api_key` or `security_token`; set explicitly when your profile inherits a stale `security_token_file` from `[DEFAULT]`. |
 | `OUTPUT_XLSX` | auto-named | Output path for the workbook (overwritten if present). |
-| `WORKSPACE_FILTER` | all | Only these workspace names (case-insensitive). Matching none is an error, not an empty workbook. |
-| `FETCH_CLUSTER_DETAILS` | `True` | Also GET each cluster: the list response omits some fields (observed live: `autoTerminationMinutes`). One extra read-only call per cluster; set `False` for very large fleets. |
+| `WORKSPACE_FILTER` | all | Only these workspace names (case-insensitive). Matching none is an error, not an empty workbook; names that match nothing are warned about and listed on the Info sheet. |
+| `FETCH_CLUSTER_DETAILS` | `True` | Also GET each cluster: the list response omits some fields (observed live: `autoTerminationMinutes`). One extra read-only call per cluster; set `False` for very large fleets. A failed detail read marks the row's detail-only cells with `?`; the Info sheet shows how many detail reads succeeded. |
 | `VCPU_PER_OCPU` | ARM=1, AMD/Intel=2 | vCPUs per OCPU per shape family; the defaults match the clusters we verified live as of 2026-10. Confirm on your own clusters (`lscpu` on a running cluster) and adjust if they differ. |
 | `INCLUDE_COST_ESTIMATE` | `True` | Add the estimated USD/h columns (off: the columns and their notes disappear). |
 | `RATE_PER_OCPU_HOUR` etc. | list rates, 2026-12 | Pricing inputs for the estimate; recorded on the Info sheet. |

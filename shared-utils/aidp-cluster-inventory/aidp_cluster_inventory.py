@@ -104,6 +104,10 @@ RATE_PER_GPU_HOUR = 4110                                  # AIDP Units / GPU-hou
 USD_PER_AIDP_UNIT = 0.001
 # ===========================================================================
 
+# The shipped values above (used to tell an edited workbook from a default
+# one on the Info sheet).
+_DEFAULT_PRICING = ({"arm": 27, "amd": 67, "intel": 87}, 3, 4110, 0.001)
+
 API_VERSION = "20260430"
 RETRIES = 3                 # on HTTP 429/5xx and connection errors
 BACKOFF_S = 2
@@ -141,9 +145,10 @@ def node_cost_units(shape: str | None, ocpus, mem, gpus) -> float | None:
     if (gpus or 0) > 0:
         return gpus * RATE_PER_GPU_HOUR
     family = shape_family(shape)
-    if family is None or ocpus is None or mem is None:
+    rate = RATE_PER_OCPU_HOUR.get(family) if family else None
+    if rate is None or ocpus is None or mem is None:
         return None
-    return ocpus * RATE_PER_OCPU_HOUR[family] + mem * RATE_PER_MEMORY_GB_HOUR
+    return ocpus * rate + mem * RATE_PER_MEMORY_GB_HOUR
 
 
 def node_vcpus(shape: str | None, ocpus) -> int | None:
@@ -173,17 +178,17 @@ def to_utc(ts) -> str:
         return ""
 
 
-def _replicas(replica_config: dict | None):
-    """AI-compute replica count(s), reported as-is (see README note)."""
-    if not replica_config:
-        return None
-    lo = (replica_config.get("minReplicaCount")
-          or replica_config.get("replicaCount") or replica_config.get("count"))
-    hi = (replica_config.get("maxReplicaCount")
-          or replica_config.get("replicaCount") or replica_config.get("count"))
+def replica_bounds(replica_config: dict | None) -> tuple[int, int, object]:
+    """(min, max, display) AI-compute replicas, per the REST reference:
+    `minReplica` / `maxReplica`; unspecified means one replica."""
+    rc = replica_config or {}
+    lo = rc.get("minReplica", rc.get("minReplicaCount"))
+    hi = rc.get("maxReplica", rc.get("maxReplicaCount"))
     if lo is None and hi is None:
-        return None
-    return lo if lo == hi else f"{lo}-{hi}"
+        return 1, 1, (None if not rc else 1)
+    lo = lo if lo is not None else 1
+    hi = hi if hi is not None else lo
+    return lo, hi, (lo if lo == hi else f"{lo}-{hi}")
 
 
 def _num(value):
@@ -198,37 +203,58 @@ def derive_row(workspace: dict, cluster: dict) -> dict:
     runtime = cluster.get("clusterRuntimeConfig") or {}
     active = cluster.get("activeClusterResources") or {}
 
-    has_workers = wrk["shape"] is not None and wrk["max"] is not None
-    slots_per_worker = node_vcpus(wrk["shape"], wrk["ocpus"])
+    # Worker scale bounds. Per the REST reference, a present maxWorkerCount
+    # means the cluster auto-scales; min alone is a FIXED worker count.
+    has_workers = wrk["shape"] is not None and (wrk["min"] is not None
+                                                or wrk["max"] is not None)
+    n_min = wrk["min"] if wrk["min"] is not None else wrk["max"]
+    n_max = wrk["max"] if wrk["max"] is not None else wrk["min"]
     autoscaling = ""
-    if has_workers and wrk["min"] is not None:
-        autoscaling = "Yes" if wrk["min"] != wrk["max"] else "No"
+    if has_workers:
+        autoscaling = ("Yes" if (wrk["min"] is not None
+                                 and wrk["max"] is not None
+                                 and wrk["min"] != wrk["max"]) else "No")
+    slots_per_worker = node_vcpus(wrk["shape"], wrk["ocpus"])
+    rep_min, rep_max, rep_display = replica_bounds(cluster.get("replicaConfig"))
 
-    def totals(n_workers):
-        """(nodes, ocpus, mem, vcpus, cost_usd) for the driver + n workers."""
-        if drv["ocpus"] is None:
+    def totals(n_workers, replicas):
+        """(nodes, ocpus, mem, vcpus, cost_usd) for `replicas` x the driver
+        spec + n workers. Any unknown component makes its total None: a
+        partial number under a "Max" heading would read as the real total."""
+        if cluster.get("driverConfig") is None:
             return (None,) * 5
         n = (n_workers or 0) if has_workers else 0
-        ocpus = drv["ocpus"] + n * (wrk["ocpus"] or 0)
-        mem = (drv["mem"] or 0) + n * (wrk["mem"] or 0)
+        nodes = replicas + n
+        ocpus = mem = None
+        if drv["ocpus"] is not None and (not n or wrk["ocpus"] is not None):
+            ocpus = replicas * drv["ocpus"] + n * (wrk["ocpus"] or 0)
+        if drv["mem"] is not None and (not n or wrk["mem"] is not None):
+            mem = replicas * drv["mem"] + n * (wrk["mem"] or 0)
         # vCPUs and cost are summed PER NODE: driver and workers may be
-        # different shape families. One unknown component -> unknown total.
+        # different shape families.
         d_vcpus = node_vcpus(drv["shape"], drv["ocpus"])
         vcpus = None
         if d_vcpus is not None and (not n or slots_per_worker is not None):
-            vcpus = d_vcpus + n * (slots_per_worker or 0)
+            vcpus = replicas * d_vcpus + n * (slots_per_worker or 0)
         cost = None
-        if INCLUDE_COST_ESTIMATE:
+        # Replica PRICING is not publicly documented: a multi-replica
+        # cluster gets a blank estimate (counted under "Clusters w/o
+        # Estimate"), while its SIZING above is still multiplied.
+        if INCLUDE_COST_ESTIMATE and rep_max <= 1:
             d_cost = node_cost_units(drv["shape"], drv["ocpus"], drv["mem"],
                                      drv["gpus"])
             w_cost = (node_cost_units(wrk["shape"], wrk["ocpus"], wrk["mem"],
                                       wrk["gpus"]) if has_workers else 0)
             if d_cost is not None and w_cost is not None:
                 cost = round((d_cost + n * w_cost) * USD_PER_AIDP_UNIT, 4)
-        return (1 + n, ocpus, mem, vcpus, cost)
+        return (nodes, ocpus, mem, vcpus, cost)
 
-    nodes_max, ocpus_max, mem_max, vcpus_max, cost_max = totals(wrk["max"])
-    _, _, _, _, cost_min = totals(wrk["min"])
+    nodes_max, ocpus_max, mem_max, vcpus_max, cost_max = totals(n_max, rep_max)
+    _, _, _, _, cost_min = totals(n_min, rep_min)
+
+    auto_term = cluster.get("autoTerminationMinutes")
+    if auto_term is None and cluster.get("_detailFailed"):
+        auto_term = "?"             # the detail fetch failed; value unknown
 
     return {
         "Workspace": workspace.get("displayName"),
@@ -249,7 +275,7 @@ def derive_row(workspace: dict, cluster: dict) -> dict:
         "Min Workers": wrk["min"],
         "Max Workers": wrk["max"],
         "Autoscaling": autoscaling,
-        "Replicas": _replicas(cluster.get("replicaConfig")),
+        "Replicas": rep_display,
         "Spark Slots / Worker": slots_per_worker,
         "Max Nodes (w/ driver)": nodes_max,
         "Max OCPUs": ocpus_max,
@@ -260,7 +286,7 @@ def derive_row(workspace: dict, cluster: dict) -> dict:
         "Active Mem (GB)": _num(active.get("activeMemoryInGBs")),
         "Est. USD/h (min scale)": cost_min,
         "Est. USD/h (max scale)": cost_max,
-        "Auto-Term (min)": cluster.get("autoTerminationMinutes"),
+        "Auto-Term (min)": auto_term,
         "Created By": cluster.get("createdByName"),
         "Created (UTC)": to_utc(cluster.get("timeCreated")),
         "Description": cluster.get("description"),
@@ -286,37 +312,46 @@ def workspace_summary(rows: list[dict], workspaces: list[dict],
     'Clusters w/o Estimate' column says how many are missing from it, and a
     workspace with no estimated cluster shows a blank total, not 0.
     """
+    def blank(name, key):
+        s = {"Workspace": name, "Workspace Key": key, "Clusters": 0,
+             "Active": 0, "Stopped": 0, "Other": 0, "Max OCPUs": None,
+             "Max Mem (GB)": None, "Clusters w/ Unknown Size": 0}
+        if INCLUDE_COST_ESTIMATE:
+            s["Est. USD/h (max scale)"] = None
+            s["Clusters w/o Estimate"] = 0
+        s["Status"] = ""
+        return s
+
     summary = {}
     for ws in workspaces:
         key = ws.get("key")
-        summary[key] = {"Workspace": ws.get("displayName"),
-                        "Workspace Key": key, "Clusters": 0, "Active": 0,
-                        "Stopped": 0, "Other": 0, "Max OCPUs": 0,
-                        "Max Mem (GB)": 0}
-        if INCLUDE_COST_ESTIMATE:
-            summary[key]["Est. USD/h (max scale)"] = None
-            summary[key]["Clusters w/o Estimate"] = 0
-        summary[key]["Status"] = ("cluster list FAILED"
-                                  if key in failed_keys else "")
+        s = summary[key] = blank(ws.get("displayName"), key)
+        if key in failed_keys:
+            # no listing, no counts: None cells, not numbers that read as
+            # "zero clusters" next to a FAILED status
+            for field in s:
+                if field not in ("Workspace", "Workspace Key", "Status"):
+                    s[field] = None
+            s["Status"] = "cluster list FAILED"
     for r in rows:
-        s = summary.setdefault(r["Workspace Key"], {
-            "Workspace": r["Workspace"], "Workspace Key": r["Workspace Key"],
-            "Clusters": 0, "Active": 0, "Stopped": 0, "Other": 0,
-            "Max OCPUs": 0, "Max Mem (GB)": 0, "Status": ""})
+        s = summary.setdefault(r["Workspace Key"],
+                               blank(r["Workspace"], r["Workspace Key"]))
         s["Clusters"] += 1
         state = (r["State"] or "").upper()
         s["Active" if state == "ACTIVE"
           else "Stopped" if state == "STOPPED" else "Other"] += 1
-        s["Max OCPUs"] += r["Max OCPUs"] or 0
-        s["Max Mem (GB)"] += r["Max Mem (GB)"] or 0
+        if r["Max OCPUs"] is None or r["Max Mem (GB)"] is None:
+            s["Clusters w/ Unknown Size"] += 1
+        else:
+            s["Max OCPUs"] = (s["Max OCPUs"] or 0) + r["Max OCPUs"]
+            s["Max Mem (GB)"] = (s["Max Mem (GB)"] or 0) + r["Max Mem (GB)"]
         if INCLUDE_COST_ESTIMATE:
             cost = r.get("Est. USD/h (max scale)")
             if cost is None:
-                s["Clusters w/o Estimate"] = (s.get("Clusters w/o Estimate")
-                                              or 0) + 1
+                s["Clusters w/o Estimate"] += 1
             else:
                 s["Est. USD/h (max scale)"] = round(
-                    (s.get("Est. USD/h (max scale)") or 0) + cost, 4)
+                    (s["Est. USD/h (max scale)"] or 0) + cost, 4)
     return sorted(summary.values(), key=lambda s: str(s["Workspace"]).lower())
 
 
@@ -353,7 +388,7 @@ def _write_sheet(ws, headers: list[str], rows: list[list],
         # or description is attacker-controlled text). openpyxl stores such
         # strings as live formulas; force them back to literal text.
         for cell in ws[ws.max_row]:
-            if cell.data_type == "f":
+            if cell.data_type in ("f", "e"):   # "=..." formulas, "#N/A" errors
                 cell.data_type = "s"
     if "State" in headers:
         col = headers.index("State") + 1
@@ -410,7 +445,7 @@ def build_workbook(rows: list[dict], workspaces: list[dict],
             ("Auth mode", meta.get("auth")),
             ("API version", API_VERSION),
             ("Workspace filter", ", ".join(WORKSPACE_FILTER) or "(none)"),
-            ("Cluster details fetched", str(FETCH_CLUSTER_DETAILS)),
+            ("Cluster details fetched", meta.get("details")),
             ("Workspaces", len(workspaces)),
             ("Clusters", len(rows)),
             ("Errors", len(errors)),
@@ -424,22 +459,30 @@ def build_workbook(rows: list[dict], workspaces: list[dict],
                       "and cluster keys and creator names — treat it as "
                       "internal operational data when sharing.")]
     if INCLUDE_COST_ESTIMATE:
+        ocpu_rates = ", ".join(f"{fam} {rate}" for fam, rate
+                               in sorted(RATE_PER_OCPU_HOUR.items()))
+        provenance = ("the script's default list rates as of 2026-12"
+                      if (RATE_PER_OCPU_HOUR, RATE_PER_MEMORY_GB_HOUR,
+                          RATE_PER_GPU_HOUR,
+                          USD_PER_AIDP_UNIT) == _DEFAULT_PRICING
+                      else "rates EDITED from the script defaults")
         info += [
-            ("Rates used", f"AIDP Units/h — OCPU: arm {RATE_PER_OCPU_HOUR['arm']}, "
-                           f"amd {RATE_PER_OCPU_HOUR['amd']}, "
-                           f"intel {RATE_PER_OCPU_HOUR['intel']}; "
+            ("Rates used", f"AIDP Units/h — OCPU: {ocpu_rates}; "
                            f"GPU: {RATE_PER_GPU_HOUR}; "
                            f"memory GB: {RATE_PER_MEMORY_GB_HOUR}; "
                            f"1 unit = USD {USD_PER_AIDP_UNIT}"),
-            ("Note", "Cost columns are LIST-PRICE ESTIMATES from the rates "
-                     "above (script defaults as of 2026-12). Verify them "
-                     "against the AIDP pricing documentation and your "
-                     "contract. 'Clusters w/o Estimate' on the Workspaces "
-                     "sheet counts clusters excluded from the totals.")]
-    info += [("Note", "Spark slots = vCPUs. Configured ratios: ARM 1 "
-                      "vCPU/OCPU; AMD and Intel 2 vCPUs/OCPU (SMT) — see "
-                      "VCPU_PER_OCPU in the script and confirm on your own "
-                      "clusters.")]
+            ("Note", f"Cost columns are LIST-PRICE ESTIMATES from the rates "
+                     f"above ({provenance}). Verify them against the AIDP "
+                     f"pricing documentation and your contract. 'Clusters "
+                     f"w/o Estimate' on the Workspaces sheet counts clusters "
+                     f"excluded from the totals, including clusters with "
+                     f"more than one AI Compute replica (replica pricing is "
+                     f"not publicly documented).")]
+    ratios = ", ".join(f"{fam} {v} vCPU/OCPU"
+                       for fam, v in sorted(VCPU_PER_OCPU.items()))
+    info += [("Note", f"Spark slots = vCPUs per OCPU as configured: {ratios} "
+                      f"— see VCPU_PER_OCPU in the script and confirm on "
+                      f"your own clusters.")]
     _write_sheet(wb.create_sheet("Info"), ["Field", "Value"],
                  [list(pair) for pair in info])
     return wb
@@ -494,7 +537,7 @@ def _http_get(url: str, signer, params: dict | None = None):
                 delay = float(resp.headers.get("Retry-After", ""))
             except ValueError:
                 delay = BACKOFF_S * 2 ** attempt
-            time.sleep(delay)
+            time.sleep(min(max(delay, 0), 120))
             continue
         raise RuntimeError(f"GET {url} -> HTTP {resp.status_code}: "
                            f"{resp.text[:300]}")
@@ -502,14 +545,15 @@ def _http_get(url: str, signer, params: dict | None = None):
 
 def get_paged(signer, base: str, path: str) -> list[dict]:
     """GET {base}{path} following `opc-next-page` pagination."""
-    items, page = [], None
+    items, page, seen = [], None, set()
     while True:
         resp = _http_get(base + path, signer,
                          params={"page": page} if page else None)
         items += resp.json().get("items", [])
         page = resp.headers.get("opc-next-page")
-        if not page:
+        if not page or page in seen:    # guard against a repeated token
             return items
+        seen.add(page)
 
 
 def get_detail(signer, base: str, path: str) -> dict:
@@ -523,10 +567,12 @@ def main() -> int:
         return 1
     # Fail fast on missing dependencies — not after minutes of API calls.
     try:
+        import oci       # noqa: F401
         import openpyxl  # noqa: F401
         import requests  # noqa: F401
     except ImportError as exc:
-        print(f"ERROR: missing dependency ({exc.name}). "
+        missing = getattr(exc, "name", None) or "a required package"
+        print(f"ERROR: missing dependency ({missing}). "
               f"Run: pip install oci requests openpyxl")
         return 1
     try:
@@ -549,6 +595,7 @@ def main() -> int:
         print(f"ERROR: could not list workspaces: {exc}\n"
               f"Check AIDP_INSTANCE_OCID, REGION and your access.")
         return 1
+    rows, errors, warnings, failed_keys = [], [], [], set()
     workspaces = all_workspaces
     if WORKSPACE_FILTER:
         wanted = {w.lower() for w in WORKSPACE_FILTER}
@@ -560,9 +607,15 @@ def main() -> int:
             print(f"ERROR: WORKSPACE_FILTER matched no workspace. "
                   f"Available: {names}")
             return 1
+        found = {str(w.get("displayName", "")).lower() for w in workspaces}
+        for name in WORKSPACE_FILTER:        # a typo should not pass silently
+            if name.lower() not in found:
+                warnings.append(f"WORKSPACE_FILTER: no workspace named "
+                                f"'{name}'")
+                print(f"WARNING: no workspace named '{name}'")
     print(f"Workspaces: {len(workspaces)}")
 
-    rows, errors, warnings, failed_keys = [], [], [], set()
+    detail_ok = detail_total = 0
     for ws in workspaces:
         name, key = ws.get("displayName"), ws.get("key")
         try:
@@ -575,16 +628,20 @@ def main() -> int:
         if FETCH_CLUSTER_DETAILS:
             enriched = []
             for c in clusters:
+                detail_total += 1
                 try:
                     detail = get_detail(signer, base,
                                         f"/workspaces/{key}/clusters/"
                                         f"{c.get('key')}")
                     c = {**c, **{k: v for k, v in detail.items()
                                  if v is not None}}
+                    detail_ok += 1
                 except Exception as exc:
                     warnings.append(f"cluster '{c.get('displayName')}' in "
                                     f"'{name}': detail fetch failed ({exc}); "
-                                    f"list data used")
+                                    f"list data used, detail-only cells "
+                                    f"show '?'")
+                    c = {**c, "_detailFailed": True}
                 enriched.append(c)
             clusters = enriched
         rows += [derive_row(ws, c) for c in clusters]
@@ -596,7 +653,9 @@ def main() -> int:
                           f"{datetime.now(timezone.utc):%Y%m%d_%H%M}.xlsx")
     meta = {"generated": f"{datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC",
             "instance": AIDP_INSTANCE_OCID, "region": region,
-            "profile": OCI_PROFILE, "auth": auth_mode}
+            "profile": OCI_PROFILE, "auth": auth_mode,
+            "details": (f"{detail_ok} of {detail_total}"
+                        if FETCH_CLUSTER_DETAILS else "off")}
     wb = build_workbook(rows, workspaces, failed_keys, errors, warnings, meta)
     try:
         wb.save(out)
