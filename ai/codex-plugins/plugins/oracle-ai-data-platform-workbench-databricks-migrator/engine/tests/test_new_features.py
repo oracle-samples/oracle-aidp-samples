@@ -456,6 +456,32 @@ class TestScanSensitiveInfoPatterns:
         payload = _json.loads(out)
         assert payload == [{"cell_idx": 2, "pattern": "databricks_token", "line_no": 2}]
 
+    def test_parse_error_branch_never_echoes_raw_text(self, monkeypatch):
+        """When the cluster output is malformed/truncated JSON, the error
+        reply must not include a raw prefix — that failure path runs exactly
+        when the output may contain the credentials the scan hunts for."""
+        import asyncio
+        import agent_migrate
+
+        token = "dapi" + "T" * 36
+        truncated = f'[[0, "secret = \\"{token}\\""'  # cut-off JSON with a credential
+
+        class _FakeSession:
+            cluster_id = "cl"
+
+            async def run_stateless(self, code, timeout=None):
+                return {"outputs": ["sentinel"]}
+
+            execute = run_stateless
+
+        monkeypatch.setattr(agent_migrate, "format_outputs", lambda outputs: truncated)
+        monkeypatch.setattr(agent_migrate, "_unwrap_aidp_text", lambda raw: raw)
+        out = asyncio.run(agent_migrate._handle_scan_sensitive_info(
+            "/Workspace/nb.ipynb", _FakeSession()))
+        assert token not in out
+        assert "secret" not in out
+        assert "unscanned" in out  # honest: not scanned ≠ clean
+
     def test_no_false_positives_on_clean_code(self):
         matches = self._scan_source("df = spark.read.parquet('oci://bucket@ns/path')\ndf.show()")
         assert matches == []

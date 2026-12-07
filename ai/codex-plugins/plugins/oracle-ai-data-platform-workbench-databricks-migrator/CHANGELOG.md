@@ -81,15 +81,16 @@ carried over (see the carried-detail subsection at the end of this entry).
 
 ### Security
 - **Dependency-confusion guard in `%pip` handling**: a pip install that names
-  a custom index or wheel source (`-i/--index-url`, `--extra-index-url`,
-  `-f/--find-links`, spaced / `=` / attached forms) never projects its bare
-  package names for installation — resolving them against the DEFAULT index
+  a custom index or wheel source (`-i/--index-url/--pypi-url`,
+  `--extra-index-url`, `-f/--find-links`, `--no-index`, spaced / `=` /
+  attached forms) never projects its bare package names for installation — resolving them against the DEFAULT index
   would fetch whatever same-named distribution public PyPI carries. The gap
   is reported as an unresolved finding, not silently dropped.
 - **The sensitive-info scan tool no longer echoes matched text** into model
   context: it reports pattern type, cell index and 1-based line number only,
   so a credential found in a notebook is never itself sent to the model
-  provider.
+  provider. Its parse-error branch likewise reports length only, never a
+  raw prefix of the unscanned output.
 - **429 `insufficient_quota` fails fast** (translated to a non-retried error)
   instead of burning the engine's ~15-minute rate-limit backoff; a
   reasoning-only truncated reply surfaces as empty text with

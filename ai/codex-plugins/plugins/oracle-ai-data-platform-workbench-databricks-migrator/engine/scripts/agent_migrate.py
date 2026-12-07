@@ -3273,9 +3273,13 @@ print(json.dumps(sources))
     try:
         sources = _json.loads(raw)
     except Exception:
+        # Never echo raw notebook text here: this error path runs precisely
+        # when the scan could not complete, so the output may contain the very
+        # credentials the scan exists to keep out of model context.
         return (
-            f"Could not parse notebook sources (output may have been truncated by AIDP). "
-            f"Raw output ({len(raw)} chars): {raw[:300]}"
+            f"Could not parse notebook sources (output may have been truncated "
+            f"by AIDP; {len(raw)} chars received). The scan did not run — "
+            f"treat the notebook as unscanned rather than clean."
         )
 
     matches = []
