@@ -83,11 +83,12 @@ WORKSPACE_FILTER: list[str] = []
 # cluster. Set False for very large fleets.
 FETCH_CLUSTER_DETAILS = True
 
-# vCPUs (= Spark task slots) per OCPU, by AIDP compute shape family, per
-# "OCPUs and vCPUs" in the OCI Compute shapes documentation: Ampere A1 is
-# 1 vCPU per OCPU; AMD and Intel (SMT) are 2. Verified live on `arm.generic`
-# clusters (Ampere A1) and `amd.generic` clusters as of 2026-10; if your
-# region's shapes differ, adjust here.
+# vCPUs (= Spark task slots) per OCPU, by AIDP compute shape family. The
+# ratio depends on the underlying processor (see "OCPUs and vCPUs" in the
+# OCI Compute shapes documentation). These defaults match what we verified
+# live on `arm.generic` (1) and `amd.generic` (2) clusters as of 2026-10;
+# confirm on your own clusters (`lscpu`, or Spark's defaultParallelism on a
+# running cluster) and adjust here if they differ.
 VCPU_PER_OCPU = {"arm": 1, "amd": 2, "intel": 2}
 
 # Add estimated list-price cost columns (USD/hour at min and max scale).
@@ -435,9 +436,10 @@ def build_workbook(rows: list[dict], workspaces: list[dict],
                      "against the AIDP pricing documentation and your "
                      "contract. 'Clusters w/o Estimate' on the Workspaces "
                      "sheet counts clusters excluded from the totals.")]
-    info += [("Note", "Spark slots = vCPUs: ARM (A1) 1 vCPU/OCPU; AMD and "
-                      "Intel 2 vCPUs/OCPU (SMT). See VCPU_PER_OCPU in the "
-                      "script.")]
+    info += [("Note", "Spark slots = vCPUs. Configured ratios: ARM 1 "
+                      "vCPU/OCPU; AMD and Intel 2 vCPUs/OCPU (SMT) — see "
+                      "VCPU_PER_OCPU in the script and confirm on your own "
+                      "clusters.")]
     _write_sheet(wb.create_sheet("Info"), ["Field", "Value"],
                  [list(pair) for pair in info])
     return wb

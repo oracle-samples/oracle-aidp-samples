@@ -28,10 +28,11 @@ administrator and ask for the workbook back.
   currently active resources (executors, cores, memory), and derived columns:
   - **Spark Slots / Worker** and **Max vCPUs (w/ driver)** — vCPUs, the unit
     Spark schedules tasks by, computed **per node** (driver and workers may be
-    different shape families). ARM (Ampere A1) shapes provide 1 vCPU per OCPU;
-    AMD and Intel shapes provide 2 (SMT) — see `VCPU_PER_OCPU` in the script,
-    with the OCI shapes documentation as source. Comparing clusters by OCPU
-    alone is misleading across shape families; vCPUs are the comparable unit.
+    different shape families). On the clusters we verified, ARM shapes provided
+    1 vCPU per OCPU and AMD/Intel shapes 2 (SMT) — the ratio depends on the
+    underlying processor, so see `VCPU_PER_OCPU` in the script and confirm on
+    your own clusters. Comparing clusters by OCPU alone is misleading across
+    shape families; vCPUs are the comparable unit.
   - **Max Nodes / OCPUs / Mem** — cluster totals at full scale (driver
     included).
   - **Est. USD/h (min / max scale)** — optional list-price estimate from the
@@ -88,7 +89,7 @@ Edit the `CONFIGURATION` block at the top of the script:
 | `OUTPUT_XLSX` | auto-named | Output path for the workbook (overwritten if present). |
 | `WORKSPACE_FILTER` | all | Only these workspace names (case-insensitive). Matching none is an error, not an empty workbook. |
 | `FETCH_CLUSTER_DETAILS` | `True` | Also GET each cluster: the list response omits some fields (observed live: `autoTerminationMinutes`). One extra read-only call per cluster; set `False` for very large fleets. |
-| `VCPU_PER_OCPU` | A1=1, AMD/Intel=2 | vCPUs per OCPU per shape family; verified live on `arm.generic` (Ampere A1) and `amd.generic` as of 2026-10. Adjust if your region's shapes differ. |
+| `VCPU_PER_OCPU` | ARM=1, AMD/Intel=2 | vCPUs per OCPU per shape family; the defaults match the clusters we verified live as of 2026-10. Confirm on your own clusters (`lscpu` on a running cluster) and adjust if they differ. |
 | `INCLUDE_COST_ESTIMATE` | `True` | Add the estimated USD/h columns (off: the columns and their notes disappear). |
 | `RATE_PER_OCPU_HOUR` etc. | list rates, 2026-12 | Pricing inputs for the estimate; recorded on the Info sheet. |
 
