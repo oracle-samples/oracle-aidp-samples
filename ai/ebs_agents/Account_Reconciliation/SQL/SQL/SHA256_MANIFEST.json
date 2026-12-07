@@ -1,0 +1,22 @@
+{
+  "../Schema_setup/01_enable_editions_dba.sql": "c2a70c7c04e449ad363ab8bd20d47d4e97e69f14eb286937a4a7e4353cd02e9e",
+  "../Schema_setup/02_recompile_arc_synonyms_dba.sql": "01ca6ba404cc9724fdd71932d50d59b3b4bac0d8ae5b7f031cd999312aef0357",
+  "../Schema_setup/register_read_app_secure.sql": "d224eb2540a6d224df9c9dd3695bbd3c2aaefe44caef20aa6982e24ae5ec928a",
+  "00_preflight_readonly.sql": "967f232d53cd005ca57ced18bae80504cd0271a1b3fc45f92c0c7fb6fe1a244c",
+  "00b_dependency_preflight_readonly.sql": "5859034445d6c607d7d73fdb21995fc2fedb816a259cda7f65132381febda5d5",
+  "00c_setup_prerequisites_readonly.sql": "39b9adcc7d762a904555399199a7104ac6e70ab039e1cb16244882a8e25e5867",
+  "01c_apps_ebs_aidp_gl_access.sql": "6a107fd1ade2097bb7f87d40a6d504fac12877a56a641515f487b963095dfd23",
+  "02_apps_package_helpers_views.sql": "412b943dee250f4d461251c0104d50a81275e4eb85f2264ff93b5a73ec3dfc87",
+  "03_apps_reader_grants.sql": "4911b17f17cc20c461879fbe3d868deb090dfc23da1169b2b1ce01b83806847e",
+  "04_reader_synonyms_guard_policies.sql": "bb86bde516840765b46d3be5a83af4fc7713f36beb35f74e529d9e58099d8a55",
+  "05_fa_activation_after_access_review.sql": "fcd4cd2a8b2960bd820f4374cf2c02d6e69b202e08af1ca734fb63b2988753ff",
+  "06_verify_reader_readonly.sql": "8418131934a5758f189a43cbdcf33bec40675a178d5c70d91e353531484634a0",
+  "06a_remove_legacy_arc_select_grants.sql": "5af542de05df49453712bf6401ec55f2e201e6c3c1533021b6fddf5cf705f70a",
+  "06b_verify_runtime_grants_dba_readonly.sql": "4c54625f2491783d7bb4ba3803a893c419514753bd0e944b44c1a3b789ae0425",
+  "07_identity_test_template.sql": "24445ed013e838579ec4b21a85e5a77aa525b161ceff372f24ec79abd606956c",
+  "07a_find_payment_test_fixture_readonly.sql": "08ae6d45a4d83cdd144791dbec1bcfa4f078293c3a710da794b82c85388dcfec",
+  "08_fa_deactivation_recovery.sql": "99d58ea92f5d79b20378d11de65332addcc16c64f7a07ad887be0b7149b33b19",
+  "09_uninstall_arc_dba.sql": "e220b0fea9c6f059d50471d47d476ee3efd6d413c84cb08428e8b2d15f670a87",
+  "DEPENDENCY_INVENTORY.csv": "c422ab8de12cccd6a01b8ddcdb5cb60fdbd619b9d91a7b7948b3b42b42a55a0c",
+  "README.txt": "567e936ac3052787006d50a6a768f82d3bc12f2bd2dfccb0971a7d3de9f92ed0"
+}
