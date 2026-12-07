@@ -128,6 +128,11 @@ def test_separator_cannot_be_an_option_value(flag, separator):
     "-Uihttps://pkgs.corp/simple acme-utils",
     # a backslash continuation hides the rest of the command — fail closed
     "acme-utils==1.4 \\",
+    # a requirements/constraints file can carry index options for the whole
+    # command — sibling bare names are not installed from the default index
+    "-r requirements.txt acme-utils",
+    "--requirement requirements.txt acme-utils",
+    "-c /dbfs/c.txt acme-utils",
 ])
 def test_custom_index_blocks_default_index_installation(args):
     """Dependency-confusion guard: a command that names a custom index or
@@ -208,6 +213,13 @@ def test_pip_alias_value_flags_consume_their_values(flag):
     parsed = parse_pip_arguments(f"{flag} optvalue requests")
     assert parsed.names == ["requests"]
     assert not parsed.installation_blocked
+
+
+def test_exporter_projects_nothing_for_a_continued_command():
+    """Exporter-level continuation pin: the requirements projection of a
+    backslash-continued command is empty (round-5 item 4)."""
+    with pytest.warns(UserWarning):
+        assert exporter._parse_pip_install_line("acme-utils==1.4 \\") == []
 
 
 def test_hash_marker_not_emitted_for_index_blocks():
@@ -297,7 +309,9 @@ def test_exporter_preserves_references_that_migrator_cannot_install_by_name(refe
 def test_exporter_warns_about_unresolved_arguments():
     with pytest.warns(UserWarning, match="pip UNRESOLVED.*-r"):
         specs = exporter._parse_pip_install_line("-rrequirements.txt requests")
-    assert specs == ["requests"]
+    # the requirements file can redirect the index for the whole command, so
+    # the sibling bare name is no longer projected either (round-5 item 5)
+    assert specs == []
 
 
 @pytest.mark.parametrize("args,specs", [

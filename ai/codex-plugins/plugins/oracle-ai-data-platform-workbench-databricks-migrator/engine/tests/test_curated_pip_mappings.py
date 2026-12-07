@@ -175,7 +175,6 @@ def test_single_install_refuses_unmapped(monkeypatch, capsys):
 
     ok = asyncio.run(_drive())
     assert ok is False
-    assert not any("totally_unmapped_import" in str(c) for c in rest_calls), \
-        "the unmapped name reached the REST requirements path"
-    assert not any("pip install" in c for c in executed)
+    assert rest_calls == [], "a refused install must write NOTHING over REST"
+    assert len(executed) == 1, "only the availability probe may run on the kernel"
     assert "no curated pip mapping" in capsys.readouterr().out

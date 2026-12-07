@@ -394,7 +394,7 @@ operator). Refusals name the scope/key only and appear in the Notebook Policy Lo
 
 ## Privacy
 
-This plugin **does not collect, store, transmit, or share any user data**. Everything runs locally against **your own** AIDP tenancy. Full statement: [`PRIVACY.md`](./PRIVACY.md).
+The plugin **author receives no data** — nothing is collected, stored, or shared with the author or any third party. The engine does send data to services **you** configure: your Databricks workspace, your AIDP tenancy, your model provider under your key (notebook source included — remove hard-coded secrets first), and the public PyPI index (curated-mapping validation only). Full statement: [`PRIVACY.md`](./PRIVACY.md).
 
 ---
 

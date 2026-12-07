@@ -154,6 +154,85 @@ def test_no_tools_truncated_before_text_raises_not_empty_answer(monkeypatch):
             messages=[{"role": "user", "content": "x"}])
 
 
+def _usage_ns(inp=7, out=3):
+    from types import SimpleNamespace as NS
+    return NS(input_tokens=inp, output_tokens=out,
+              cache_read_input_tokens=0, cache_creation_input_tokens=0)
+
+
+def test_monitor_truncation_defaults_to_notebook_specific(monkeypatch):
+    """The failure monitor is advisory: a reply truncated before any text must
+    not end the task as ERROR (round-5 regression catch) — it defaults to the
+    non-escalating verdict."""
+    import asyncio
+    import job_migrate as jm
+
+    def _boom(*a, **k):
+        raise om.TruncatedBeforeTextError("truncated before any text", usage=_usage_ns())
+
+    monkeypatch.setattr(jm, "call_opus", _boom)
+    verdict, diagnosis = asyncio.run(
+        jm.monitor_analyze_failures(["err1", "err2"], "/Workspace/nb.ipynb"))
+    assert verdict == "notebook_specific"
+    assert "truncated" in diagnosis
+
+
+def test_call_opus_records_usage_when_truncated(monkeypatch):
+    """The spent tokens of a truncated reply must reach the usage ledger even
+    though the call raises (round-5: the discarded response never reached the
+    ledger)."""
+    from types import SimpleNamespace as NS
+    import agent_migrate as am
+
+    recorded = []
+    monkeypatch.setattr(am, "_record_usage", lambda *a, **k: recorded.append(a))
+
+    class _Stream:
+        def __enter__(self):
+            raise om.TruncatedBeforeTextError("truncated before any text",
+                                              usage=_usage_ns())
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(am, "claude",
+                        lambda: NS(messages=NS(stream=lambda **k: _Stream())))
+    with pytest.raises(om.TruncatedBeforeTextError):
+        am.call_opus("sys", "user", max_tokens=100)
+    assert recorded and recorded[0][1].input_tokens == 7
+
+
+def test_forced_final_truncation_returns_empty_and_records_usage(monkeypatch):
+    """The forced-final (no-tools) turn keeps its old contract when truncated
+    before any text: return no text instead of failing the cell, with the
+    spent tokens recorded (round-5 item 2)."""
+    import asyncio
+    from types import SimpleNamespace as NS
+    import agent_migrate as am
+
+    def _create(**kwargs):
+        if not kwargs.get("tools"):
+            raise om.TruncatedBeforeTextError("truncated before any text",
+                                              usage=_usage_ns())
+        return NS(content=[NS(type="tool_use", name="run_on_cluster", id="t1",
+                              input={})],
+                  stop_reason="tool_use",
+                  usage=NS(input_tokens=10, output_tokens=5,
+                           cache_read_input_tokens=0, cache_creation_input_tokens=0))
+
+    monkeypatch.setattr(am, "claude", lambda: NS(messages=NS(create=_create)))
+    monkeypatch.setattr(am, "_format_history_context", lambda: "")
+
+    async def _tool(name, args, **kwargs):
+        return "ok"
+
+    monkeypatch.setattr(am, "_handle_tool_call", _tool)
+    text, usage = asyncio.run(am.call_opus_with_tools(
+        "sys", "user", max_tool_rounds=0, require_end_turn=True))
+    assert text == ""
+    assert usage["input"] == 17 and usage["output"] == 8  # truncated turn counted
+
+
 def test_tools_call_keeps_empty_facade_for_truncated_reasoning(monkeypatch):
     """With tools present the agentic loop checks stop_reason itself — the
     adapter returns the honest empty facade instead of raising."""

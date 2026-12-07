@@ -104,12 +104,16 @@ carried over (see the carried-detail subsection at the end of this entry).
   consumed entirely by reasoning raises a clear error instead of returning an
   empty answer that single-shot callers would treat as complete.
 - **429 `insufficient_quota` fails fast** (translated to a non-retried error)
-  instead of burning the engine's ~15-minute rate-limit backoff; a
-  reasoning-only truncated reply surfaces as empty text with
-  `stop_reason: "max_tokens"` instead of crashing single-shot callers.
-- **Unmapped import names never leave the machine**: PyPI is consulted only to
+  instead of burning the engine's ~15-minute rate-limit backoff. A
+  reasoning-only truncated reply no longer crashes callers: with tools it
+  surfaces as empty text with `stop_reason: "max_tokens"` for the agentic
+  loop; without tools it raises the typed error above, which the failure
+  monitor and the forced-final turn catch with safe degraded answers.
+- **Unmapped import names are never sent to PyPI**: PyPI is consulted only to
   validate curated mappings; the speculative `google → google-cloud-storage`
   mapping is removed (shared namespace — no single package can be inferred).
+  (The `import` statement itself is still part of the notebook source that
+  goes to the model provider — see PRIVACY.md.)
 - PRIVACY.md updated: network destinations now name the model provider
   (store=false posture) and the curated-only PyPI validation; the
   what-reaches-the-provider paragraph names notebook source/paths, cell

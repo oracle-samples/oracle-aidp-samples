@@ -48,6 +48,30 @@ def test_resolver_preserves_all_constraints_even_when_name_cached(monkeypatch, c
     assert [Requirement(spec) for spec in installs] == [Requirement(expected)]
 
 
+def test_blocked_line_pins_are_not_merged_into_plain_installs(monkeypatch):
+    """A version pin that appears only on a BLOCKED line (custom index) must
+    not constrain a plain install of the same name elsewhere in the cell
+    (review #184 round 4 nit; pinned round 5)."""
+    installs = []
+
+    async def discover(*args, **kwargs):
+        return set(), set(), []
+
+    async def install(cluster_id, session, spec, output_path, **kwargs):
+        installs.append(spec)
+        return True
+
+    monkeypatch.setattr(lifecycle, "_discover_local_modules", discover)
+    monkeypatch.setattr(lifecycle, "install_missing_package", install)
+    source = ("%pip install --index-url https://pkgs.corp/simple version_fixture==1.9\n"
+              "%pip install version_fixture")
+    result = asyncio.run(jm._resolve_pip_cell_packages(
+        ["version_fixture"], SimpleNamespace(cluster_id="test"), "job",
+        set(), SimpleNamespace(log=lambda message: None), source))
+    assert result == []
+    assert installs == ["version_fixture"]  # no ==1.9 leaked from the blocked line
+
+
 _REQUESTS = [
     (["version_fixture==2.21.0"], ["version_fixture==2.21.0"]),
     (["'version_fixture>=2,<3'"], ["version_fixture>=2,<3"]),

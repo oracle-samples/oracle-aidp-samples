@@ -178,6 +178,18 @@ def _tool_result_text(content: Any) -> str:
     return str(content)
 
 
+class TruncatedBeforeTextError(RuntimeError):
+    """A no-tools reply was truncated before any visible text (the reasoning
+    phase consumed the whole token budget). Carries the response ``usage`` so
+    callers can record the spent tokens; callers that have a safe degraded
+    answer catch this BY TYPE NAME (keeps shared engine files provider-neutral)
+    and substitute it instead of failing the task."""
+
+    def __init__(self, message: str, usage: Any = None):
+        super().__init__(message)
+        self.usage = usage
+
+
 def _translate_error(exc: Exception) -> Exception:
     """Map OpenAI SDK transport errors onto the Anthropic exception types the
     engine's retry logic isinstance-checks, so transient handling keeps working
@@ -485,12 +497,13 @@ class CompatMessages:
             # by reasoning has NO usable output. Returning the empty facade
             # here would be read as a complete answer by callers that don't
             # check stop_reason (an empty "fix" would be saved as a cell, an
-            # empty analysis cached as a result) — fail loudly instead.
-            raise RuntimeError(
+            # empty analysis cached as a result) — fail loudly instead, with
+            # the spent usage attached so callers can record it.
+            raise TruncatedBeforeTextError(
                 "OpenAI reply truncated before any text (status incomplete: "
                 f"the reasoning phase consumed max_tokens={max_tokens}); no "
                 "usable output to return. Raise max_tokens for this call or "
-                "reduce the input.")
+                "reduce the input.", usage=compat.usage)
         return compat
 
     def stream(self, **kwargs: Any) -> CompatStream:

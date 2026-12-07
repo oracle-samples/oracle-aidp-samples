@@ -2570,11 +2570,22 @@ async def monitor_analyze_failures(errors: List[str], notebook_path: str) -> Tup
     Returns (verdict: 'systemic'|'notebook_specific', diagnosis).
     """
     error_summary = "\n---\n".join(errors[:5])
-    resp, _ = call_opus(
-        "You are a Spark migration debugging expert. Analyze these cell execution failures and determine: is this a SYSTEMIC issue (missing dependency, broken cluster config, missing table/path that affects everything) or a NOTEBOOK-SPECIFIC issue (logic error in this particular notebook)? Reply with exactly one line: SYSTEMIC: <reason> or NOTEBOOK_SPECIFIC: <reason>",
-        f"Notebook: {notebook_path}\n\nConsecutive failures:\n{error_summary}",
-        max_tokens=500
-    )
+    try:
+        resp, _ = call_opus(
+            "You are a Spark migration debugging expert. Analyze these cell execution failures and determine: is this a SYSTEMIC issue (missing dependency, broken cluster config, missing table/path that affects everything) or a NOTEBOOK-SPECIFIC issue (logic error in this particular notebook)? Reply with exactly one line: SYSTEMIC: <reason> or NOTEBOOK_SPECIFIC: <reason>",
+            f"Notebook: {notebook_path}\n\nConsecutive failures:\n{error_summary}",
+            max_tokens=500
+        )
+    except Exception as exc:
+        if type(exc).__name__ != "TruncatedBeforeTextError":
+            raise
+        # openai-provider adapter signal (usage already recorded in call_opus):
+        # the monitor is advisory — a truncated verdict must not fail the
+        # task. Default to the non-escalating answer, like the pre-raise
+        # behaviour, but say why.
+        return "notebook_specific", (
+            "monitor reply truncated before any text (reasoning consumed the "
+            "500-token budget); defaulting to notebook_specific")
     resp = resp.strip()
     if resp.upper().startswith("SYSTEMIC"):
         return "systemic", resp
