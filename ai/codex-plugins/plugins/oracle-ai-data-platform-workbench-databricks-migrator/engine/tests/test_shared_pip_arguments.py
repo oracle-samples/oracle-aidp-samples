@@ -118,6 +118,16 @@ def test_separator_cannot_be_an_option_value(flag, separator):
     "--pypi-url=https://pkgs.corp/simple acme-utils",
     "--no-index acme-utils",
     "acme-utils --no-index",
+    # pip's optparse accepts unambiguous long abbreviations and clustered
+    # short options — the guard must resolve them the way pip does.
+    "--index https://pkgs.corp/simple acme-utils",
+    "--extra-index https://pkgs.corp/simple acme-utils",
+    "--find-link /dbfs/wheels acme-utils",
+    "--no-i acme-utils",  # ambiguous (--no-index/--no-input): fail closed
+    "-qi https://pkgs.corp/simple acme-utils",
+    "-Uihttps://pkgs.corp/simple acme-utils",
+    # a backslash continuation hides the rest of the command — fail closed
+    "acme-utils==1.4 \\",
 ])
 def test_custom_index_blocks_default_index_installation(args):
     """Dependency-confusion guard: a command that names a custom index or
@@ -132,7 +142,8 @@ def test_custom_index_blocks_default_index_installation(args):
     assert parsed.managed_names == []
     assert parsed.installation_blocked
     assert parsed.inference_barrier
-    assert any("not installed automatically" in item or "missing option value" in item
+    assert any("installed automatically" in item or "missing option value" in item
+               or "ambiguous option abbreviation" in item
                for item in parsed.unresolved)
     # The migrator's name-only projection reports the finding too.
     names, unresolved = migrator._parse_pip_args(args)
@@ -149,6 +160,30 @@ def test_benign_value_flags_still_project_names():
     assert parsed.names == ["requests"]
     assert not parsed.installation_blocked
     assert not parsed.inference_barrier
+
+
+def test_index_url_userinfo_is_redacted_in_findings():
+    """Private index URLs often embed `user:token@` — the finding must not
+    echo the credential."""
+    from scripts.pip_commands import parse_pip_arguments
+
+    parsed = parse_pip_arguments(
+        "--index-url https://svc:tok_abc123@pkgs.corp/simple acme-utils")
+    assert parsed.installation_blocked
+    joined = " ".join(parsed.unresolved)
+    assert "tok_abc123" not in joined and "<redacted>@pkgs.corp" in joined
+
+
+@pytest.mark.parametrize("args", [
+    "-U requests", "-q requests", "--upgrade requests==2.1", "--pre somepkg",
+    "-Ut /tmp/target requests",  # cluster ending in a benign value short
+])
+def test_no_value_shorts_and_benign_clusters_still_project(args):
+    from scripts.pip_commands import parse_pip_arguments
+
+    parsed = parse_pip_arguments(args)
+    assert len(parsed.names) == 1
+    assert not parsed.installation_blocked
 
 
 @pytest.mark.parametrize("flag", [

@@ -477,7 +477,21 @@ class CompatMessages:
             )
         except Exception as exc:  # translate transport errors for the engine's retry logic
             raise _translate_error(exc) from exc
-        return CompatResponse(response)
+        compat = CompatResponse(response)
+        if (not tools and compat.stop_reason == "max_tokens"
+                and not any(b.type == "tool_use" for b in compat.content)
+                and not any(b.type == "text" and b.text.strip() for b in compat.content)):
+            # A single-shot (no-tools) call whose budget was consumed entirely
+            # by reasoning has NO usable output. Returning the empty facade
+            # here would be read as a complete answer by callers that don't
+            # check stop_reason (an empty "fix" would be saved as a cell, an
+            # empty analysis cached as a result) — fail loudly instead.
+            raise RuntimeError(
+                "OpenAI reply truncated before any text (status incomplete: "
+                f"the reasoning phase consumed max_tokens={max_tokens}); no "
+                "usable output to return. Raise max_tokens for this call or "
+                "reduce the input.")
+        return compat
 
     def stream(self, **kwargs: Any) -> CompatStream:
         return CompatStream(self.create(**kwargs))

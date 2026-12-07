@@ -3615,7 +3615,7 @@ DATA SOURCE REPLACEMENTS (must produce equivalent data):
 
 SIDE-EFFECT-ONLY CALLS (safe to comment out — these produce NO data):
 IMPORTANT: Always keep original code as comments for reference, then add a print() after.
-- internal-gateway.example.com / ds-internal.example.com HTTP calls (notifications/pings only):
+- internal-gateway.example.com / svc-endpoint.example.com HTTP calls (notifications/pings only):
   Comment out original code, add: print("AIDP: Skipped call to internal AWS endpoint: <url>")
   If the call FETCHES DATA: use run_on_cluster + explore_path to find that data in OCI first.
 - %pip install cells: Comment out original with "# AIDP: installed via cluster libraries API" comment.
@@ -3944,7 +3944,13 @@ async def _resolve_pip_cell_packages(packages, session, job_name, installed, log
     for index in _find_pip_installs(original_source)[0]:
         match = _PIP_INSTALL_LINE_RE.match(original_lines[index])
         if match:
-            for dependency in parse_pip_arguments(match.group(1), legacy_dynamic_versions=True).dependencies:
+            parsed = parse_pip_arguments(match.group(1), legacy_dynamic_versions=True)
+            if parsed.installation_blocked:
+                # A blocked command (custom index, hash-protected, continued)
+                # contributes nothing — its version pins must not be merged
+                # into a plain install of the same name elsewhere in the cell.
+                continue
+            for dependency in parsed.dependencies:
                 if dependency.name:
                     specs.setdefault(dependency.name, []).append(Requirement(dependency.spec))
     failed = []

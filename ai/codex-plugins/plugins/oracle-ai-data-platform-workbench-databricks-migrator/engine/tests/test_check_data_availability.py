@@ -702,7 +702,7 @@ agents = spark.read.format(\"hudi\").load(agents_path).filter(col(\"month_start_
 def test_known_false_dbfs_guard_does_not_corrupt_aidp_volume_path():
     correct_path = (
         "/Volumes/default/default/dbfs/FileStore/user4/exrisk_revamp/"
-        "ace_ios_plus_repeat_scoring_tof_base_v2.csv"
+        "batch_repeat_scoring_output_v2.csv"
     )
     nb = _mk_nb([
         'decision_path = aidputils.widgets.get("decision_path").strip()',
@@ -1482,6 +1482,29 @@ def test_library_probe_uses_spark_context_classloader_before_class_for_name():
         Session(), [], ["com.example.dp.UdfRegistrar"]
     ))
     assert result == {"python": {}, "scala": {}}
+
+
+def test_library_check_is_report_only_and_never_installs():
+    """The data-availability check must not mutate the customer's cluster:
+    the probe script it executes may not contain any pip-install (the old
+    auto-install step bypassed the curated-only rule and installed unmapped
+    names from the default index — review #184 round 4)."""
+    executed = []
+
+    class Session:
+        async def execute(self, code, timeout):
+            executed.append(code)
+            return {"outputs": [{
+                "type": "stream",
+                "text": '{"python": {"acme_utils": {"available": false, "error": "No module"}}, "scala": {}}',
+            }]}
+
+    result = asyncio.run(check_libraries(Session(), ["acme_utils"], []))
+    probe = "\n".join(executed)
+    assert "pip install" not in probe
+    assert "subprocess" not in probe
+    assert result["python"]["acme_utils"]["available"] is False
+    assert "installed" not in result["python"]["acme_utils"]
 
 
 def test_task_parameters_are_scoped_per_notebook_and_job_values_win():

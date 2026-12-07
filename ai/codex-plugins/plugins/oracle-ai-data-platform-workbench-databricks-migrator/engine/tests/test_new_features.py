@@ -388,7 +388,7 @@ class TestScanSensitiveInfoPatterns:
             ("databricks_token", r'dapi[a-zA-Z0-9]{32,}'),
             ("slack_token", r'xox[bprs]-[0-9A-Za-z\-]+'),
             ("slack_webhook", r'hooks\.slack\.com/services/[A-Za-z0-9/]+'),
-            ("examplecorp_internal", r'internal-gateway\.example\.com|ds-internal\.example\.com'),
+            ("examplecorp_internal", r'internal-gateway\.example\.com|svc-endpoint\.example\.com'),
             ("databricks_api", r'azuredatabricks\.net|api/2\.0/jobs'),
         ]
 

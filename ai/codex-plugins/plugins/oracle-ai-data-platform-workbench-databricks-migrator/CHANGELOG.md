@@ -87,10 +87,22 @@ carried over (see the carried-detail subsection at the end of this entry).
   would fetch whatever same-named distribution public PyPI carries. The gap
   is reported as an unresolved finding, not silently dropped.
 - **The sensitive-info scan tool no longer echoes matched text** into model
-  context: it reports pattern type, cell index and 1-based line number only,
-  so a credential found in a notebook is never itself sent to the model
-  provider. Its parse-error branch likewise reports length only, never a
-  raw prefix of the unscanned output.
+  context: it reports pattern type, cell index and 1-based line number only.
+  Its parse-error branch likewise reports length only, never a raw prefix of
+  the unscanned output. (Notebook source itself is still sent to the model
+  for migration — see PRIVACY.md.)
+- **The data-availability check is report-only**: its library probe no longer
+  pip-installs unimportable names onto the cluster (that step changed cluster
+  state during a check and bypassed the curated-only rule); missing libraries
+  are reported for the operator to supply via the cluster libraries API.
+- **The pip guard also covers continuations, abbreviations and clusters**: a
+  backslash-continued command fails closed (the unseen remainder may name a
+  custom index); pip's unambiguous long-option abbreviations and clustered
+  short options are resolved the way pip resolves them; index-URL findings
+  redact embedded `user:token@` credentials.
+- **A truncated no-tools reply fails loudly**: a reply whose budget was
+  consumed entirely by reasoning raises a clear error instead of returning an
+  empty answer that single-shot callers would treat as complete.
 - **429 `insufficient_quota` fails fast** (translated to a non-retried error)
   instead of burning the engine's ~15-minute rate-limit backoff; a
   reasoning-only truncated reply surfaces as empty text with

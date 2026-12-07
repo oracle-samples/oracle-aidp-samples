@@ -129,6 +129,43 @@ def test_reasoning_only_reply_yields_empty_text_not_indexerror():
     assert resp.content[0].text == ""  # honest empty facade, no crash
 
 
+def _reasoning_only_incomplete():
+    class _Reasoning:
+        type = "reasoning"
+        id = "rs_1"
+        encrypted_content = "opaque"
+    class R:
+        output = [_Reasoning()]
+        output_text = ""
+        usage = None
+        status = "incomplete"
+    return R()
+
+
+def test_no_tools_truncated_before_text_raises_not_empty_answer(monkeypatch):
+    """A single-shot (no-tools) call that is truncated before any text must
+    FAIL LOUDLY: callers like migrate_validate read content[0].text without
+    checking stop_reason, so an empty facade would be saved as an empty 'fix'
+    or cached as a finished analysis (review #184 round 4, item 5)."""
+    monkeypatch.setattr(om, "responses_create", lambda **kw: _reasoning_only_incomplete())
+    with pytest.raises(RuntimeError, match="truncated before any text"):
+        om.OpenAIModelCompatClient(api_key="k").messages.create(
+            model="gpt-5.5", max_tokens=64,
+            messages=[{"role": "user", "content": "x"}])
+
+
+def test_tools_call_keeps_empty_facade_for_truncated_reasoning(monkeypatch):
+    """With tools present the agentic loop checks stop_reason itself — the
+    adapter returns the honest empty facade instead of raising."""
+    monkeypatch.setattr(om, "responses_create", lambda **kw: _reasoning_only_incomplete())
+    resp = om.OpenAIModelCompatClient(api_key="k").messages.create(
+        model="gpt-5.5", max_tokens=64,
+        messages=[{"role": "user", "content": "x"}],
+        tools=[{"name": "t", "description": "", "input_schema": {"type": "object"}}])
+    assert resp.stop_reason == "max_tokens"
+    assert resp.content[0].text == ""
+
+
 def test_insufficient_quota_fails_fast_not_retried():
     """429 insufficient_quota is an exhausted account, not a transient rate
     limit: it must translate to a non-retried type whose message no longer
