@@ -1,6 +1,6 @@
-# OCI compute capacity report: ARM and AMD capacity estimates
+# OCI compute capacity report: ARM, AMD, Intel and GPU capacity estimates
 
-`oci_capacity_report.py` answers one question: **how many VM nodes of a given size does OCI estimate it can launch right now in a region, for ARM (Ampere) and for AMD?** It queries the OCI [CreateComputeCapacityReport](https://docs.oracle.com/en-us/iaas/tools/oci-cli/latest/oci_cli_docs/cmdref/compute/compute-capacity-report/create.html) API for every ARM and AMD VM shape family and every availability domain (AD) in the region, then prints one consolidated report.
+`oci_capacity_report.py` answers one question: **how many VM nodes of a given size does OCI estimate it can launch right now in a region, for ARM (Ampere), AMD and Intel, and how many nodes of each GPU shape?** It queries the OCI [CreateComputeCapacityReport](https://docs.oracle.com/en-us/iaas/tools/oci-cli/latest/oci_cli_docs/cmdref/compute/compute-capacity-report/create.html) API for every ARM, AMD and Intel VM shape family, every GPU shape (VM and bare metal), and every availability domain (AD) in the region, then prints one consolidated report.
 
 Use it before you size a Spark cluster or a compute fleet, for example:
 
@@ -13,7 +13,8 @@ Use it before you size a Spark cluster or a compute fleet, for example:
 ## What the report tells you
 
 - **Capacity estimates at an exact size.** Each number is OCI's estimate for one exact shape, OCPU count, and memory size, in one AD.
-- **ARM and AMD side by side**, by default at 8 GB of memory per OCPU for ARM and 16 GB per OCPU for AMD, across sizes from 1 to 64 OCPUs.
+- **ARM, AMD and Intel side by side**, by default at 8 GB of memory per OCPU for ARM and 16 GB per OCPU for AMD and Intel, across sizes from 1 to 64 OCPUs.
+- **A GPU table**: one row per GPU shape at its fixed size, with GPUs per node, GPU model, OCPUs, memory, the node estimate, and GPUs (nodes × GPUs per node).
 - **The correct vCPU size for every row.** Shapes are grouped by how many vCPUs one OCPU provides on their processor, so every row has one true vCPU size. See [OCPUs and vCPUs](#ocpus-and-vcpus).
 - **A region total and a per-AD breakdown.** A cluster usually lands in one AD, so the per-AD figure is the more relevant estimate for a single cluster.
 - **Any region, any current or future shape family.** The script discovers ADs, shape families, their limits, and their processors at run time, so new families appear without code changes.
@@ -27,7 +28,8 @@ Read these before you rely on, or share, the numbers:
 - **Sums are arithmetic, not a placeable cluster size.** Each estimate covers one shape, one configuration, and one AD on its own. Shape families can share hosts, so you can't necessarily launch the sum at the same time, even within one AD.
 - **The report doesn't consider capacity reservations or your service limits and quotas.** Check your tenancy limits separately (for example, with `oci limits resource-availability get` or the **Limits, Quotas and Usage** page in the Console). A launch succeeds only when both capacity and your limits allow it.
 - **Results can vary by tenancy.** Allocation policies and placement constraints can make the same query return different results in different tenancies.
-- **Only non-GPU ARM and AMD VM shapes are covered**, both standard and DenseIO. The script skips GPU, bare metal, Intel, and `.Generic` shapes, and doesn't request burstable or preemptible capacity.
+- **Covered:** ARM, AMD and Intel VM shapes (standard and DenseIO), and GPU shapes (VM and bare metal) at their fixed size. The script skips non-GPU bare metal and `.Generic` shapes, and doesn't request burstable or preemptible capacity.
+- **Only shapes your tenancy is offered are probed.** The script lists shapes per AD with ListShapes, so a shape that ListShapes doesn't return for your tenancy in an AD shows as `—` there.
 
 ### When you share results
 
@@ -118,7 +120,9 @@ A full sweep makes many API calls (sizes × shapes × ADs, three shapes per call
 | `--sizes` | `1,2,4,8,16,32,64` | OCPU sizes to sweep. |
 | `--arm-ratio` | `8` | GB of memory per OCPU for ARM rows. |
 | `--amd-ratio` | `16` | GB of memory per OCPU for AMD rows. |
-| `--ocpus N --memory-gb M` | — | Fit check: one exact configuration, every shape, every AD. |
+| `--intel-ratio` | `16` | GB of memory per OCPU for Intel rows. |
+| `--arch` | `arm,amd,intel,gpu` | Architectures to report. For example, `--arch arm,amd` gives the ARM and AMD sections only, and `--arch gpu` the GPU table only. |
+| `--ocpus N --memory-gb M` | — | Fit check: one exact configuration, every CPU shape (ARM, AMD, Intel), every AD. GPU shapes are fixed sizes, so they appear only in the GPU table. |
 | `--detail` | Off | In multi-AD regions, add a per-AD line with each shape family's estimate. |
 | `--show-shapes` | Off | Print the discovered shapes and their limits, then exit. |
 | `--tenancy-ocid` | From the profile | Root tenancy OCID override. |
@@ -185,6 +189,19 @@ Profile: DEFAULT
 ------------------------------------------------------------------------------------------------
        8       16         128         4,650   (AD-1=1,500, AD-2=1,950, AD-3=1,200)
       32       64         512         1,162   (AD-1=375, AD-2=487, AD-3=300)
+
+=== Intel (2 vCPU/OCPU) @ 1 OCPU : 16 GB   (region total across 3 ADs)   families: Standard3 ===
+ OCPU/VM  vCPU/VM  RAM/VM(GB)      Estimate   Per-AD
+------------------------------------------------------------------------------------------------
+       8       16         128           930   (AD-1=300, AD-2=390, AD-3=240)
+      32       64         512            93   (AD-1=30, AD-2=39, AD-3=24)
+
+=== GPU shapes, fixed size per node   (region total across 3 ADs) ===
+Shape                  GPUs  GPU model           OCPU  vCPU  RAM(GB)  Nodes est.  GPUs est.   Per-AD
+--------------------------------------------------------------------------------------------------------------
+BM.GPU.A10.4              4  NVIDIA® A10           64   128     1024           6         24   (AD-1=—, AD-2=4, AD-3=2)
+VM.GPU.A10.1              1  NVIDIA® A10           15    30      240          60         60   (AD-1=—, AD-2=36, AD-3=24)
+Nodes est. = OCI's estimate for that GPU shape; GPUs est. = nodes x GPUs per node.
 ...
 Limitations: best-effort, point-in-time estimate from OCI's capacity report;
   not a reservation or launch guarantee. It does not consider capacity
@@ -219,7 +236,7 @@ A tenancy that receives the status only (exit code `3`):
 ## How it works
 
 1. The script lists the region's availability domains (`oci iam availability-domain list`).
-2. For each AD, it lists the VM shapes, their processors, and their published OCPU and memory limits (`oci compute shape list`). It keeps non-GPU ARM and AMD VM shapes (standard and DenseIO), classifying Ampere shapes as ARM and AMD shapes as AMD, and derives vCPUs per OCPU from the processor. It skips GPU, bare metal, Intel, and `.Generic` shapes.
+2. For each AD, it lists the VM shapes, their processors, and their published OCPU and memory limits (`oci compute shape list`). It keeps ARM, AMD and Intel VM shapes (standard and DenseIO), classifying them by processor, and GPU shapes (VM and bare metal, any shape with GPUs). It derives vCPUs per OCPU from the processor (for GPU shapes, the host processor). It skips non-GPU bare metal and `.Generic` shapes.
 3. For each size, it keeps only the shapes whose limits allow that configuration.
 4. It calls `oci compute compute-capacity-report create` with up to three shapes per request. If the API rejects a request because one configuration is invalid, the script retries each shape on its own so that the other shapes still return results.
 5. It sums the estimates per group, per AD, and per region, and prints the report.

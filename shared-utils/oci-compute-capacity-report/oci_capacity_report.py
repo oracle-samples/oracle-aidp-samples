@@ -2,12 +2,12 @@
 # Copyright (c) 2026 Oracle and/or its affiliates.
 # Licensed under the Universal Permissive License v1.0 as shown at
 # https://oss.oracle.com/licenses/upl/
-"""OCI compute capacity — ARM + AMD capacity-estimate report for any OCI region.
+"""OCI compute capacity — ARM, AMD, Intel and GPU capacity-estimate report for any OCI region.
 
 Answers: "How many VM nodes of size S does OCI estimate it can launch right now
-in region R, for ARM (Ampere) and for AMD?" Useful when sizing Spark clusters
-for services where the node shape matters, such as OCI Data Flow, OCI Compute,
-or Oracle AI Data Platform clusters (ARM vs AMD).
+in region R, for ARM (Ampere), AMD and Intel?" and "how many nodes of each GPU
+shape?" Useful when sizing Spark clusters for services where the node shape
+matters, such as OCI Data Flow, OCI Compute, or Oracle AI Data Platform clusters.
 
 Each number comes from OCI's CreateComputeCapacityReport API at one EXACT
 (shape, OCPUs, memory) configuration. It is a best-effort, point-in-time
@@ -31,14 +31,17 @@ OCPU vs vCPU depends on the processor (Oracle "OCPUs and vCPUs"):
 ListShapes has no vCPU field, so the ratio is derived from each shape's
 processor description and shapes are GROUPED by it — every report row then has
 one true vCPU size. An unrecognized processor shows "?" rather than a guess.
-Only non-GPU ARM and AMD VM shapes are probed (standard and DenseIO); GPU,
-bare-metal, Intel and ".Generic" placeholder shapes are skipped.
+Probed: ARM, AMD and Intel VM shapes (standard and DenseIO) in the ratio sweep
+and fit check, and GPU shapes (VM and bare metal) at their fixed configuration in
+a separate GPU table. Non-GPU bare-metal and ".Generic" placeholder shapes are
+skipped. --arch selects which of ARM, AMD, Intel and GPU to report.
 
 Modes
 -----
 Default — ratio sweep: for each OCPU size, probe at memory = size x ratio
-  (defaults: ARM 8 GB per OCPU, AMD 16 GB per OCPU).
---ocpus N --memory-gb M — fit check for one explicit configuration.
+  (defaults: ARM 8 GB per OCPU, AMD and Intel 16 GB per OCPU), then a GPU table
+  with one row per GPU shape at its fixed size.
+--ocpus N --memory-gb M — fit check for one explicit configuration (CPU shapes).
 --show-shapes — list the discovered shapes, their processors and limits.
 
 Usage
@@ -48,6 +51,7 @@ Usage
     python3 oci_capacity_report.py --region us-ashburn-1 --detail
     python3 oci_capacity_report.py --region us-ashburn-1 --ad AD-2
     python3 oci_capacity_report.py --sizes 8,32 --arm-ratio 8 --amd-ratio 16
+    python3 oci_capacity_report.py --arch intel,gpu       # only Intel and GPU
     python3 oci_capacity_report.py --ocpus 32 --memory-gb 512
     python3 oci_capacity_report.py --show-shapes
     python3 oci_capacity_report.py --profile <session-profile> --auth security_token
@@ -93,6 +97,9 @@ DEFAULT_SIZES = (1, 2, 4, 8, 16, 32, 64)
 # OCI CLI auth method passed as `--auth` (set from --auth in main). None keeps
 # the CLI default: API key, or whatever $OCI_CLI_AUTH selects.
 AUTH: str | None = None
+
+ARCHES = ("ARM", "AMD", "INTEL", "GPU")          # report order
+ARCH_LABEL = {"ARM": "ARM", "AMD": "AMD", "INTEL": "Intel", "GPU": "GPU"}
 
 # Result statuses (OCI's availability-status values plus the script's own).
 COUNTED = {"AVAILABLE", "OUT_OF_HOST_CAPACITY"}           # definite, with a count
@@ -169,14 +176,25 @@ def _oci(args: list[str], profile: str, region: str) -> tuple[Any, str | None]:
 # ------------------------------------------------------- shape discovery
 
 def _arch(shape: dict) -> str | None:
+    """ARM / AMD / INTEL for CPU VM shapes, GPU for GPU shapes (VM or bare metal).
+
+    Non-GPU bare metal and ".Generic" placeholders (which may map to more than
+    one processor) are skipped.
+    """
     p = (shape.get("processor-description") or "").lower()
     name = shape.get("shape", "")
-    if not name.startswith("VM.") or ".GPU" in name or name.endswith(".Generic"):
+    if name.endswith(".Generic"):
+        return None
+    if (shape.get("gpus") or 0) > 0 or ".GPU" in name:
+        return "GPU" if name.startswith(("VM.", "BM.")) else None
+    if not name.startswith("VM."):
         return None
     if "ampere" in p:
         return "ARM"
     if "amd" in p:
         return "AMD"
+    if "intel" in p:
+        return "INTEL"
     return None
 
 
@@ -184,12 +202,15 @@ def vcpu_per_ocpu(arch: str, processor: str) -> int | None:
     """vCPUs per OCPU from the processor (Oracle "OCPUs and vCPUs").
 
     Altra (A1) = 1; AmpereOne (A2, A4, incl. "AmpereOne-M") = 2; x86 = 2.
-    An unrecognized Ampere processor returns None so the report prints "?"
-    instead of applying a ratio that might be wrong for a new family.
+    GPU shapes use their host processor. An unrecognized processor returns
+    None so the report prints "?" instead of applying a ratio that might be
+    wrong for a new family.
     """
-    if arch == "AMD":
+    if arch in ("AMD", "INTEL"):
         return 2
     p = re.sub(r"[^a-z]", "", (processor or "").lower())    # drop ®, ™, spaces
+    if arch == "GPU" and ("amd" in p or "intel" in p):
+        return 2
     if "ampereone" in p:
         return 2
     if "altra" in p:
@@ -203,7 +224,7 @@ def group_key(shape: dict) -> tuple[str, int | None]:
 
 
 def discover_shapes(profile: str, region: str, tenancy: str, ad: str) -> list[dict]:
-    """Return ARM/AMD VM shapes offered in the AD, with limits from ListShapes."""
+    """Return ARM/AMD/Intel VM shapes and GPU shapes in the AD, with limits from ListShapes."""
     data, err = _oci(["compute", "shape", "list", "--compartment-id", tenancy,
                       "--availability-domain", ad, "--all"], profile, region)
     if data is None:
@@ -239,6 +260,7 @@ def discover_shapes(profile: str, region: str, tenancy: str, ad: str) -> list[di
             "min_oc": min_oc, "max_oc": max_oc,
             "min_mem": min_mem, "max_mem": max_mem,
             "min_per_oc": min_per, "max_per_oc": max_per,
+            "gpus": s.get("gpus") or 0, "gpu_desc": s.get("gpu-description") or "",
         }
     return sorted(seen.values(), key=lambda x: (x["arch"], x["shape"]))
 
@@ -393,15 +415,17 @@ def _vcpus(oc: float, vpo: int | None) -> str:
 
 def _group_label(key: tuple[str, int | None]) -> str:
     arch, vpo = key
-    return f"{arch} ({'? vCPU' if vpo is None else f'{vpo} vCPU'}/OCPU)"
+    return f"{ARCH_LABEL.get(arch, arch)} ({'? vCPU' if vpo is None else f'{vpo} vCPU'}/OCPU)"
 
 
 def _group_order(key: tuple[str, int | None]):
-    return (key[0] != "ARM", key[1] is None, key[1] or 0)
+    """ARM, AMD, Intel, GPU; within an architecture by vCPUs per OCPU."""
+    arch_rank = ARCHES.index(key[0]) if key[0] in ARCHES else len(ARCHES)
+    return (arch_rank, key[1] is None, key[1] or 0)
 
 
 def _groups(ads, shapes_by_ad) -> list[tuple[str, int | None]]:
-    """Report groups present in these ADs: ARM before AMD, then by vCPU/OCPU."""
+    """Report groups present in these ADs: ARM, AMD, Intel, then by vCPU/OCPU."""
     return sorted({group_key(s) for ad in ads for s in shapes_by_ad[ad]}, key=_group_order)
 
 
@@ -483,9 +507,90 @@ def _vcpu_note() -> None:
     print("  and memory, not OCPU.")
 
 
+def _gpu_config(sh: dict) -> tuple[float, float] | None:
+    """(OCPUs, GB) to probe a GPU shape at: its fixed size (or flexible default)."""
+    if sh["ocpus"] is None or sh["mem"] is None:
+        return None
+    return float(sh["ocpus"]), float(sh["mem"])
+
+
+def _status_short(r: dict) -> str:
+    st = r["status"]
+    if st in COUNTED:
+        return f"{r['count']:,}"
+    if st == NO_COUNT:
+        return f"avail{DAGGER}"
+    if st == "INVALID_CONFIG":
+        return "invalid-cfg"
+    if st == "HARDWARE_NOT_SUPPORTED":
+        return "not-supported"
+    return st
+
+
+def gpu_table(profile, region, tenancy, ads, shapes_by_ad,
+              batch_size=DEFAULT_BATCH_SIZE) -> tuple[bool, bool]:
+    """One row per GPU shape at its fixed size, summed across ADs.
+
+    GPU shapes come in fixed sizes (GPUs, OCPUs and memory per node), so there
+    is no ratio sweep. Returns (hidden_seen, incomplete_seen).
+    """
+    multi = len(ads) > 1
+    rows: dict[str, dict] = {}
+    for ad in ads:
+        gshapes = [sh for sh in shapes_by_ad[ad] if sh["arch"] == "GPU"]
+        specs = [(sh["shape"], *_gpu_config(sh), sh["flexible"]) for sh in gshapes if _gpu_config(sh)]
+        res = probe(profile, region, tenancy, ad, specs, batch_size) if specs else {}
+        for sh in gshapes:
+            cfg = _gpu_config(sh)
+            r = res[(sh["shape"], *cfg)] if cfg else {"status": "NO_SIZE_METADATA", "count": None, "error": None}
+            rows.setdefault(sh["shape"], {"sh": sh, "per_ad": {}})["per_ad"][ad] = r
+    print()
+    print(f"=== GPU shapes, fixed size per node   (region total across {len(ads)} "
+          f"AD{'s' if multi else ''}) ===")
+    if not rows:
+        print("  no GPU shapes discovered here")
+        return False, False
+    print(f"{'Shape':<22} {'GPUs':>4}  {'GPU model':<18} {'OCPU':>5} {'vCPU':>5} {'RAM(GB)':>8} "
+          f"{'Nodes est.':>11} {'GPUs est.':>10}   {'Per-AD' if multi else 'Status'}")
+    print("-" * 110)
+    hidden_seen = incomplete_seen = False
+    for name in sorted(rows):
+        sh, per_ad = rows[name]["sh"], rows[name]["per_ad"]
+        total, hid, inc, counted_any = 0, False, False, False
+        for r in per_ad.values():
+            if r["status"] in COUNTED:
+                total += r["count"]
+                counted_any = True
+            elif r["status"] == NO_COUNT:
+                hid = True
+            elif r["status"] not in NOT_PROBEABLE:
+                inc = True
+        if counted_any or hid or inc:
+            nodes = _fmt_total(total, hid, inc)
+            gpus = (f"{total * sh['gpus']:,}" + (f"+{DAGGER}" if hid else "") + ("*" if inc else "")
+                    if sh["gpus"] else "?")
+        else:
+            nodes = gpus = "—"
+        hidden_seen |= hid
+        incomplete_seen |= inc
+        if multi:
+            parts = ", ".join(f"{_ad_short(ad)}={_status_short(per_ad[ad]) if ad in per_ad else '—'}"
+                              for ad in ads)
+        else:
+            parts = next(iter(per_ad.values()))["status"]
+        cfg = _gpu_config(sh)
+        oc, mem = (cfg if cfg else (None, None))
+        print(f"{name:<22} {sh['gpus'] or '?':>4}  {(sh['gpu_desc'] or '?')[:18]:<18} {_g(oc):>5} "
+              f"{_vcpus(oc, sh['vpo']) if oc is not None else '?':>5} {_g(mem):>8} "
+              f"{nodes:>11} {gpus:>10}   ({parts})")
+    print("Nodes est. = OCI's estimate for that GPU shape; GPUs est. = nodes x GPUs per node.")
+    return hidden_seen, incomplete_seen
+
+
 def sweep(profile, region, tenancy, ads, shapes_by_ad, ratios, sizes, detail,
-          batch_size=DEFAULT_BATCH_SIZE) -> int:
-    """Ratio sweep. ratios: {arch: GB per OCPU}. Returns the exit code (0, 2 or 3)."""
+          batch_size=DEFAULT_BATCH_SIZE, gpu=False) -> int:
+    """Ratio sweep. ratios: {arch: GB per OCPU}; gpu adds the GPU table.
+    Returns the exit code (0, 2 or 3)."""
     groups = [g for g in _groups(ads, shapes_by_ad) if g[0] in ratios]
     group_specs = {g: [(float(s), float(s * ratios[g[0]])) for s in sizes] for g in groups}
     agg = _collect(profile, region, tenancy, ads, shapes_by_ad, group_specs, batch_size)
@@ -520,12 +625,17 @@ def sweep(profile, region, tenancy, ads, shapes_by_ad, ratios, sizes, detail,
                 tot = _fmt_total(total, hid, inc)
                 hidden_seen |= hid
                 incomplete_seen |= inc
-            print(f"{oc:>8g} {_vcpus(oc, grp[1]):>8} {mem:>11g} {tot:>13}   ({', '.join(parts)})")
+            print(f"{oc:>8g} {_vcpus(oc, grp[1]):>8} {mem:>11g} {tot:>13}"
+                  + (f"   ({', '.join(parts)})" if parts else ""))
             if detail and multi:
                 for ad in ads:
                     c = agg[(grp, oc, mem, ad)]
                     if c["any"]:
                         print(f"{'':>45}{_ad_short(ad)}: {', '.join(c['parts'])}")
+    if gpu:
+        gh, gi = gpu_table(profile, region, tenancy, ads, shapes_by_ad, batch_size)
+        hidden_seen |= gh
+        incomplete_seen |= gi
     print()
     print("Estimate = arithmetic sum of OCI's per-shape capacity estimates at that exact")
     print("  size" + (", across all ADs." if multi else "."))
@@ -553,6 +663,8 @@ def fit_check(profile, region, tenancy, ads, shapes_by_ad, oc, mem,
     for ad in ads:
         specs, rows = [], []
         for sh in shapes_by_ad[ad]:
+            if sh["arch"] == "GPU":          # GPU shapes are fixed sizes: see the GPU table
+                continue
             ok, _why = fits(sh, oc, mem)
             if ok:
                 specs.append((sh["shape"], oc, mem, sh["flexible"]))
@@ -572,7 +684,7 @@ def fit_check(profile, region, tenancy, ads, shapes_by_ad, oc, mem,
                 cnt = "—"
             else:
                 incomplete, cnt = True, "N/A"
-            print(f"{_ad_short(ad):<6} {sh['shape']:<26} {sh['arch']:<5} "
+            print(f"{_ad_short(ad):<6} {sh['shape']:<26} {ARCH_LABEL[sh['arch']]:<5} "
                   f"{_vcpus(oc, sh['vpo']):>5} {st:<22} {cnt:>11}")
     print()
     print(f"Region total at {oc:g} OCPU x {mem:g} GB"
@@ -623,7 +735,7 @@ def resolve_ad(requested: str, all_ads: list[str]) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="OCI ARM/AMD capacity-estimate report")
+    ap = argparse.ArgumentParser(description="OCI ARM/AMD/Intel/GPU capacity-estimate report")
     ap.add_argument("--profile", default="DEFAULT")
     ap.add_argument("--auth", default=None,
                     help="OCI CLI auth method passed as --auth, e.g. security_token for a "
@@ -637,6 +749,10 @@ def main(argv: list[str] | None = None) -> int:
                     help="ROOT tenancy OCID (default: from profile)")
     ap.add_argument("--arm-ratio", type=float, default=8.0, help="GB of memory per OCPU, ARM")
     ap.add_argument("--amd-ratio", type=float, default=16.0, help="GB of memory per OCPU, AMD")
+    ap.add_argument("--intel-ratio", type=float, default=16.0, help="GB of memory per OCPU, Intel")
+    ap.add_argument("--arch", default="arm,amd,intel,gpu",
+                    help="comma-separated architectures to report: arm, amd, intel, gpu "
+                         "(default: all four)")
     ap.add_argument("--sizes", default=",".join(map(str, DEFAULT_SIZES)))
     ap.add_argument("--ocpus", type=float)
     ap.add_argument("--memory-gb", type=float)
@@ -645,7 +761,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--detail", action="store_true",
                     help="multi-AD regions: also print per-AD per-family breakdown")
     ap.add_argument("--show-shapes", action="store_true",
-                    help="print discovered ARM/AMD shapes + limits per AD and exit")
+                    help="print discovered shapes + limits per AD and exit")
     a = ap.parse_args(argv)
     global AUTH
     AUTH = a.auth
@@ -654,6 +770,10 @@ def main(argv: list[str] | None = None) -> int:
         sys.exit("ERROR: --ocpus and --memory-gb must be used together")
     _pos_finite("arm-ratio", a.arm_ratio)
     _pos_finite("amd-ratio", a.amd_ratio)
+    _pos_finite("intel-ratio", a.intel_ratio)
+    arches = {x.strip().upper() for x in a.arch.split(",") if x.strip()}
+    if not arches or arches - set(ARCHES):
+        sys.exit(f"ERROR: --arch must be a comma-separated subset of arm,amd,intel,gpu (got {a.arch!r})")
     if a.ocpus is not None:
         _pos_finite("ocpus", a.ocpus)
         _pos_finite("memory-gb", a.memory_gb)
@@ -677,7 +797,8 @@ def main(argv: list[str] | None = None) -> int:
         sys.exit(f"ERROR: no ADs in {region}")
     ads = [resolve_ad(a.ad, all_ads)] if a.ad else all_ads
 
-    shapes_by_ad = {ad: discover_shapes(a.profile, region, tenancy, ad) for ad in ads}
+    shapes_by_ad = {ad: [s for s in discover_shapes(a.profile, region, tenancy, ad)
+                         if s["arch"] in arches] for ad in ads}
     print(f"Region : {region}   ADs : {', '.join(_ad_short(x) for x in ads)}"
           f"{'' if a.ad else ' (all, consolidated)'}")
     print(f"Profile: {a.profile}")
@@ -692,15 +813,20 @@ def main(argv: list[str] | None = None) -> int:
                     oc, mg, po = _rng(s["min_oc"], s["max_oc"]), _rng(s["min_mem"], s["max_mem"]), _rng(s["min_per_oc"], s["max_per_oc"])
                 else:
                     oc, mg, po = _g(s["ocpus"]), _g(s["mem"]), "fixed"
-                print(f"{s['shape']:<26} {s['arch']:<5} {_g(s['vpo']):>9} {str(s['flexible']):<5} "
-                      f"{oc:>11} {mg:>13} {po:>9}  {s['proc'][:40]}")
+                proc = s["proc"][:40]
+                if s["arch"] == "GPU":
+                    proc = f"{s['gpus'] or '?'}x {s['gpu_desc'] or 'GPU'} | {proc}"
+                print(f"{s['shape']:<26} {ARCH_LABEL[s['arch']]:<5} {_g(s['vpo']):>9} {str(s['flexible']):<5} "
+                      f"{oc:>11} {mg:>13} {po:>9}  {proc}")
         return 0
 
     if a.ocpus is not None:
         return fit_check(a.profile, region, tenancy, ads, shapes_by_ad, a.ocpus, a.memory_gb,
                          a.batch_size)
-    return sweep(a.profile, region, tenancy, ads, shapes_by_ad,
-                 {"ARM": a.arm_ratio, "AMD": a.amd_ratio}, sizes, a.detail, a.batch_size)
+    ratios = {k: v for k, v in {"ARM": a.arm_ratio, "AMD": a.amd_ratio,
+                                "INTEL": a.intel_ratio}.items() if k in arches}
+    return sweep(a.profile, region, tenancy, ads, shapes_by_ad, ratios, sizes, a.detail,
+                 a.batch_size, gpu="GPU" in arches)
 
 
 if __name__ == "__main__":
