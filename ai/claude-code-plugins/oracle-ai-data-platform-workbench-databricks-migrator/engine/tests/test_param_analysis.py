@@ -245,15 +245,15 @@ def test_convert_dbx_job_no_plan_is_backwards_compatible():
 
 def test_convert_dbx_job_rewrites_parameter_root_for_exported_workspace_file():
     source_root = (
-        "/Workspace/Users/example.user@example.com/EXRISK/DL V2/artifacts"
+        "/Workspace/Users/example.user@example.com/EXRISK/MODEL V2/artifacts"
     )
     source_file = (
-        "/Users/example.user@example.com/EXRISK/DL V2/artifacts/"
+        "/Users/example.user@example.com/EXRISK/MODEL V2/artifacts/"
         "scaling_files/Feature_List.csv"
     )
     target_root = (
         "/Workspace/ai_tool_exported/notebooks/Users/"
-        "example.user@example.com/EXRISK/DL_V2/artifacts"
+        "example.user@example.com/EXRISK/MODEL_V2/artifacts"
     )
     target_file = target_root + "/scaling_files/Feature_List.csv"
     settings = _settings([{

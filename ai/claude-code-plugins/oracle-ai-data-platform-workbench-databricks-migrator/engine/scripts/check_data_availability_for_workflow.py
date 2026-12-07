@@ -767,11 +767,19 @@ def merge_library_results_by_notebook(refs: dict,
             for name in data.get(imports_key, []):
                 attention = {}
                 for cluster_id in checked_clusters:
-                    info = (
-                        cluster_results.get(cluster_id, {})
-                        .get(kind, {})
-                        .get(name)
-                    )
+                    kind_results = cluster_results.get(cluster_id, {}).get(kind, {})
+                    info = kind_results.get(name)
+                    root = name.split(".")[0] if kind == "python" else ""
+                    if info is None and root and root != name:
+                        # The probe records a missing import under its ROOT
+                        # package (`acme_utils`), while notebooks reference
+                        # the dotted form (`acme_utils.client`). Without this
+                        # fallback the missing dependency would vanish from
+                        # the notebook report entirely. Relative imports
+                        # (leading dot → empty root) resolve locally and are
+                        # skipped — the root fallback must not mark them
+                        # missing.
+                        info = kind_results.get(root)
                     if info is not None:
                         attention[cluster_id] = info
                 if not attention:
@@ -2274,9 +2282,14 @@ def _scala_class_forname_candidates(cls: str) -> list:
 
 
 async def check_libraries(session, python_imports: list, scala_imports: list) -> dict:
-    """Check library availability on cluster. Auto-installs missing Python packages via pip.
+    """Check library availability on cluster — REPORT-ONLY, installs nothing.
 
-    Returns {"python": {module: {"available": bool, "installed": bool, "error": str}},
+    The check must never mutate the customer's cluster (review #184 round 4:
+    the former auto-install step bypassed the curated-only dependency rule and
+    changed cluster state during a check). Missing libraries are reported for
+    the operator to supply via the cluster libraries API.
+
+    Returns {"python": {module: {"available": bool, "error": str}},
              "scala":  {class:  {"available": bool, "error": str}}}
     Only missing/failed entries are returned — available packages are omitted from report.
     """
@@ -2287,7 +2300,7 @@ async def check_libraries(session, python_imports: list, scala_imports: list) ->
     py_json = json.dumps(python_imports)
     sc_json = json.dumps(scala_imports)
     check_result = await session.execute(f"""
-import json, importlib, subprocess
+import json, importlib
 
 py_imports = {py_json}
 sc_imports = {sc_json}
@@ -2315,32 +2328,18 @@ for mod in py_imports:
     except Exception:
         missing_py.append(mod)
 
-# Step 2: Try pip install for missing packages
-installed = []
-for mod in missing_py:
-    top = mod.split(".")[0]
-    # Map common import names to pip package names
-    pip_name = {{"sklearn": "scikit-learn", "cv2": "opencv-python",
-                "pil": "Pillow", "yaml": "pyyaml", "attr": "attrs",
-                "dateutil": "python-dateutil", "bs4": "beautifulsoup4",
-                "crypto": "pycryptodome"}}.get(top.lower(), top)
-    try:
-        r = subprocess.run(["pip", "install", "--quiet", pip_name],
-                           capture_output=True, text=True, timeout=120)
-        if r.returncode == 0:
-            installed.append(mod)
-    except Exception:
-        pass
-
-# Step 3: Re-check everything that was missing
+# Step 2: Record what is missing — REPORT-ONLY, nothing is installed.
+# This check must never mutate the customer's cluster: the old auto-install
+# step installed every unimportable name, which both changed cluster state
+# during a *check* and bypassed the curated-only dependency rule (an
+# unmapped name would fetch whatever same-named distribution the index
+# carries). The operator supplies missing libraries via the cluster
+# libraries API; the migrator's own install path enforces the curated rule.
 for mod in missing_py:
     top = mod.split(".")[0]
     try:
         importlib.import_module(top)
-        if mod in installed:
-            results["python"][mod] = {{"available": True, "installed": True}}
-        else:
-            results["python"][mod] = {{"available": True}}
+        results["python"][mod] = {{"available": True}}
     except ImportError as e:
         results["python"][mod] = {{"available": False, "error": str(e)[:200]}}
     except Exception as e:
@@ -3051,7 +3050,7 @@ def print_report(report: dict):
             l for l in libraries
             if not l.get("available") and not l.get("unverified")
         ]
-        installed_libs = [l for l in libraries if l.get("available") and l.get("installed")]
+        # report-only check: nothing is auto-installed any more
         if missing_libs:
             print(f"\n  LIBRARIES — MISSING ({len(missing_libs)}):")
             for l in missing_libs:
@@ -3059,10 +3058,6 @@ def print_report(report: dict):
                 print(f"    MISSING  [{ltype}]  {l['module']}")
                 if l.get("error"):
                     print(f"             {l['error']}")
-        if installed_libs:
-            print(f"\n  LIBRARIES — auto-installed ({len(installed_libs)}):")
-            for l in installed_libs:
-                print(f"    INSTALLED  [PYTHON]  {l['module']}")
         if unverified_libs:
             print(f"\n  LIBRARIES — UNVERIFIED ({len(unverified_libs)}):")
             for l in unverified_libs:
@@ -3092,8 +3087,7 @@ def print_report(report: dict):
         f"{summary['mlflow_artifact_probe_errors']} probe errors"
     )
     print(
-        f"  Libraries:  {summary['libs_installed']} auto-installed, "
-        f"{summary['libs_missing']} missing, "
+        f"  Libraries:  {summary['libs_missing']} missing, "
         f"{summary.get('libs_unverified', 0)} unverified"
     )
     print(f"  Unresolved: {summary['unresolved']} (source/parameter/analysis gaps)")

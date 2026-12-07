@@ -174,7 +174,7 @@ RISK_PATTERNS = [
     },
     {
         "name": "internal_endpoint",
-        "pattern": r"internal-gateway\.example\.com|ds-internal-gateway",  # EXAMPLE endpoints — extend with your environment's internal hosts
+        "pattern": r"internal-gateway\.example\.com|svc-endpoint\.example\.com",  # EXAMPLE endpoints — extend with your environment's internal hosts
         "severity": "HIGH",
         "fix": "AWS-internal endpoint, not reachable from OCI. If side-effect only: print('AIDP: Skipped'). If fetches data: use explore_path/describe_table to find equivalent data in OCI",
     },

@@ -4,7 +4,41 @@ All notable changes to this plugin are documented here. Format loosely follows [
 
 ## [Unreleased]
 
-### Fixed (fix-forward on 0.3.0)
+## [0.3.1] — 2026-12-07
+
+Security fix-forward on 0.3.0 (shared-engine findings from the reviews of the
+Codex port #184; same engine files).
+
+### Fixed
+- **Dependency-confusion guard in `%pip` handling**: a pip install that names
+  a custom index or wheel source (`-i/--index-url/--pypi-url`,
+  `--extra-index-url`, `-f/--find-links`, `--no-index`, spaced / `=` /
+  attached forms) never projects its bare package names for installation — resolving them against the DEFAULT index
+  would fetch whatever same-named distribution public PyPI carries. The gap is
+  reported as an unresolved finding, not silently dropped.
+- **The sensitive-info scan tool no longer echoes matched text** into model
+  context: it reports pattern type, cell index and 1-based line number only.
+  Its parse-error branch likewise reports length only, never a raw prefix of
+  the unscanned output. (Notebook source itself is still sent to the model
+  for migration — see PRIVACY.md.)
+- **The data-availability check is report-only**: its library probe no longer
+  pip-installs unimportable names onto the cluster (that step changed cluster
+  state during a check and bypassed the curated-only rule); missing libraries
+  are reported for the operator to supply via the cluster libraries API.
+- **The pip guard also covers continuations, abbreviations and clusters**: a
+  backslash-continued command fails closed (the unseen remainder may name a
+  custom index); pip's unambiguous long-option abbreviations and clustered
+  short options are resolved the way pip resolves them; index-URL findings
+  redact embedded `user:token@` credentials.
+- **Unmapped import names are never sent to PyPI**: PyPI is consulted only to
+  validate curated mappings; the speculative `google → google-cloud-storage`
+  mapping is removed (shared namespace — no single package can be inferred).
+  (The `import` statement itself is still part of the notebook source that
+  goes to the model provider — see PRIVACY.md.)
+- Three residual source-workspace name fragments (an internal endpoint
+  alias, a workspace folder fragment, a job-name fragment) replaced with
+  neutral fixtures in regex and prose sites; PRIVACY.md now names the
+  curated-only PyPI validation and exactly what reaches the model provider.
 - Restored the 0.2.x curated-only dependency rule lost in the engine re-sync:
   an import name with no curated mapping is never installed just because a
   same-named PyPI package exists (pinned by `tests/test_curated_pip_mappings.py`).

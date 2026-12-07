@@ -41,6 +41,10 @@ def _load_banned():
             if ln.strip() and not ln.startswith("#")]
 
 BANNED = _load_banned()
+# Make a pass line with the list distinguishable from one without it: the
+# count is printed into the pytest header-level output (visible with -s and
+# in CI logs), so pasted evidence shows the list was actually loaded.
+print(f"[publication-scrub] ban-list tokens loaded: {len(BANNED)}")
 
 FAKE_UUID_PREFIXES = ("00000000", "aaaaaaaa", "11111111", "22222222", "33333333",
                       "44444444", "99999999", "12345678", "deadbeef", "ffffffff",

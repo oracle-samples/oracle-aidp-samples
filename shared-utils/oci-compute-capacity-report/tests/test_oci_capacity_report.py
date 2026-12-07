@@ -23,15 +23,25 @@ ALTRA = "3.0 GHz Ampere® Altra™"
 AMPEREONE = "3.0 GHz Ampere® AmpereOne™ (Siryn™)"
 AMPEREONE_M = "3.6 GHz Ampere® AmpereOne-M™ (Banshee 12™)"
 GENOA = "2.3 GHz AMD EPYC™ 9J14 (Genoa)"
+ICELAKE = "2.6 GHz Intel® Xeon® Platinum 8358 (Ice Lake)"
 
 
 def flex(shape, arch, proc=None, min_oc=1, max_oc=64, min_mem=1, max_mem=1024,
          min_per=1, max_per=64):
-    proc = proc or (ALTRA if arch == "ARM" else GENOA)
+    proc = proc or {"ARM": ALTRA, "INTEL": ICELAKE}.get(arch, GENOA)
     return {"shape": shape, "arch": arch, "proc": proc,
             "vpo": ocr.vcpu_per_ocpu(arch, proc), "flexible": True, "ocpus": None,
             "mem": None, "min_oc": min_oc, "max_oc": max_oc, "min_mem": min_mem,
-            "max_mem": max_mem, "min_per_oc": min_per, "max_per_oc": max_per}
+            "max_mem": max_mem, "min_per_oc": min_per, "max_per_oc": max_per,
+            "gpus": 0, "gpu_desc": ""}
+
+
+def gpu(shape, gpus, desc, ocpus, mem, proc=ICELAKE):
+    """A fixed-size GPU shape as discover_shapes() returns it."""
+    return {"shape": shape, "arch": "GPU", "proc": proc, "vpo": ocr.vcpu_per_ocpu("GPU", proc),
+            "flexible": False, "ocpus": ocpus, "mem": mem, "min_oc": ocpus, "max_oc": ocpus,
+            "min_mem": mem, "max_mem": mem, "min_per_oc": None, "max_per_oc": None,
+            "gpus": gpus, "gpu_desc": desc}
 
 
 def report(*rows):
@@ -76,6 +86,10 @@ class FakeOCI:
     ("ARM", "AmpereOne-M", 2),          # A4.Ax (short description)
     ("ARM", "Ampere FutureChip", None), # unknown family: never guess
     ("AMD", GENOA, 2),
+    ("INTEL", ICELAKE, 2),
+    ("GPU", ICELAKE, 2),                # GPU host CPU: x86
+    ("GPU", ALTRA, 1),                  # GPU host CPU: Ampere Altra
+    ("GPU", "", None),                  # no processor info: never guess
 ])
 def test_vcpu_per_ocpu_follows_processor(arch, proc, expected):
     assert ocr.vcpu_per_ocpu(arch, proc) == expected
@@ -138,9 +152,15 @@ def _fixture(name):
 def test_discover_shapes_from_real_shape_list(monkeypatch):
     monkeypatch.setattr(ocr, "_oci", lambda args, p, r: (_fixture("shape_list.json"), None))
     found = {s["shape"]: s for s in ocr.discover_shapes("p", "r", "t", AD1)}
-    # Kept: non-GPU ARM and AMD VM shapes. Skipped: Intel, GPU, bare metal, .Generic.
+    # Kept: ARM, AMD and Intel VM shapes, and GPU shapes. Skipped: non-GPU bare metal, .Generic.
     assert set(found) == {"VM.Standard.A1.Flex", "VM.Standard.A2.Flex", "VM.Standard.A4.Flex",
-                          "VM.Standard.A4.Ax.Flex", "VM.Standard.E5.Flex", "VM.Standard.E2.1"}
+                          "VM.Standard.A4.Ax.Flex", "VM.Standard.E5.Flex", "VM.Standard.E2.1",
+                          "VM.Standard3.Flex", "VM.GPU.A10.1"}
+    s3 = found["VM.Standard3.Flex"]
+    assert (s3["arch"], s3["vpo"], s3["flexible"], s3["max_oc"]) == ("INTEL", 2, True, 56)
+    a10 = found["VM.GPU.A10.1"]
+    assert (a10["arch"], a10["gpus"], a10["gpu_desc"], a10["flexible"]) == ("GPU", 1, "NVIDIA® A10", False)
+    assert (a10["ocpus"], a10["mem"], a10["vpo"]) == (15, 240, 2)
     a1 = found["VM.Standard.A1.Flex"]
     assert (a1["arch"], a1["vpo"], a1["flexible"]) == ("ARM", 1, True)
     assert (a1["min_oc"], a1["max_oc"], a1["min_mem"], a1["max_mem"]) == (1, 80, 1, 512)
@@ -360,3 +380,196 @@ def test_missing_region_is_a_setup_error(monkeypatch, tmp_path):
     monkeypatch.setenv("OCI_CLI_CONFIG_FILE", str(cfg))
     with pytest.raises(SystemExit):
         ocr._region_from_profile("DEFAULT")
+
+
+# ---------------------------------------------------------------- Intel and GPU
+
+S3, A10, A10_2 = "VM.Standard3.Flex", "VM.GPU.A10.1", "VM.GPU.A10.2"
+
+
+def test_sweep_reports_arm_amd_intel_in_order(monkeypatch, capsys):
+    shapes = {AD1: [flex(S3, "INTEL", max_oc=56), flex(E5, "AMD"), flex(A1, "ARM")]}
+    ans = {(AD1, A1): ("AVAILABLE", 100), (AD1, E5): ("AVAILABLE", 50), (AD1, S3): ("AVAILABLE", 9)}
+    monkeypatch.setattr(ocr, "_oci", FakeOCI(ans))
+    code = ocr.sweep("p", "r", "t", [AD1], shapes, {"ARM": 8, "AMD": 16, "INTEL": 16}, [4], False)
+    out = capsys.readouterr().out
+    assert code == 0
+    assert out.index("=== ARM (1 vCPU/OCPU)") < out.index("=== AMD (2 vCPU/OCPU)") < out.index("=== Intel (2 vCPU/OCPU)")
+    assert "families: Standard3" in out
+    # Intel row: 4 OCPU = 8 vCPU at 16 GB/OCPU = 64 GB; count stays in its own section.
+    assert "       4        8          64             9   (Standard3=9)" in out
+    assert "GPU shapes" not in out                       # gpu=False: no GPU table
+
+
+def test_intel_ratio_is_independent_of_amd(monkeypatch, capsys):
+    shapes = {AD1: [flex(E5, "AMD"), flex(S3, "INTEL", max_oc=56)]}
+    fake = FakeOCI({(AD1, E5): ("AVAILABLE", 1), (AD1, S3): ("AVAILABLE", 1)})
+    monkeypatch.setattr(ocr, "_oci", fake)
+    ocr.sweep("p", "r", "t", [AD1], shapes, {"AMD": 16, "INTEL": 8}, [4], False)
+    out = capsys.readouterr().out
+    assert "=== AMD (2 vCPU/OCPU) @ 1 OCPU : 16 GB" in out
+    assert "=== Intel (2 vCPU/OCPU) @ 1 OCPU : 8 GB" in out
+    assert "       4        8          32             1   (Standard3=1)" in out
+
+
+def test_gpu_table_counts_gpus_per_ad(monkeypatch, capsys):
+    shapes = {AD1: [flex(A1, "ARM"), gpu(A10, 1, "NVIDIA® A10", 15, 240), gpu(A10_2, 2, "NVIDIA® A10", 30, 480)],
+              AD2: [flex(A1, "ARM"), gpu(A10, 1, "NVIDIA® A10", 15, 240)]}      # A10.2 not offered in AD-2
+    ans = {(ad, A1): ("AVAILABLE", 10) for ad in (AD1, AD2)}
+    ans.update({(AD1, A10): ("AVAILABLE", 81), (AD2, A10): ("AVAILABLE", 19),
+                (AD1, A10_2): ("OUT_OF_HOST_CAPACITY", None)})
+    fake = FakeOCI(ans)
+    monkeypatch.setattr(ocr, "_oci", fake)
+    code = ocr.sweep("p", "r", "t", [AD1, AD2], shapes, {"ARM": 8}, [8], False, gpu=True)
+    out = capsys.readouterr().out
+    assert code == 0
+    gpu_sec = out.split("=== GPU shapes")[1]
+    assert "ARM (1 vCPU/OCPU)" not in gpu_sec                       # GPU table after CPU sections
+    a10 = next(l for l in gpu_sec.splitlines() if l.startswith(A10 + " "))
+    assert "15    30      240" in a10 and " 100 " in a10 and "(AD-1=81, AD-2=19)" in a10
+    a10_2 = next(l for l in gpu_sec.splitlines() if l.startswith(A10_2))
+    assert "(AD-1=0, AD-2=—)" in a10_2 and a10_2.split()[7:9] == ["0", "0"]
+    # GPU shapes are probed without a shape config (fixed size), never inside CPU batches.
+    gpu_calls = [shapes_ for _ad, shapes_ in fake.calls if A10 in shapes_ or A10_2 in shapes_]
+    assert all(set(c) <= {A10, A10_2} for c in gpu_calls)
+
+
+def test_gpu_table_gpus_estimate_is_nodes_times_gpus(monkeypatch, capsys):
+    shapes = {AD1: [gpu("BM.GPU4.8", 8, "NVIDIA® A100", 64, 2048)]}
+    monkeypatch.setattr(ocr, "_oci", FakeOCI({(AD1, "BM.GPU4.8"): ("AVAILABLE", 3)}))
+    code = ocr.sweep("p", "r", "t", [AD1], shapes, {}, [8], False, gpu=True)
+    out = capsys.readouterr().out
+    row = next(l for l in out.splitlines() if l.startswith("BM.GPU4.8"))
+    assert code == 0 and row.split()[-3:-1] == ["3", "24"]
+
+
+def test_gpu_table_hidden_count_and_failure(monkeypatch, capsys):
+    shapes = {AD1: [gpu(A10, 1, "NVIDIA® A10", 15, 240), gpu(A10_2, 2, "NVIDIA® A10", 30, 480)]}
+    monkeypatch.setattr(ocr, "_oci", FakeOCI({(AD1, A10): ("AVAILABLE", None),
+                                              (AD1, A10_2): "ServiceError: 500"}))
+    code = ocr.sweep("p", "r", "t", [AD1], shapes, {}, [8], False, gpu=True)
+    out = capsys.readouterr().out
+    assert code == 2                                                 # failure wins over hidden
+    assert f"avail{ocr.DAGGER}" in out and "INCOMPLETE" in out
+
+
+def test_fit_check_includes_intel_and_skips_gpu(monkeypatch, capsys):
+    shapes = [flex(E5, "AMD"), flex(S3, "INTEL", max_oc=56), gpu(A10, 1, "NVIDIA® A10", 15, 240)]
+    fake = FakeOCI({(AD1, E5): ("AVAILABLE", 5), (AD1, S3): ("AVAILABLE", 2)})
+    monkeypatch.setattr(ocr, "_oci", fake)
+    code = ocr.fit_check("p", "r", "t", [AD1], {AD1: shapes}, 15, 240)
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "VM.Standard3.Flex          Intel    30 AVAILABLE" in out
+    assert "Intel (2 vCPU/OCPU)" in out and A10 not in out
+    assert all(A10 not in shapes_ for _ad, shapes_ in fake.calls)
+
+
+def test_arch_option_rejects_unknown_values(monkeypatch, tmp_path):
+    cfg = tmp_path / "config"
+    cfg.write_text("[DEFAULT]\ntenancy=TENANCY_PLACEHOLDER\nregion=us-ashburn-1\n")
+    monkeypatch.setenv("OCI_CLI_CONFIG_FILE", str(cfg))
+    with pytest.raises(SystemExit) as e:
+        ocr.main(["--arch", "arm,sparc"])
+    assert "--arch" in str(e.value)
+
+
+# ---------------------------------------------------------------- main() wiring
+# Round-2 review: the arch filter at the top of main() had no test — mapping
+# INTEL to the wrong ratio or dropping the filter left every test green.
+
+_MAIN_AD = "xyzq:XX-FIXTURE-AD-1"
+_MAIN_ARGV = ["--profile", "p", "--region", "r",
+              "--tenancy-ocid", "ocid1.tenancy.oc1..fixture", "--sizes", "8"]
+
+
+def _main_shapes():
+    return [flex("VM.Standard.A1.Flex", "ARM"),
+            flex("VM.Standard.E5.Flex", "AMD"),
+            flex("VM.Optimized3.Flex", "INTEL"),
+            gpu("VM.GPU.A10.1", 1, "A10", 15, 240)]
+
+
+def _wire_main(monkeypatch, answers, batches=None):
+    inner = FakeOCI(answers)
+
+    def fake_oci(args, profile, region):
+        if args[:3] == ["iam", "availability-domain", "list"]:
+            return {"data": [{"name": _MAIN_AD}]}, None
+        if batches is not None and "--shape-availabilities" in args:
+            batches.extend(json.loads(args[args.index("--shape-availabilities") + 1]))
+        return inner(args, profile, region)
+
+    monkeypatch.setattr(ocr, "_oci", fake_oci)
+    monkeypatch.setattr(ocr, "discover_shapes", lambda *a, **k: _main_shapes())
+    return inner
+
+
+def test_main_arch_arm_amd_sweeps_without_intel_or_gpu(monkeypatch, capsys):
+    inner = _wire_main(monkeypatch, {
+        (_MAIN_AD, "VM.Standard.A1.Flex"): ("AVAILABLE", 10),
+        (_MAIN_AD, "VM.Standard.E5.Flex"): ("AVAILABLE", 5),
+    })
+    rc = ocr.main(_MAIN_ARGV + ["--arch", "arm,amd"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "=== ARM" in out and "families: A1" in out
+    assert "=== AMD" in out and "families: E5" in out
+    assert "=== INTEL" not in out and "GPUs est." not in out
+    probed = {s for _, shapes in inner.calls for s in shapes}
+    assert probed == {"VM.Standard.A1.Flex", "VM.Standard.E5.Flex"}
+
+
+def test_main_arch_gpu_prints_only_the_gpu_table(monkeypatch, capsys):
+    inner = _wire_main(monkeypatch, {
+        (_MAIN_AD, "VM.GPU.A10.1"): ("AVAILABLE", 2),
+    })
+    rc = ocr.main(_MAIN_ARGV + ["--arch", "gpu"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "GPUs est." in out and "VM.GPU.A10.1" in out
+    assert "=== ARM" not in out and "=== INTEL" not in out
+    assert {s for _, shapes in inner.calls for s in shapes} == {"VM.GPU.A10.1"}
+
+
+def test_main_intel_ratio_shapes_the_probe_config(monkeypatch):
+    batches = []
+    _wire_main(monkeypatch, {
+        (_MAIN_AD, "VM.Optimized3.Flex"): ("AVAILABLE", 3),
+    }, batches=batches)
+    rc = ocr.main(_MAIN_ARGV + ["--arch", "intel", "--intel-ratio", "8"])
+    assert rc == 0
+    intel = [b for b in batches if b["instanceShape"] == "VM.Optimized3.Flex"]
+    assert intel, "the Intel flexible shape was never probed"
+    for b in intel:
+        cfg = b["instanceShapeConfig"]
+        assert cfg["memoryInGBs"] == 8 * cfg["ocpus"]  # --intel-ratio honored
+
+
+def test_main_fit_check_respects_arch_filter(monkeypatch, capsys):
+    _wire_main(monkeypatch, {
+        (_MAIN_AD, "VM.Standard.A1.Flex"): ("AVAILABLE", 4),
+        (_MAIN_AD, "VM.Standard.E5.Flex"): ("AVAILABLE", 4),
+    })
+    rc = ocr.main(_MAIN_ARGV + ["--arch", "arm,amd", "--ocpus", "8", "--memory-gb", "64"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "A1.Flex" in out and "Optimized3" not in out
+
+
+def test_main_gpu_with_fit_check_is_a_setup_error(monkeypatch, capsys):
+    _wire_main(monkeypatch, {})
+    with pytest.raises(SystemExit) as exc:
+        ocr.main(_MAIN_ARGV + ["--arch", "gpu", "--ocpus", "15", "--memory-gb", "240"])
+    assert "GPU table" in str(exc.value)  # not an empty report with exit 0
+
+
+def test_main_gpu_hidden_count_exits_3_and_never_prints_zero_plus(monkeypatch, capsys):
+    _wire_main(monkeypatch, {
+        (_MAIN_AD, "VM.GPU.A10.1"): ("AVAILABLE", None),  # status without count
+    })
+    rc = ocr.main(_MAIN_ARGV + ["--arch", "gpu"])
+    out = capsys.readouterr().out
+    assert rc == 3
+    assert out.count(f"avail{ocr.DAGGER}") >= 2  # Nodes est. AND GPUs est. cells
+    assert f"0+{ocr.DAGGER}" not in out

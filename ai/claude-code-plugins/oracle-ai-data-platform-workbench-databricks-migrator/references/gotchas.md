@@ -212,8 +212,17 @@
 
 Cluster-side dependency resolution installs CURATED mappings only. When a
 notebook imports something with no curated mapping, the migrator logs
-`no curated pip mapping ... will NOT be installed automatically` and moves on.
+`no curated pip mapping — NOT installed` and moves on (the unmapped name is
+not sent to PyPI; note the `import` line itself is still part of the notebook
+source that goes to the model provider).
 To supply the dependency: install it through the cluster libraries API (or your
 workspace's library UI), or add an explicit `%pip install <distribution>` cell,
 or extend `_IMPORT_TO_PIP` in `engine/scripts/cluster_lifecycle.py` when the
 import→distribution mapping is unambiguous.
+
+The same applies to a `%pip install` that names a custom index or wheel source
+(`-i/--index-url/--pypi-url`, `--extra-index-url`, `-f/--find-links`, `--no-index`, abbreviated or clustered forms): the listed packages
+are NOT resolvable against the default index, so the migrator reports the
+command as unresolved instead of installing same-named distributions from
+public PyPI (dependency confusion). Supply those packages yourself: download
+them from your index and install the files through the cluster libraries API.

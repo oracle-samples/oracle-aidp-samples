@@ -8,7 +8,7 @@
 
 This plugin is **self-contained** — it ships the full Python migrator engine bundled under `engine/`. After install, skills invoke the engine via `${CLAUDE_PLUGIN_ROOT}/engine/scripts/...` — no separate clone required.
 
-> **Status:** **v0.3.0** — self-contained release (engine bundled).
+> **Status:** **v0.3.1** — self-contained release (engine bundled); security fix-forward on 0.3.0.
 
 ---
 
@@ -382,7 +382,7 @@ operator). Refusals name the scope/key only and appear in the Notebook Policy Lo
 
 ## Privacy
 
-This plugin **does not collect, store, transmit, or share any user data**. Everything runs locally against **your own** AIDP tenancy. Full statement: [`PRIVACY.md`](./PRIVACY.md).
+The plugin **author receives no data** — nothing is collected, stored, or shared with the author or any third party. The engine does send data to services **you** configure: your Databricks workspace, your AIDP tenancy, Anthropic's API under your key (notebook source included — remove hard-coded secrets first), and the public PyPI index (curated-mapping validation only). Full statement: [`PRIVACY.md`](./PRIVACY.md).
 
 ---
 

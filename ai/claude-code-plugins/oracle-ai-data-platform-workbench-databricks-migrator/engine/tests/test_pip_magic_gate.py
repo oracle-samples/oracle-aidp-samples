@@ -124,7 +124,24 @@ _SHAPES = [
 
     # --- argument forms that must NOT become package names ---
     ("trailing_shell_comment", "!pip install foo # needed for reporting", ["foo"]),
-    ("option_with_value", "%pip install --index-url https://foo/simple x", ["x"]),
+    ("option_with_value", "%pip install --cache-dir /tmp x", ["x"]),
+    # Dependency-confusion guard: a custom index/source means the bare names
+    # are NOT resolvable against the default index — never install them from
+    # public PyPI (reported as unresolved instead).
+    ("custom_index_blocks_names",
+     "%pip install --index-url https://foo/simple x", []),
+    ("custom_extra_index_blocks_names",
+     "%pip install --extra-index-url https://foo/simple x", []),
+    ("custom_index_attached_eq_blocks_names",
+     "%pip install --index-url=https://foo/simple x", []),
+    ("custom_index_attached_short_blocks_names",
+     "%pip install -ihttps://foo/simple x", []),
+    ("find_links_blocks_names",
+     "%pip install -f /dbfs/wheels x", []),
+    ("pypi_url_alias_blocks_names",
+     "%pip install --pypi-url https://foo/simple x", []),
+    ("no_index_blocks_names",
+     "%pip install --no-index -f /dbfs/wheels x", []),
     ("quoted_exact_pin", '!pip install "mlflow==2.1"', ["mlflow"]),
     ("semicolon_cuts_the_list", "!pip install x; import x", ["x"]),
     ("pip_itself_skipped", "!pip install --upgrade pip", []),
@@ -142,7 +159,15 @@ _SHAPES = [
     ("attached_eq_requirement", "!pip install --requirement=requirements.txt", []),
     ("attached_short_requirement", "!pip install -rrequirements.txt", []),
     ("attached_short_editable", "!pip install -e./local_pkg", []),
-    ("attached_short_constraint_plus_pkg", "!pip install -c/dbfs/c.txt pkg", ["pkg"]),
+    # a requirements/constraints file can redirect the index for the WHOLE
+    # command — names alongside -r/-c are not installed from the default index
+    ("attached_short_constraint_plus_pkg", "!pip install -c/dbfs/c.txt pkg", []),
+    ("requirements_file_blocks_sibling_names",
+     "%pip install -r /dbfs/requirements.txt acme-utils", []),
+    # backslash continuation: the unseen remainder may name a custom index
+    ("continuation_blocks_names",
+     "%pip install acme-utils==1.4 \\\n--extra-index-url https://pkgs.corp/simple",
+     []),
     ("unknown_option_swallows_its_value", "!pip install --log /tmp/pip.log foo", ["foo"]),
 ]
 
@@ -226,12 +251,21 @@ def test_direct_reference_boundaries(args, expected):
 
 
 @pytest.mark.parametrize("args", [
-    "--index-url https://user@example.com/simple requests pandas",
     "--proxy http://user@example.com:8080 requests pandas",
+    "--trusted-host user@example.com requests pandas",
     "requests pandas # custom_lib @ https://example.com/a.whl",
 ])
 def test_at_in_option_values_or_comments_is_not_a_dependency(args):
     assert jm._parse_pip_args(args) == (["requests", "pandas"], [])
+
+
+def test_at_in_blocked_index_value_is_not_a_dependency():
+    """An @ inside an --index-url value never becomes a direct reference even
+    though the index flag now blocks the command's installation entirely."""
+    packages, findings = jm._parse_pip_args(
+        "--index-url https://user@example.com/simple requests pandas")
+    assert packages == []
+    assert findings and all("direct reference" not in f for f in findings)
 
 
 @pytest.mark.parametrize("reference", _DIRECT_REFERENCE_CASES)
