@@ -20,7 +20,7 @@ def extracted(name):
     return ns[name]
 
 
-@pytest.mark.parametrize("name", ["EXRISK_Scoring_Job", "job-v1.2", "job__name"])
+@pytest.mark.parametrize("name", ["EXRISK_Nightly_Job", "job-v1.2", "job__name"])
 def test_existing_space_free_folders_unchanged(name):
     assert migration_job_output_path("/Workspace/output/", name) == "/Workspace/output/" + name
 

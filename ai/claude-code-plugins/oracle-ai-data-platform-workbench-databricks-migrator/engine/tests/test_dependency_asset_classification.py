@@ -95,11 +95,11 @@ def test_parameter_derived_workspace_file_read_is_discovered():
         parameter_bindings={
             "model_scaling_files_path": (
                 "/Workspace/Users/user4@example.com/"
-                "EXRISK/DL V2/artifacts"
+                "EXRISK/MODEL V2/artifacts"
             ),
         },
     ) == {
-        "/Workspace/Users/user4@example.com/EXRISK/DL V2/"
+        "/Workspace/Users/user4@example.com/EXRISK/MODEL V2/"
         "artifacts/scaling_files/Feature_List.csv"
     }
 
@@ -124,7 +124,7 @@ def test_resolver_exports_parameter_derived_workspace_file():
         '    feature_list = handle.read()\n'
     )
     resource = (
-        "/Users/user4@example.com/EXRISK/DL V2/artifacts/"
+        "/Users/user4@example.com/EXRISK/MODEL V2/artifacts/"
         "scaling_files/Feature_List.csv"
     )
 
@@ -141,7 +141,7 @@ def test_resolver_exports_parameter_derived_workspace_file():
                     "base_parameters": {
                         "model_scaling_files_path": (
                             "/Workspace/Users/user4@example.com/"
-                            "EXRISK/DL V2/artifacts"
+                            "EXRISK/MODEL V2/artifacts"
                         ),
                     },
                 },

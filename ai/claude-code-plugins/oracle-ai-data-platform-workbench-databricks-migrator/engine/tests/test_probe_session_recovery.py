@@ -1108,7 +1108,8 @@ def test_main_isolates_hung_oci_endpoint_and_preserves_later_checks(
                     }
                     for spec in specs
                 })
-            if "import json, importlib, subprocess" in code:
+            if "import json, importlib" in code:
+                # library probe (report-only: no subprocess/pip in the script)
                 return _output({"python": {}, "scala": {}})
             raise AssertionError(f"unexpected probe code: {code[:100]}")
 

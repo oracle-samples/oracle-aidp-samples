@@ -2659,7 +2659,7 @@ KNOWN AIDP ERROR PATTERNS — fix these directly, don't investigate:
   Classify a missing parameter as DATA_UNAVAIL only when the retained computation requires
   it. Do NOT fabricate a parameter value or emit DATA_UNAVAIL solely for unused setup
   belonging to the disabled operation.
-- ConnectTimeout / ConnectionError on internal-gateway.example.com or ds-internal-gateway:
+- ConnectTimeout / ConnectionError on internal-gateway.example.com or svc-endpoint.example.com:
   Comment out original code (keep as reference), then:
   If side-effect only: add print("AIDP: Skipped — internal AWS endpoint not reachable")
   If it fetches data: use run_on_cluster + explore_path to find that data in OCI first
@@ -2799,6 +2799,16 @@ def call_opus(system: str, user_content: str, max_tokens: int = 32000) -> Tuple[
             _record_usage(_infer_route(system), response.usage)
             return full_text, {"input": response.usage.input_tokens, "output": response.usage.output_tokens}
         except Exception as exc:
+            if type(exc).__name__ == "TruncatedBeforeTextError":
+                # openai-provider adapter signal (type-name check keeps this
+                # file provider-neutral): the budget was consumed by reasoning
+                # before any text. Record the spent tokens, then let the
+                # caller decide on a degraded answer — retrying here would
+                # hit the same budget.
+                _usage = getattr(exc, "usage", None)
+                if _usage is not None:
+                    _record_usage(_infer_route(system), _usage)
+                raise
             _s = str(exc)
             _is_conn = isinstance(exc, (anthropic.APIConnectionError, anthropic.APITimeoutError))
             # NARROWED (review #49): only the bare opaque "Invalid request data"
@@ -3181,7 +3191,7 @@ OCI_PATH_TOOLS = [
     },
     {
         "name": "scan_sensitive_info",
-        "description": "Scan a notebook file for hardcoded sensitive info: Databricks API tokens (dapi...), Slack tokens/webhooks, internal the pilot deployment endpoints (internal-gateway.example.com, ds-internal-gateway), and Databricks REST API calls. Returns list of matches with cell index, pattern type, and matched line. Use this when migrating cells that may have hardcoded credentials or internal AWS endpoint calls.",
+        "description": "Scan a notebook file for hardcoded sensitive info: Databricks API tokens (dapi...), Slack tokens/webhooks, internal deployment endpoints (internal-gateway.example.com, svc-endpoint.example.com), and Databricks REST API calls. Returns a list of matches with cell index, pattern type, and 1-based line number within the cell — this tool never echoes the matched text (note: notebook source itself is still sent to the model for migration). Use this when migrating cells that may have hardcoded credentials or internal AWS endpoint calls.",
         "strict": True,
         "input_schema": {
             "type": "object",
@@ -3244,7 +3254,7 @@ async def _handle_scan_sensitive_info(notebook_path: str, session, log_fn=None) 
         ("databricks_token", r'dapi[a-zA-Z0-9]{32,}'),
         ("slack_token", r'xox[bprs]-[0-9A-Za-z\-]+'),
         ("slack_webhook", r'hooks\.slack\.com/services/[A-Za-z0-9/]+'),
-        ("examplecorp_internal", r'internal-gateway\.example\.com|ds-internal-gateway'),
+        ("examplecorp_internal", r'internal-gateway\.example\.com|svc-endpoint\.example\.com'),
         ("databricks_api", r'azuredatabricks\.net|api/2\.0/jobs'),
         # MLflow tracking URI with embedded credentials (user:password@host)
         # e.g. mlflow.set_tracking_uri("https://admin:secret@<mlflow-host>")
@@ -3273,17 +3283,25 @@ print(json.dumps(sources))
     try:
         sources = _json.loads(raw)
     except Exception:
+        # Never echo raw notebook text here: this error path runs precisely
+        # when the scan could not complete, so the output may contain the very
+        # credentials the scan exists to keep out of model context.
         return (
-            f"Could not parse notebook sources (output may have been truncated by AIDP). "
-            f"Raw output ({len(raw)} chars): {raw[:300]}"
+            f"Could not parse notebook sources (output may have been truncated "
+            f"by AIDP; {len(raw)} chars received). The scan did not run — "
+            f"treat the notebook as unscanned rather than clean."
         )
 
     matches = []
     for cell_idx, source in sources:
         for pattern_name, pattern in SENSITIVE_PATTERNS:
             for m in _re.finditer(pattern, source):
-                line = source[max(0, m.start()-30):m.end()+30].replace('\n', ' ')
-                matches.append({"cell_idx": cell_idx, "pattern": pattern_name, "match": line})
+                # Report WHERE the match is, never WHAT matched: echoing the
+                # matched text (or its surrounding line) would send the
+                # credential itself to the model provider.
+                line_no = source.count("\n", 0, m.start()) + 1
+                matches.append({"cell_idx": cell_idx, "pattern": pattern_name,
+                                "line_no": line_no})
 
     if not matches:
         return "No sensitive info found."
@@ -4310,7 +4328,17 @@ async def call_opus_with_tools(system: str, user_content: str, session=None,
         # it would be stripped on send anyway, and a thinking-only reply would
         # then go out as an empty (rejected) assistant turn.
         kept = strip_thinking_blocks([{"role": "assistant", "content": reply.content}])[0]
-        if kept["content"]:
+        # A turn whose only blocks are BLANK text (e.g. a truncated
+        # reasoning-only reply's empty facade) must be skipped like an empty
+        # one — replaying an all-blank assistant message adds nothing and may
+        # be rejected by the API.
+        def _block_has_substance(b):
+            btype = b.get("type") if isinstance(b, dict) else getattr(b, "type", None)
+            if btype == "text":
+                text = b.get("text", "") if isinstance(b, dict) else getattr(b, "text", "")
+                return bool(str(text).strip())
+            return btype is not None
+        if any(_block_has_substance(b) for b in kept["content"]):
             messages.append(kept)
         pending = [
             {"type": "tool_result", "tool_use_id": block.id,
@@ -4753,17 +4781,33 @@ async def call_opus_with_tools(system: str, user_content: str, session=None,
     # {"type":"enabled","budget_tokens":N} format returns 400 on this family.
     # Sampling params (temperature/top_p/top_k) are not supported on 4.7+ — omit them.
     _final_max = max(max_tokens, llm_config.MAX_TOKENS)
-    final_response = await _create_message_with_529_retry(loop, lambda: claude().messages.create(
-        model=llm_config.MODEL,
-        max_tokens=_final_max,
-        timeout=600,
-        system=_cached_system,
-        # No tools: the changed tool set invalidates replayed thinking blocks.
-        messages=strip_thinking_blocks(messages),
-        **llm_config.thinking_kwargs(),
-        **_effort_kw,
-        # No tools - forces text response
-    ), log_fn=_log)
+    try:
+        final_response = await _create_message_with_529_retry(loop, lambda: claude().messages.create(
+            model=llm_config.MODEL,
+            max_tokens=_final_max,
+            timeout=600,
+            system=_cached_system,
+            # No tools: the changed tool set invalidates replayed thinking blocks.
+            messages=strip_thinking_blocks(messages),
+            **llm_config.thinking_kwargs(),
+            **_effort_kw,
+            # No tools - forces text response
+        ), log_fn=_log)
+    except Exception as exc:
+        if type(exc).__name__ != "TruncatedBeforeTextError":
+            raise
+        # openai-provider adapter signal: the forced-final budget was consumed
+        # by reasoning before any text. Same contract as a non-end_turn final
+        # reply below — return no text — but record the spent tokens first.
+        _usage = getattr(exc, "usage", None)
+        if _usage is not None:
+            total_usage["input"] += _usage.input_tokens
+            total_usage["output"] += _usage.output_tokens
+            _record_usage(f"{route}_final", _usage, max_tool_rounds + 2, _log,
+                          effort=effort)
+        _log("Forced final reply truncated before any text (reasoning consumed "
+             "the budget); its text is not returned")
+        return "", total_usage
     total_usage["input"] += final_response.usage.input_tokens
     total_usage["output"] += final_response.usage.output_tokens
     _record_usage(f"{route}_final", final_response.usage, max_tool_rounds + 2, _log,

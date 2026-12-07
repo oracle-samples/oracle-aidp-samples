@@ -586,12 +586,12 @@ def test_nb_captures_workspace_open_from_aidp_widget_parameter():
         'with open(f"{exrisk_scaling_root}/scaling_files/Feature_List.csv") as f:\n    payload = f.read()',
     ])
     expected = (
-        "/Workspace/Users/example/EXRISK/DL V2/artifacts/"
+        "/Workspace/Users/example/EXRISK/MODEL V2/artifacts/"
         "scaling_files/Feature_List.csv"
     )
     out = extract_from_notebook(nb, {
         "model_scaling_files_path":
-            "/Workspace/Users/example/EXRISK/DL V2/artifacts",
+            "/Workspace/Users/example/EXRISK/MODEL V2/artifacts",
     })
     assert expected in out["paths"]
     ref = next(r for r in out["read_references"] if r["object_name"] == expected)
@@ -702,7 +702,7 @@ agents = spark.read.format(\"hudi\").load(agents_path).filter(col(\"month_start_
 def test_known_false_dbfs_guard_does_not_corrupt_aidp_volume_path():
     correct_path = (
         "/Volumes/default/default/dbfs/FileStore/user4/exrisk_revamp/"
-        "ace_ios_plus_repeat_scoring_tof_base_v2.csv"
+        "nightly_model_outputs.csv"
     )
     nb = _mk_nb([
         'decision_path = aidputils.widgets.get("decision_path").strip()',
@@ -1484,6 +1484,29 @@ def test_library_probe_uses_spark_context_classloader_before_class_for_name():
     assert result == {"python": {}, "scala": {}}
 
 
+def test_library_check_is_report_only_and_never_installs():
+    """The data-availability check must not mutate the customer's cluster:
+    the probe script it executes may not contain any pip-install (the old
+    auto-install step bypassed the curated-only rule and installed unmapped
+    names from the default index — review #184 round 4)."""
+    executed = []
+
+    class Session:
+        async def execute(self, code, timeout):
+            executed.append(code)
+            return {"outputs": [{
+                "type": "stream",
+                "text": '{"python": {"acme_utils": {"available": false, "error": "No module"}}, "scala": {}}',
+            }]}
+
+    result = asyncio.run(check_libraries(Session(), ["acme_utils"], []))
+    probe = "\n".join(executed)
+    assert "pip install" not in probe
+    assert "subprocess" not in probe
+    assert result["python"]["acme_utils"]["available"] is False
+    assert "installed" not in result["python"]["acme_utils"]
+
+
 def test_task_parameters_are_scoped_per_notebook_and_job_values_win():
     tasks = [
         {
@@ -1767,6 +1790,30 @@ def test_cluster_library_results_are_scoped_back_to_notebook():
     assert info["available"] is False
     assert info["checked_clusters"] == ["scoring-cluster"]
     assert "scoring-cluster: not installed" == info["error"]
+
+
+def test_dotted_import_falls_back_to_missing_root_in_report():
+    """The probe records a missing import under its ROOT package while the
+    notebook references the dotted form — without the root fallback the
+    missing dependency would vanish from the notebook report entirely
+    (review #184/#195 round 5)."""
+    notebook = "/Workspace/score.ipynb"
+    refs = {notebook: {
+        "python_imports": ["acme_utils.client"], "scala_imports": [],
+    }}
+    merged = merge_library_results_by_notebook(
+        refs,
+        {notebook: ["scoring-cluster"]},
+        {"scoring-cluster": {
+            "python": {"acme_utils": {
+                "available": False, "error": "No module named 'acme_utils'",
+            }},
+            "scala": {},
+        }},
+    )
+    info = merged["by_notebook"][notebook]["python"]["acme_utils.client"]
+    assert info["available"] is False
+    assert "No module named" in info["error"]
 
 
 def test_verified_missing_library_wins_over_other_unverified_cluster():

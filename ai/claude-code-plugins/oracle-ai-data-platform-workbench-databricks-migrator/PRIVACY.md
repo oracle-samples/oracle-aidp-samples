@@ -5,7 +5,7 @@
 
 ## Summary
 
-This plugin **does not collect, store, transmit, or share any user data**. It is a **self-contained** plugin that ships the full migrator engine bundled under `engine/`. Everything runs locally against **your own** Oracle AI Data Platform (AIDP) tenancy and **your own** Databricks workspace.
+The plugin **author** receives no data: nothing is collected, stored, or shared with the author or any third party. The engine does send data to services **you** configure — your Databricks workspace, your AIDP tenancy, your model provider under your key, and the public PyPI index (details below). It is a **self-contained** plugin that ships the full migrator engine bundled under `engine/`. Everything runs locally against **your own** Oracle AI Data Platform (AIDP) tenancy and **your own** Databricks workspace.
 
 ## What the plugin ships
 
@@ -37,7 +37,8 @@ All of this is under **your own** credentials, against **your own** infrastructu
 
 - **No telemetry.** The plugin sends nothing to the author or to any third party. No analytics, no error reporting, no usage metrics.
 - **No credential collection.** OCI authentication, Databricks PATs, and `ANTHROPIC_API_KEY` are read from **your** local environment by the bundled engine. The plugin cannot collect or transmit them.
-- **No phone-home.** The skills make no outbound calls to the author. Every network call goes to **your** Databricks workspace, **your** AIDP REST endpoint, and Anthropic's API under **your** key.
+- **No phone-home.** The skills make no outbound calls to the author. The engine's network destinations are: **your** Databricks workspace, **your** AIDP REST endpoint, Anthropic's API under **your** key, and the **public PyPI index** (used only to validate the names of the engine's own curated import→package mappings — an import name found in your notebooks that has no curated mapping is never sent to PyPI and never auto-installed).
+- **What reaches the model provider.** Model requests carry notebook source and paths and, through tool results, cell output and error text — cell output can include table schemas and data rows from your workspace. Tool results can also carry job/task parameter values, storage listings (paths and object names), the names and sources of packages the migrator installs, the source code of modules the model inspects on the cluster (`inspect_package_source` can return the source of any importable module, including your own libraries), and the output of diagnostic commands the model runs on the cluster. **Secrets hard-coded in notebook source are sent to the provider as part of that source** — remove or rotate them before migrating; the sensitive-info scan tool helps locate them and reports pattern type, cell index and line number only, never the matched text itself. Provider data-handling is governed by your own Anthropic account terms.
 
 ## Data flow
 
