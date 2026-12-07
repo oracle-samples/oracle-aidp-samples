@@ -1792,6 +1792,30 @@ def test_cluster_library_results_are_scoped_back_to_notebook():
     assert "scoring-cluster: not installed" == info["error"]
 
 
+def test_dotted_import_falls_back_to_missing_root_in_report():
+    """The probe records a missing import under its ROOT package while the
+    notebook references the dotted form — without the root fallback the
+    missing dependency would vanish from the notebook report entirely
+    (review #184/#195 round 5)."""
+    notebook = "/Workspace/score.ipynb"
+    refs = {notebook: {
+        "python_imports": ["acme_utils.client"], "scala_imports": [],
+    }}
+    merged = merge_library_results_by_notebook(
+        refs,
+        {notebook: ["scoring-cluster"]},
+        {"scoring-cluster": {
+            "python": {"acme_utils": {
+                "available": False, "error": "No module named 'acme_utils'",
+            }},
+            "scala": {},
+        }},
+    )
+    info = merged["by_notebook"][notebook]["python"]["acme_utils.client"]
+    assert info["available"] is False
+    assert "No module named" in info["error"]
+
+
 def test_verified_missing_library_wins_over_other_unverified_cluster():
     notebook = "/Workspace/score.ipynb"
     refs = {notebook: {"python_imports": ["xgboost"], "scala_imports": []}}

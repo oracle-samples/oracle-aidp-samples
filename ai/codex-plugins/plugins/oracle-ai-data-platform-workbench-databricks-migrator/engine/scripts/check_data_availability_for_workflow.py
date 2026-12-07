@@ -767,11 +767,15 @@ def merge_library_results_by_notebook(refs: dict,
             for name in data.get(imports_key, []):
                 attention = {}
                 for cluster_id in checked_clusters:
-                    info = (
-                        cluster_results.get(cluster_id, {})
-                        .get(kind, {})
-                        .get(name)
-                    )
+                    kind_results = cluster_results.get(cluster_id, {}).get(kind, {})
+                    info = kind_results.get(name)
+                    if info is None and kind == "python" and "." in name:
+                        # The probe records a missing import under its ROOT
+                        # package (`acme_utils`), while notebooks reference
+                        # the dotted form (`acme_utils.client`). Without this
+                        # fallback the missing dependency would vanish from
+                        # the notebook report entirely.
+                        info = kind_results.get(name.split(".")[0])
                     if info is not None:
                         attention[cluster_id] = info
                 if not attention:
