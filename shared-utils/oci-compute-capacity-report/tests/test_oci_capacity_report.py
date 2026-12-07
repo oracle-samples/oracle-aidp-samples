@@ -472,3 +472,104 @@ def test_arch_option_rejects_unknown_values(monkeypatch, tmp_path):
     with pytest.raises(SystemExit) as e:
         ocr.main(["--arch", "arm,sparc"])
     assert "--arch" in str(e.value)
+
+
+# ---------------------------------------------------------------- main() wiring
+# Round-2 review: the arch filter at the top of main() had no test — mapping
+# INTEL to the wrong ratio or dropping the filter left every test green.
+
+_MAIN_AD = "xyzq:XX-FIXTURE-AD-1"
+_MAIN_ARGV = ["--profile", "p", "--region", "r",
+              "--tenancy-ocid", "ocid1.tenancy.oc1..fixture", "--sizes", "8"]
+
+
+def _main_shapes():
+    return [flex("VM.Standard.A1.Flex", "ARM"),
+            flex("VM.Standard.E5.Flex", "AMD"),
+            flex("VM.Optimized3.Flex", "INTEL"),
+            gpu("VM.GPU.A10.1", 1, "A10", 15, 240)]
+
+
+def _wire_main(monkeypatch, answers, batches=None):
+    inner = FakeOCI(answers)
+
+    def fake_oci(args, profile, region):
+        if args[:3] == ["iam", "availability-domain", "list"]:
+            return {"data": [{"name": _MAIN_AD}]}, None
+        if batches is not None and "--shape-availabilities" in args:
+            batches.extend(json.loads(args[args.index("--shape-availabilities") + 1]))
+        return inner(args, profile, region)
+
+    monkeypatch.setattr(ocr, "_oci", fake_oci)
+    monkeypatch.setattr(ocr, "discover_shapes", lambda *a, **k: _main_shapes())
+    return inner
+
+
+def test_main_arch_arm_amd_sweeps_without_intel_or_gpu(monkeypatch, capsys):
+    inner = _wire_main(monkeypatch, {
+        (_MAIN_AD, "VM.Standard.A1.Flex"): ("AVAILABLE", 10),
+        (_MAIN_AD, "VM.Standard.E5.Flex"): ("AVAILABLE", 5),
+    })
+    rc = ocr.main(_MAIN_ARGV + ["--arch", "arm,amd"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "=== ARM" in out and "families: A1" in out
+    assert "=== AMD" in out and "families: E5" in out
+    assert "=== INTEL" not in out and "GPUs est." not in out
+    probed = {s for _, shapes in inner.calls for s in shapes}
+    assert probed == {"VM.Standard.A1.Flex", "VM.Standard.E5.Flex"}
+
+
+def test_main_arch_gpu_prints_only_the_gpu_table(monkeypatch, capsys):
+    inner = _wire_main(monkeypatch, {
+        (_MAIN_AD, "VM.GPU.A10.1"): ("AVAILABLE", 2),
+    })
+    rc = ocr.main(_MAIN_ARGV + ["--arch", "gpu"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "GPUs est." in out and "VM.GPU.A10.1" in out
+    assert "=== ARM" not in out and "=== INTEL" not in out
+    assert {s for _, shapes in inner.calls for s in shapes} == {"VM.GPU.A10.1"}
+
+
+def test_main_intel_ratio_shapes_the_probe_config(monkeypatch):
+    batches = []
+    _wire_main(monkeypatch, {
+        (_MAIN_AD, "VM.Optimized3.Flex"): ("AVAILABLE", 3),
+    }, batches=batches)
+    rc = ocr.main(_MAIN_ARGV + ["--arch", "intel", "--intel-ratio", "8"])
+    assert rc == 0
+    intel = [b for b in batches if b["instanceShape"] == "VM.Optimized3.Flex"]
+    assert intel, "the Intel flexible shape was never probed"
+    for b in intel:
+        cfg = b["instanceShapeConfig"]
+        assert cfg["memoryInGBs"] == 8 * cfg["ocpus"]  # --intel-ratio honored
+
+
+def test_main_fit_check_respects_arch_filter(monkeypatch, capsys):
+    _wire_main(monkeypatch, {
+        (_MAIN_AD, "VM.Standard.A1.Flex"): ("AVAILABLE", 4),
+        (_MAIN_AD, "VM.Standard.E5.Flex"): ("AVAILABLE", 4),
+    })
+    rc = ocr.main(_MAIN_ARGV + ["--arch", "arm,amd", "--ocpus", "8", "--memory-gb", "64"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "A1.Flex" in out and "Optimized3" not in out
+
+
+def test_main_gpu_with_fit_check_is_a_setup_error(monkeypatch, capsys):
+    _wire_main(monkeypatch, {})
+    with pytest.raises(SystemExit) as exc:
+        ocr.main(_MAIN_ARGV + ["--arch", "gpu", "--ocpus", "15", "--memory-gb", "240"])
+    assert "GPU table" in str(exc.value)  # not an empty report with exit 0
+
+
+def test_main_gpu_hidden_count_exits_3_and_never_prints_zero_plus(monkeypatch, capsys):
+    _wire_main(monkeypatch, {
+        (_MAIN_AD, "VM.GPU.A10.1"): ("AVAILABLE", None),  # status without count
+    })
+    rc = ocr.main(_MAIN_ARGV + ["--arch", "gpu"])
+    out = capsys.readouterr().out
+    assert rc == 3
+    assert out.count(f"avail{ocr.DAGGER}") >= 2  # Nodes est. AND GPUs est. cells
+    assert f"0+{ocr.DAGGER}" not in out

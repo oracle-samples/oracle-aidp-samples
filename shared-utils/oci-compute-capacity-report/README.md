@@ -28,7 +28,7 @@ Read these before you rely on, or share, the numbers:
 - **Sums are arithmetic, not a placeable cluster size.** Each estimate covers one shape, one configuration, and one AD on its own. Shape families can share hosts, so you can't necessarily launch the sum at the same time, even within one AD.
 - **The report doesn't consider capacity reservations or your service limits and quotas.** Check your tenancy limits separately (for example, with `oci limits resource-availability get` or the **Limits, Quotas and Usage** page in the Console). A launch succeeds only when both capacity and your limits allow it.
 - **Results can vary by tenancy.** Allocation policies and placement constraints can make the same query return different results in different tenancies.
-- **Covered:** ARM, AMD and Intel VM shapes (standard and DenseIO), and GPU shapes (VM and bare metal) at their fixed size. The script skips non-GPU bare metal and `.Generic` shapes, and doesn't request burstable or preemptible capacity.
+- **Covered:** ARM, AMD and Intel VM shapes (classified by processor: Standard, DenseIO and Optimized families), and GPU shapes (VM and bare metal) at their fixed size. The script skips non-GPU bare metal and `.Generic` shapes, and doesn't request burstable or preemptible capacity.
 - **Only shapes your tenancy is offered are probed.** The script lists shapes per AD with ListShapes, so a shape that ListShapes doesn't return for your tenancy in an AD shows as `—` there.
 
 ### When you share results
@@ -89,7 +89,7 @@ Check one exact configuration in every shape and every AD:
 python3 oci_capacity_report.py --region us-ashburn-1 --ocpus 32 --memory-gb 512
 ```
 
-List the discovered ARM and AMD shapes, their processors, vCPUs per OCPU, and published limits:
+List the discovered shapes (every selected architecture, GPU included), their processors, vCPUs per OCPU, and published limits:
 
 ```bash
 python3 oci_capacity_report.py --region us-ashburn-1 --show-shapes
@@ -107,7 +107,7 @@ Use a session-token profile instead of an API key:
 python3 oci_capacity_report.py --profile <session-profile> --auth security_token
 ```
 
-A full sweep makes many API calls (sizes × shapes × ADs, three shapes per call). If OCI throttles a call (HTTP 429), the script retries it up to three times with increasing waits. To make fewer calls on a busy tenancy, narrow `--sizes` or use `--ad`.
+A full sweep makes many API calls (sizes × flexible shapes × ADs, three shapes per call, plus the Intel flexible shapes in the ratio sweep and roughly one call per three GPU shapes listed per AD — around 8–13 extra calls per AD in a region that lists most public GPU shapes). If OCI throttles a call (HTTP 429), the script retries it up to three times with increasing waits. To make fewer calls on a busy tenancy, narrow `--sizes`, restrict `--arch`, or use `--ad`.
 
 ### Options
 
@@ -134,7 +134,7 @@ A full sweep makes many API calls (sizes × shapes × ADs, three shapes per call
 - **Per-AD** (multi-AD regions) or **Per-family** (single-AD regions) shows where the total comes from.
 - **The `families:` header lists every family discovered for that section in the selected ADs**, including families that don't fit every row. Only shapes whose limits fit a row's exact size count toward it. For example, fixed shapes such as `E2.1` rarely fit, and a shape that OCI rejects at that size shows as `invalid-cfg`. Run with `--detail` to see which families make up each total.
 - **Rows are alternative scenarios.** Don't add rows together.
-- **Fixed shapes appear only at their exact size.** A fixed shape, such as `VM.Standard.E2.1`, fits a row only when the row's OCPU count and memory match it exactly, so it usually doesn't appear in the sweep. Use `--show-shapes` to see fixed shapes, and the fit check (`--ocpus N --memory-gb M`) with their exact size to query them.
+- **Fixed shapes appear only at their exact size.** A fixed shape, such as `VM.Standard.E2.1`, fits a row only when the row's OCPU count and memory match it exactly, so it usually doesn't appear in the sweep. Use `--show-shapes` to see fixed shapes, and the fit check (`--ocpus N --memory-gb M`) with their exact size to query them. GPU shapes are the exception: the fit check skips them — their capacity is in the GPU table (`--arch gpu`, no `--ocpus`).
 
 | Marker or status | Meaning |
 |---|---|
@@ -233,10 +233,12 @@ A tenancy that receives the status only (exit code `3`):
 | `2` | Coverage is incomplete: at least one request failed, timed out, or returned no usable row. |
 | `1` | Setup error, such as a missing configuration, failed authorization, or bad arguments. |
 
+An unchanged default command line now also probes the Intel flexible shapes and the GPU table, so the exit code reflects those probes too — a pipeline gating on exit `0` sees the stricter, more complete answer.
+
 ## How it works
 
 1. The script lists the region's availability domains (`oci iam availability-domain list`).
-2. For each AD, it lists the VM shapes, their processors, and their published OCPU and memory limits (`oci compute shape list`). It keeps ARM, AMD and Intel VM shapes (standard and DenseIO), classifying them by processor, and GPU shapes (VM and bare metal, any shape with GPUs). It derives vCPUs per OCPU from the processor (for GPU shapes, the host processor). It skips non-GPU bare metal and `.Generic` shapes.
+2. For each AD, it lists the VM shapes, their processors, and their published OCPU and memory limits (`oci compute shape list`). It keeps ARM, AMD and Intel VM shapes (classified by processor: Standard, DenseIO and Optimized families), classifying them by processor, and GPU shapes (VM and bare metal, any shape with GPUs). It derives vCPUs per OCPU from the processor (for GPU shapes, the host processor). It skips non-GPU bare metal and `.Generic` shapes.
 3. For each size, it keeps only the shapes whose limits allow that configuration.
 4. It calls `oci compute compute-capacity-report create` with up to three shapes per request. If the API rejects a request because one configuration is invalid, the script retries each shape on its own so that the other shapes still return results.
 5. It sums the estimates per group, per AD, and per region, and prints the report.

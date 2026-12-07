@@ -567,8 +567,9 @@ def gpu_table(profile, region, tenancy, ads, shapes_by_ad,
                 inc = True
         if counted_any or hid or inc:
             nodes = _fmt_total(total, hid, inc)
-            gpus = (f"{total * sh['gpus']:,}" + (f"+{DAGGER}" if hid else "") + ("*" if inc else "")
-                    if sh["gpus"] else "?")
+            # same formatter as Nodes est.: a hidden count renders avail†,
+            # never a misleading 0+†
+            gpus = _fmt_total(total * sh["gpus"], hid, inc) if sh["gpus"] else "?"
         else:
             nodes = gpus = "—"
         hidden_seen |= hid
@@ -821,6 +822,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if a.ocpus is not None:
+        if not (arches & {"ARM", "AMD", "INTEL"}):
+            # The fit check sizes FLEXIBLE shapes; GPU shapes are fixed sizes
+            # and are skipped, so the report would be empty yet exit 0.
+            sys.exit("ERROR: --ocpus/--memory-gb size flexible shapes (arm/amd/intel); "
+                     "GPU shapes are fixed sizes — use the GPU table "
+                     "(--arch gpu, without --ocpus) instead")
         return fit_check(a.profile, region, tenancy, ads, shapes_by_ad, a.ocpus, a.memory_gb,
                          a.batch_size)
     ratios = {k: v for k, v in {"ARM": a.arm_ratio, "AMD": a.amd_ratio,
