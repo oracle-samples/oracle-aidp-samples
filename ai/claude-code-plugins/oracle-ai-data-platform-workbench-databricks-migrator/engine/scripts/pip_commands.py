@@ -155,8 +155,12 @@ _KNOWN_LONG_FLAGS = (frozenset(f for f in PIP_VALUE_FLAGS if f.startswith("--"))
 
 
 def _redact_userinfo(value: str) -> str:
-    """Private index URLs often embed `user:token@`; never echo it in findings."""
-    return re.sub(r"://[^/@\s]+@", "://<redacted>@", value)
+    """Private index URLs often embed `user:token@`; never echo it in findings.
+
+    Greedy up to the LAST `@` before the first `/` — URL parsers (and pip)
+    split userinfo at the last `@`, so a password containing `@` would
+    otherwise stay partially visible."""
+    return re.sub(r"://[^/\s]+@", "://<redacted>@", value)
 
 
 def _artifact_distribution_name(spec: str) -> str | None:

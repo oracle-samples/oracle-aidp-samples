@@ -173,6 +173,14 @@ def test_index_url_userinfo_is_redacted_in_findings():
     joined = " ".join(parsed.unresolved)
     assert "tok_abc123" not in joined and "<redacted>@pkgs.corp" in joined
 
+    # URL parsers (and pip) split userinfo at the LAST @ — a password that
+    # itself contains @ must be redacted completely, not up to the first @.
+    parsed = parse_pip_arguments(
+        "--index-url https://svc:partA@partB@pkgs.corp/simple acme-utils")
+    joined = " ".join(parsed.unresolved)
+    assert "partA" not in joined and "partB" not in joined
+    assert "<redacted>@pkgs.corp" in joined
+
 
 @pytest.mark.parametrize("args", [
     "-U requests", "-q requests", "--upgrade requests==2.1", "--pre somepkg",
