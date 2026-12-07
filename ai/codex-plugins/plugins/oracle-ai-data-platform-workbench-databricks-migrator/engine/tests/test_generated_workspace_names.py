@@ -82,7 +82,7 @@ def test_nonseparator_job_folders_preserve_historical_identity_and_resume(name, 
     assert migration_job_output_path("/Workspace/output", folder) == expected
 
 
-@pytest.mark.parametrize("name", ["EXRISK_Scoring_Job", "job-v1.2", "job__name", "job@v1+part"])
+@pytest.mark.parametrize("name", ["EXRISK_Nightly_Job", "job-v1.2", "job__name", "job@v1+part"])
 def test_previously_valid_space_free_job_folders_are_unchanged(name):
     assert migration_job_output_path("/Workspace/output", name) == "/Workspace/output/" + name
 

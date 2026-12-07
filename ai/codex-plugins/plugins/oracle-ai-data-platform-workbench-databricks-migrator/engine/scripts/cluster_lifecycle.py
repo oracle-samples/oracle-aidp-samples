@@ -1645,8 +1645,14 @@ async def ensure_cluster_ready_for_execution(
 
 # ─── Requirements.txt Management ──────────────────────────────────────
 
-# Fallback map: import name (lowercased) → pip package name.
-# Used only when PyPI lookup fails or is unavailable.
+# Curated map: import name (lowercased) → pip package name. This is the ONLY
+# source of automatic import→package resolution — an import without an entry
+# here is never auto-installed (see _resolve_pip_name). PyPI is consulted only
+# to VALIDATE a curated mapping, never to invent one.
+# NOTE: "google" is deliberately absent — the google.* namespace is shared by
+# many distributions (protobuf, bigquery, storage, …), so no single package
+# can be inferred from the import; the exporter pins this
+# (test_google_namespace_is_unknown_instead_of_guessing_storage).
 _IMPORT_TO_PIP = {
     "sklearn": "scikit-learn",
     "cv2": "opencv-python",
@@ -1655,7 +1661,6 @@ _IMPORT_TO_PIP = {
     "bs4": "beautifulsoup4",
     "attr": "attrs",
     "dateutil": "python-dateutil",
-    "google": "google-cloud-storage",
 }
 
 # Cache for PyPI lookups within a single run (avoids repeated HTTP calls)
@@ -1696,63 +1701,38 @@ def _pypi_exists(name: str) -> bool:
 
 
 def _resolve_pip_name(import_name: str) -> str:
-    """Resolve an import name to a pip package name.
+    """Resolve an import name to a pip package name — curated mappings ONLY.
 
     Strategy:
-      1. Check known mapping first (pil→Pillow, cv2→opencv-python, etc.)
-         These override PyPI because some stale/wrong packages exist under
-         the import name (e.g. 'pil' on PyPI is the ancient PIL 1.1.6).
-      2. If PyPI is reachable, validate the mapped/direct name exists
-      3. If PyPI is unreachable, use the mapping or pass through as-is
-         (same as old behavior — never blocks installs due to network)
+      1. An import with no _IMPORT_TO_PIP entry is NEVER auto-installed
+         (a squatted/unrelated same-named PyPI package would otherwise be
+         installed onto the customer's cluster), and the unmapped — possibly
+         internal — name is never sent to pypi.org just to pick a log message.
+      2. A curated mapping is authoritative (e.g. 'pil' on PyPI is the ancient
+         PIL 1.1.6; the mapping overrides it). When PyPI is reachable the
+         mapped name is validated there; offline, the mapping is used as-is.
     """
     lowered = import_name.strip().lower()
 
     if lowered in _pypi_cache:
         return _pypi_cache[lowered]
 
-    # 1. Known mapping takes priority (authoritative overrides)
     mapped = _IMPORT_TO_PIP.get(lowered)
 
-    if not _pypi_reachable():
-        # Network down — a curated mapping is authoritative and used as-is; an
-        # UNMAPPED name stays blocked (unreachability of the laptop-side check
-        # says nothing about what cluster-side pip would fetch).
-        if mapped is None:
-            print(f"[cluster-lifecycle] WARNING: import '{import_name}' has no curated pip "
-                  f"mapping and PyPI is unreachable for validation — NOT installed; add it "
-                  f"to _IMPORT_TO_PIP or install it via the cluster libraries API", flush=True)
-        _pypi_cache[lowered] = mapped
-        return mapped
-
-    # 2. If mapped, validate mapped name on PyPI
-    if mapped:
-        if _pypi_exists(mapped):
-            _pypi_cache[lowered] = mapped
-            return mapped
-        # Mapped name invalid on PyPI — warn but still use it (mapping is curated)
-        print(f"[cluster-lifecycle] WARNING: mapped package '{mapped}' for import "
-              f"'{import_name}' not found on PyPI — using anyway", flush=True)
-        _pypi_cache[lowered] = mapped
-        return mapped
-
-    # 3. No curated mapping — NEVER install an import name just because a PyPI
-    #    package of that name exists (a squatted/unrelated package would be
-    #    installed onto the customer's cluster). Report it for the operator to
-    #    add to _IMPORT_TO_PIP or install via the cluster libraries API.
-    if _pypi_exists(lowered):
-        print(f"[cluster-lifecycle] WARNING: import '{import_name}' has no curated pip mapping; "
-              f"a PyPI package of that name exists but will NOT be installed automatically — "
-              f"add it to _IMPORT_TO_PIP or install it via the cluster libraries API", flush=True)
+    # 1. No curated mapping — NOT installed, and the name stays on this box.
+    if mapped is None:
+        print(f"[cluster-lifecycle] WARNING: import '{import_name}' has no curated pip "
+              f"mapping — NOT installed; add it to _IMPORT_TO_PIP or install it via "
+              f"the cluster libraries API", flush=True)
         _pypi_cache[lowered] = None
         return None
 
-    # 4. Not on PyPI either — not installed; report rather than pass a name pip
-    #    would fail on (the operator may own a private package of that name).
-    print(f"[cluster-lifecycle] WARNING: no PyPI package found for import "
-          f"'{import_name}' — not installed", flush=True)
-    _pypi_cache[lowered] = None
-    return None
+    # 2. Curated mapping: validate on PyPI when reachable; authoritative either way.
+    if _pypi_reachable() and not _pypi_exists(mapped):
+        print(f"[cluster-lifecycle] WARNING: mapped package '{mapped}' for import "
+              f"'{import_name}' not found on PyPI — using anyway", flush=True)
+    _pypi_cache[lowered] = mapped
+    return mapped
 
 # Standard library modules — never install these
 _STDLIB = {

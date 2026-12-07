@@ -109,6 +109,55 @@ def test_incomplete_response_maps_to_max_tokens():
     assert resp.stop_reason == "max_tokens"
 
 
+def test_reasoning_only_reply_yields_empty_text_not_indexerror():
+    """A reply whose only output item is reasoning (budget exhausted
+    mid-reasoning) must still expose content[0].text — single-shot engine
+    callers index it directly (review #184 should-fix 3)."""
+    class _Reasoning:
+        type = "reasoning"
+        id = "rs_1"
+        encrypted_content = "opaque"
+    class R:
+        output = [_Reasoning()]
+        output_text = ""
+        usage = None
+        status = "incomplete"
+    resp = om.CompatResponse(R())
+    assert resp.stop_reason == "max_tokens"  # truncation stays visible
+    assert len(resp.content) == 1
+    assert resp.content[0].type == "text"
+    assert resp.content[0].text == ""  # honest empty facade, no crash
+
+
+def test_insufficient_quota_fails_fast_not_retried():
+    """429 insufficient_quota is an exhausted account, not a transient rate
+    limit: it must translate to a non-retried type whose message no longer
+    carries the engine retry matcher's markers (review #184 should-fix 4)."""
+    openai = pytest.importorskip("openai")
+    anthropic = pytest.importorskip("anthropic")
+    import httpx
+    req = httpx.Request("POST", "https://api.openai.com/v1/responses")
+    resp429 = httpx.Response(429, request=req)
+    e = openai.RateLimitError(
+        "Error code: 429 - {'error': {'message': 'You exceeded your current "
+        "quota, please check your plan and billing details.', 'type': "
+        "'insufficient_quota', 'code': 'insufficient_quota'}}",
+        response=resp429, body=None)
+    out = om._translate_error(e)
+    assert isinstance(out, anthropic.PermissionDeniedError)
+    assert "insufficient_quota" in str(out)
+    assert "Error code: 429" not in str(out)   # engine 429-retry marker
+    assert "rate_limit_error" not in str(out)  # engine 429-retry marker
+
+    # A genuine transient rate limit stays untranslated so the engine's
+    # bounded 429 backoff still fires.
+    e2 = openai.RateLimitError(
+        "Error code: 429 - {'error': {'message': 'Rate limit reached', "
+        "'type': 'requests', 'code': 'rate_limit_exceeded'}}",
+        response=resp429, body=None)
+    assert om._translate_error(e2) is e2
+
+
 def test_usage_meters_are_disjoint():
     class Details:
         cached_tokens = 60

@@ -80,8 +80,28 @@ carried over (see the carried-detail subsection at the end of this entry).
   its synthetic-fixture tests remain).
 
 ### Security
+- **Dependency-confusion guard in `%pip` handling**: a pip install that names
+  a custom index or wheel source (`-i/--index-url`, `--extra-index-url`,
+  `-f/--find-links`, spaced / `=` / attached forms) never projects its bare
+  package names for installation — resolving them against the DEFAULT index
+  would fetch whatever same-named distribution public PyPI carries. The gap
+  is reported as an unresolved finding, not silently dropped.
+- **The sensitive-info scan tool no longer echoes matched text** into model
+  context: it reports pattern type, cell index and 1-based line number only,
+  so a credential found in a notebook is never itself sent to the model
+  provider.
+- **429 `insufficient_quota` fails fast** (translated to a non-retried error)
+  instead of burning the engine's ~15-minute rate-limit backoff; a
+  reasoning-only truncated reply surfaces as empty text with
+  `stop_reason: "max_tokens"` instead of crashing single-shot callers.
+- **Unmapped import names never leave the machine**: PyPI is consulted only to
+  validate curated mappings; the speculative `google → google-cloud-storage`
+  mapping is removed (shared namespace — no single package can be inferred).
 - PRIVACY.md updated: network destinations now name the model provider
-  (store=false posture) and the PyPI index existence checks.
+  (store=false posture) and the curated-only PyPI validation; the
+  what-reaches-the-provider paragraph names notebook source/paths, cell
+  output (which can include table schemas and data rows) and the scan tool's
+  location-only reporting.
 - All 0.2.x hardening preserved and re-integrated: the mandatory notebook
   sandbox gate (`notebook_policy`), runtime SQL guard, `safe_io` runtime
   assertions, context-compactor filename/path-traversal guards, token-file

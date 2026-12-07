@@ -206,6 +206,17 @@ def _translate_error(exc: Exception) -> Exception:
         return _anthropic.BadRequestError(
             message=msg + " (prompt is too long)", response=resp,
             body={"error": {"message": msg + " (prompt is too long)"}})
+    if status == 429 and "insufficient_quota" in msg:
+        # An exhausted quota/billing account is NOT a transient rate limit:
+        # the engine's 429 backoff would sleep ~15 minutes (5 retries at
+        # 30..480s) before failing anyway. Translate to a non-retried type
+        # and keep the retry matcher's "Error code: 429" marker out of the
+        # message so the engine fails fast with the real cause.
+        clean = msg.replace("Error code: 429", "HTTP 429")
+        full = "OpenAI insufficient_quota (quota exhausted; not retried): " + clean
+        resp = _httpx.Response(status_code=403, request=req)
+        return _anthropic.PermissionDeniedError(
+            message=full, response=resp, body={"error": {"message": full}})
     if status is not None and int(status) >= 500:
         resp = _httpx.Response(status_code=int(status), request=req)
         return _anthropic.InternalServerError(
@@ -338,9 +349,14 @@ class CompatResponse:
                             pending_reasoning = []
                             first_part = False
         if not blocks:
-            text = response_text(response)
-            if text:
-                blocks.append(ContentBlock(type="text", text=text))
+            # A reasoning-only reply (typically the token budget exhausted
+            # mid-reasoning, status "incomplete" → stop_reason "max_tokens")
+            # yields no visible output item. Surface an EMPTY text facade
+            # rather than no content at all: single-shot engine callers read
+            # content[0].text and must get the honest empty string, not an
+            # IndexError. The truncated turn is not replayable (nothing
+            # follows its reasoning), so no raw items are carried.
+            blocks.append(ContentBlock(type="text", text=response_text(response) or ""))
         return blocks
 
 

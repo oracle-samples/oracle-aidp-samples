@@ -2659,7 +2659,7 @@ KNOWN AIDP ERROR PATTERNS — fix these directly, don't investigate:
   Classify a missing parameter as DATA_UNAVAIL only when the retained computation requires
   it. Do NOT fabricate a parameter value or emit DATA_UNAVAIL solely for unused setup
   belonging to the disabled operation.
-- ConnectTimeout / ConnectionError on internal-gateway.example.com or ds-internal-gateway:
+- ConnectTimeout / ConnectionError on internal-gateway.example.com or ds-internal.example.com:
   Comment out original code (keep as reference), then:
   If side-effect only: add print("AIDP: Skipped — internal AWS endpoint not reachable")
   If it fetches data: use run_on_cluster + explore_path to find that data in OCI first
@@ -3181,7 +3181,7 @@ OCI_PATH_TOOLS = [
     },
     {
         "name": "scan_sensitive_info",
-        "description": "Scan a notebook file for hardcoded sensitive info: Databricks API tokens (dapi...), Slack tokens/webhooks, internal the pilot deployment endpoints (internal-gateway.example.com, ds-internal-gateway), and Databricks REST API calls. Returns list of matches with cell index, pattern type, and matched line. Use this when migrating cells that may have hardcoded credentials or internal AWS endpoint calls.",
+        "description": "Scan a notebook file for hardcoded sensitive info: Databricks API tokens (dapi...), Slack tokens/webhooks, internal deployment endpoints (internal-gateway.example.com, ds-internal.example.com), and Databricks REST API calls. Returns a list of matches with cell index, pattern type, and 1-based line number within the cell — the matched text itself is never returned, so credentials found in the notebook do not enter model context. Use this when migrating cells that may have hardcoded credentials or internal AWS endpoint calls.",
         "strict": True,
         "input_schema": {
             "type": "object",
@@ -3244,7 +3244,7 @@ async def _handle_scan_sensitive_info(notebook_path: str, session, log_fn=None) 
         ("databricks_token", r'dapi[a-zA-Z0-9]{32,}'),
         ("slack_token", r'xox[bprs]-[0-9A-Za-z\-]+'),
         ("slack_webhook", r'hooks\.slack\.com/services/[A-Za-z0-9/]+'),
-        ("examplecorp_internal", r'internal-gateway\.example\.com|ds-internal-gateway'),
+        ("examplecorp_internal", r'internal-gateway\.example\.com|ds-internal\.example\.com'),
         ("databricks_api", r'azuredatabricks\.net|api/2\.0/jobs'),
         # MLflow tracking URI with embedded credentials (user:password@host)
         # e.g. mlflow.set_tracking_uri("https://admin:secret@<mlflow-host>")
@@ -3282,8 +3282,12 @@ print(json.dumps(sources))
     for cell_idx, source in sources:
         for pattern_name, pattern in SENSITIVE_PATTERNS:
             for m in _re.finditer(pattern, source):
-                line = source[max(0, m.start()-30):m.end()+30].replace('\n', ' ')
-                matches.append({"cell_idx": cell_idx, "pattern": pattern_name, "match": line})
+                # Report WHERE the match is, never WHAT matched: echoing the
+                # matched text (or its surrounding line) would send the
+                # credential itself to the model provider.
+                line_no = source.count("\n", 0, m.start()) + 1
+                matches.append({"cell_idx": cell_idx, "pattern": pattern_name,
+                                "line_no": line_no})
 
     if not matches:
         return "No sensitive info found."

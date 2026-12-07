@@ -33,6 +33,12 @@ PIP_VALUE_FLAGS = frozenset({
 })
 _SHORT_VALUE_FLAGS = frozenset({"-r", "-e", "-c", "-f", "-i", "-t", "-b", "-d", "-C"})
 _INDIRECT_FLAGS = frozenset({"-r", "--requirement", "-e", "--editable", "-c", "--constraint"})
+# Flags that redirect WHERE pip resolves the listed names. A bare name from
+# such a command must never be projected for installation from the default
+# index: the customer's `--index-url https://pkgs.corp/simple acme-utils`
+# would otherwise install whatever `acme-utils` is on public PyPI
+# (dependency confusion).
+_INDEX_FLAGS = frozenset({"-i", "--index-url", "--extra-index-url", "-f", "--find-links"})
 _NONNAME_PREFIXES = ("git+", "hg+", "svn+", "bzr+", "http://", "https://", "file://")
 _NONNAME_SUFFIXES = (".txt", ".whl", ".tar.gz", ".zip")
 _DIRECT_REFERENCE_RE = re.compile(
@@ -191,6 +197,7 @@ def parse_pip_tokens(tokens: list[str], *, legacy_dynamic_versions: bool = False
     """
     result = ParsedPipArguments()
     tokens = _normalise_tokens(tokens)
+    hash_blocked = False
     i = 0
     while i < len(tokens):
         token = tokens[i]
@@ -199,6 +206,7 @@ def parse_pip_tokens(tokens: list[str], *, legacy_dynamic_versions: bool = False
         if token.startswith("-"):
             if token == "--hash":
                 result.installation_blocked = True
+                hash_blocked = True
                 result.unresolved.append(
                     "--hash — per-requirement hash option is unsupported in an install command; "
                     "use a hashed requirements file; unhashed installation not attempted")
@@ -206,6 +214,7 @@ def parse_pip_tokens(tokens: list[str], *, legacy_dynamic_versions: bool = False
                 # A no-value flag: do not consume the next package. Retain
                 # metadata, but never silently strip an integrity requirement.
                 result.installation_blocked = True
+                hash_blocked = True
                 result.unresolved.append(
                     "--require-hashes — hash verification cannot be preserved by this command "
                     "conversion; unhashed installation not attempted")
@@ -214,6 +223,12 @@ def parse_pip_tokens(tokens: list[str], *, legacy_dynamic_versions: bool = False
                     or (token in ("--hash", "--group")
                         and (not tokens[i + 1] or tokens[i + 1].startswith('-')))):
                 if token in _INDIRECT_FLAGS or token == "--group":
+                    result.inference_barrier = True
+                if token in _INDEX_FLAGS:
+                    # A truncated index option still declared a custom source;
+                    # fail closed rather than install the names from the
+                    # default index.
+                    result.installation_blocked = True
                     result.inference_barrier = True
                 result.unresolved.append(f"{token} — missing option value")
                 i += 1  # Leave the boundary to terminate the command.
@@ -238,6 +253,18 @@ def parse_pip_tokens(tokens: list[str], *, legacy_dynamic_versions: bool = False
                 result.inference_barrier = True
                 value = tokens[i + 1] if i + 1 < len(tokens) else "?"
                 result.unresolved.append(f"{token} {value} — dependencies are declared elsewhere")
+                i += 2
+            elif token in _INDEX_FLAGS:
+                # Dependency-confusion guard: never project this command's
+                # names for installation from the default index (see
+                # _INDEX_FLAGS). Reported, not silently dropped.
+                result.installation_blocked = True
+                result.inference_barrier = True
+                value = tokens[i + 1] if i + 1 < len(tokens) else "?"
+                result.unresolved.append(
+                    f"{token} {value} — custom package index/source; the listed "
+                    "packages are not resolvable against the default index and "
+                    "are not installed automatically")
                 i += 2
             elif token in PIP_VALUE_FLAGS:
                 i += 2
@@ -271,7 +298,7 @@ def parse_pip_tokens(tokens: list[str], *, legacy_dynamic_versions: bool = False
     # import audit could infer an unhashed package with the same import name,
     # defeating the integrity requirement even though this install was
     # correctly suppressed.
-    if result.installation_blocked and any(
+    if hash_blocked and any(
         dependency.name is None for dependency in result.dependencies
     ):
         result.inference_barrier = True

@@ -35,9 +35,11 @@ def test_unresolved_provider_forms_raise_structured_inference_barrier(tokens):
 
 
 @pytest.mark.parametrize("args", [
-    "-i https://packages.example.invalid/simple requests",
-    "-f /tmp/wheels requests",
+    # -i/-f now raise the barrier (dependency-confusion guard; see
+    # test_custom_index_blocks_default_index_installation).
     "--use-feature fast-deps requests",
+    "--cache-dir /tmp/pipcache requests",
+    "--timeout 30 requests",
 ])
 def test_non_provider_option_forms_do_not_raise_inference_barrier(args):
     parsed = parse_pip_arguments(args)
@@ -95,6 +97,66 @@ def test_separator_cannot_be_an_option_value(flag, separator):
     assert any("missing option value" in item for item in unresolved)
     with pytest.warns(UserWarning, match="missing option value"):
         assert exporter._parse_pip_install_line(args) == []
+
+
+@pytest.mark.parametrize("args", [
+    # spaced, =-attached and short-attached forms of every index/source flag
+    "--index-url https://pkgs.corp/simple acme-utils",
+    "--index-url=https://pkgs.corp/simple acme-utils",
+    "-i https://pkgs.corp/simple acme-utils",
+    "-ihttps://pkgs.corp/simple acme-utils",
+    "--extra-index-url https://pkgs.corp/simple acme-utils",
+    "--extra-index-url=https://pkgs.corp/simple acme-utils",
+    "--find-links /dbfs/wheels acme-utils",
+    "--find-links=/dbfs/wheels acme-utils",
+    "-f /dbfs/wheels acme-utils",
+    "acme-utils --index-url https://pkgs.corp/simple",  # name first
+    "acme-utils --index-url",                            # truncated option
+])
+def test_custom_index_blocks_default_index_installation(args):
+    """Dependency-confusion guard: a command that names a custom index or
+    find-links source must project NO package names — installing its bare
+    names from the default index would fetch whatever same-named distribution
+    public PyPI carries. The gap is reported, never silently dropped."""
+    from scripts.pip_commands import parse_pip_arguments
+
+    parsed = parse_pip_arguments(args)
+    assert parsed.names == []
+    assert parsed.requirements == []
+    assert parsed.managed_names == []
+    assert parsed.installation_blocked
+    assert parsed.inference_barrier
+    assert any("--index-url" in item or "--extra-index-url" in item
+               or "--find-links" in item or item.startswith(("-i ", "-f "))
+               or item.startswith(("-i —", "-f —"))
+               for item in parsed.unresolved)
+    # The migrator's name-only projection reports the finding too.
+    names, unresolved = migrator._parse_pip_args(args)
+    assert names == []
+    assert unresolved
+
+
+def test_benign_value_flags_still_project_names():
+    """The guard is scoped to index/source flags — an unrelated value flag
+    must not suppress installation (regression pin for the guard's scope)."""
+    from scripts.pip_commands import parse_pip_arguments
+
+    parsed = parse_pip_arguments("--cache-dir /tmp --timeout 30 requests==2.31")
+    assert parsed.names == ["requests"]
+    assert not parsed.installation_blocked
+    assert not parsed.inference_barrier
+
+
+def test_hash_marker_not_emitted_for_index_blocks():
+    """The hash-specific 'no parseable distribution identity' marker is about
+    --hash integrity, not index redirection: an index-blocked command with a
+    direct reference must not claim it was hash-protected."""
+    from scripts.pip_commands import parse_pip_arguments
+
+    parsed = parse_pip_arguments(
+        "--index-url https://pkgs.corp/simple pkg @ https://pkgs.corp/pkg.tar.gz")
+    assert parsed.installation_blocked
+    assert not any("hash-protected" in item for item in parsed.unresolved)
 
 
 @pytest.mark.parametrize("args", [
@@ -194,6 +256,9 @@ def test_shell_separators_do_not_corrupt_quoted_requirements(args, specs):
 @pytest.mark.parametrize("flag", sorted(PIP_VALUE_FLAGS - {
     "-r", "--requirement", "-e", "--editable", "-c", "--constraint",
     "--hash", "--group",
+    # index/source flags block installation entirely (dependency-confusion
+    # guard; see test_custom_index_blocks_default_index_installation).
+    "-i", "--index-url", "--extra-index-url", "-f", "--find-links",
 }))
 def test_every_known_value_option_has_the_same_consumer_behavior(flag):
     args = f"{flag} option_value sample_pkg[extra]==1.2"

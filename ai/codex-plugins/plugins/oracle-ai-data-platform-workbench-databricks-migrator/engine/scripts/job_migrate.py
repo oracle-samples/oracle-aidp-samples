@@ -3615,7 +3615,7 @@ DATA SOURCE REPLACEMENTS (must produce equivalent data):
 
 SIDE-EFFECT-ONLY CALLS (safe to comment out — these produce NO data):
 IMPORTANT: Always keep original code as comments for reference, then add a print() after.
-- internal-gateway.example.com / ds-internal-gateway HTTP calls (notifications/pings only):
+- internal-gateway.example.com / ds-internal.example.com HTTP calls (notifications/pings only):
   Comment out original code, add: print("AIDP: Skipped call to internal AWS endpoint: <url>")
   If the call FETCHES DATA: use run_on_cluster + explore_path to find that data in OCI first.
 - %pip install cells: Comment out original with "# AIDP: installed via cluster libraries API" comment.

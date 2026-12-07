@@ -586,12 +586,12 @@ def test_nb_captures_workspace_open_from_aidp_widget_parameter():
         'with open(f"{exrisk_scaling_root}/scaling_files/Feature_List.csv") as f:\n    payload = f.read()',
     ])
     expected = (
-        "/Workspace/Users/example/EXRISK/DL V2/artifacts/"
+        "/Workspace/Users/example/EXRISK/MODEL V2/artifacts/"
         "scaling_files/Feature_List.csv"
     )
     out = extract_from_notebook(nb, {
         "model_scaling_files_path":
-            "/Workspace/Users/example/EXRISK/DL V2/artifacts",
+            "/Workspace/Users/example/EXRISK/MODEL V2/artifacts",
     })
     assert expected in out["paths"]
     ref = next(r for r in out["read_references"] if r["object_name"] == expected)
