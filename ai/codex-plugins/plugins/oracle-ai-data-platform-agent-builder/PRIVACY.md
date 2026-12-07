@@ -28,6 +28,11 @@ the native agent's business-process checkpointer. The gateway also creates a
 private per-run access token; it is not an OCI credential. The browser receives
 an HttpOnly, SameSite cookie, and CLI access uses the private local token.
 
+**New app session** replaces this host's active conversation and clears its local
+cached command requests/responses for this app revision. It preserves prepared
+artifacts and old native checkpoint history; it does not cancel running native
+work or remove downloaded reports. Other tabs sharing this host must reload.
+
 The OCI CLI reads the user's existing OCI configuration. The plugin does not
 copy OCI keys, security tokens or passwords into generated agent code or the
 browser. Do not distribute completed target configurations, private state,

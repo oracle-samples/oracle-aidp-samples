@@ -74,6 +74,77 @@ class Services:
         self.assertFalse(graph['complete'])
         self.assertNotIn('END', [node['id'] for node in graph['nodes']])
 
+    def test_literal_registration_loops_and_list_route_destinations(self):
+        source = '''
+def guard(function):
+    async def execute(state):
+        return await function(state)
+    return execute
+async def prepare(state):
+    return state
+async def evaluate(state):
+    return state
+def waiting(state):
+    return state
+def route(state):
+    return state["destination"]
+def build():
+    for name, handler in [('prepare', prepare), ('evaluate', evaluate)]:
+        graph.add_node(name, guard(handler))
+    graph.add_node('waiting', waiting)
+    graph.add_edge(START, 'waiting')
+    graph.add_conditional_edges('waiting', route, ['prepare', 'evaluate'])
+    for name in ('prepare', 'evaluate'):
+        graph.add_conditional_edges(name, route, path_map=('waiting', 'receipt'))
+    graph.add_node('receipt', waiting)
+    for name in ['receipt']:
+        graph.add_edge(name, 'waiting')
+'''
+        graph = describe_graph(source, {})
+        self.assertTrue(graph['complete'])
+        nodes = {node['id']: node for node in graph['nodes']}
+        self.assertEqual(set(nodes) - {key for key in nodes if key.startswith('decision:')},
+                         {'START', 'prepare', 'evaluate', 'waiting', 'receipt'})
+        self.assertEqual(nodes['prepare']['kind'], 'python')
+        self.assertEqual(nodes['evaluate']['kind'], 'python')
+        destinations = {'waiting': {'prepare', 'evaluate'}, 'prepare': {'waiting', 'receipt'},
+                        'evaluate': {'waiting', 'receipt'}}
+        for entry, targets in destinations.items():
+            decision, = [edge['to'] for edge in graph['edges']
+                         if edge['from'] == entry and nodes[edge['to']]['kind'] == 'decision']
+            self.assertEqual({edge['to'] for edge in graph['edges'] if edge['from'] == decision}, targets)
+        self.assertIn({'from': 'receipt', 'to': 'waiting', 'label': ''}, graph['edges'])
+
+    def test_wrapped_callbacks_keep_their_kind_in_direct_and_literal_loop_registrations(self):
+        source = '''
+def guard(function):
+    async def execute(state):
+        return await function(state)
+    return execute
+async def guide_case(state):
+    return create_agent(model=model, tools=[]).invoke(state)
+def display(state):
+    return state
+def unresolved_wrapper(function):
+    return choose_handler(function)
+graph.add_node('direct', guard(guide_case))
+for name, handler in [('reason', guide_case), ('display', display)]:
+    graph.add_node(name, guard(handler))
+graph.add_node('unknown_callback', guard(external_handler))
+graph.add_node('unknown_wrapper', unresolved_wrapper(guide_case))
+'''
+        kinds = {node['id']: node['kind'] for node in describe_graph(source, {})['nodes']}
+        self.assertEqual(kinds['direct'], 'reasoning')
+        self.assertEqual(kinds['reason'], 'reasoning')
+        self.assertEqual(kinds['display'], 'python')
+        self.assertEqual(kinds['unknown_callback'], 'unknown')
+        self.assertEqual(kinds['unknown_wrapper'], 'unknown')
+
+    def test_dynamic_registration_loop_stays_incomplete(self):
+        graph = describe_graph('for name, handler in registry.items():\n    graph.add_node(name, handler)', {})
+        self.assertFalse(graph['complete'])
+        self.assertEqual([node['id'] for node in graph['nodes']], ['START'])
+
     def test_module_helper_follows_its_local_model_factory_without_execution(self):
         source = '''
 def model(value):

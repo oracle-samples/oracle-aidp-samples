@@ -115,7 +115,8 @@ def make_server(config, port=0, application=None):
             elif not self.authorized():
                 self.reply(403, {'error': 'Open the local gateway page first'})
             elif path.path == '/api/config':
-                public = {'agentKey': app.app_id, 'catalogId': config.definition['catalogId'], 'title': title}
+                public = {'agentKey': app.app_id, 'catalogId': config.definition['catalogId'],
+                    'title': title, 'contextId': app.session_context()}
                 if 'displayTimeZone' in config.values:
                     public['displayTimeZone'] = config.values['displayTimeZone']
                 self.reply(200, public)
@@ -126,8 +127,9 @@ def make_server(config, port=0, application=None):
 
         def do_POST(self):
             path = urlsplit(self.path)
-            expected = '/api/apps/' + quote(app.app_id, safe='') + '/a2app'
-            if path.path != expected or path.query or not self.authorized(mutation=True):
+            base = '/api/apps/' + quote(app.app_id, safe='')
+            if (path.path not in {base + '/a2app', base + '/session'} or path.query or path.fragment
+                    or not self.authorized(mutation=True)):
                 self.reply(403, {'error': 'Unauthorized local agent request'})
                 return
             try:
@@ -138,7 +140,14 @@ def make_server(config, port=0, application=None):
                 raw = self.rfile.read(length)
                 if len(raw) != length:
                     raise ValueError('Incomplete request')
-                value = app.invoke(json.loads(raw))
+                body = json.loads(raw)
+                context_id = self.headers.get('X-A2App-Context')
+                if path.path == base + '/session':
+                    if body != {}:
+                        raise ValueError('New app session requires an empty JSON object')
+                    value = {'contextId': app.new_session(context_id)}
+                else:
+                    value = app.invoke(body, context_id=context_id) if context_id is not None else app.invoke(body)
                 self.reply(200, value)
             except (ValueError, TypeError, KeyError) as error:
                 self.reply(400, {'error': str(error)[:500]})

@@ -45,6 +45,23 @@ class A2AppApplication:
             (self.app_id, self.config.revision, encoded(context)))
         self.db.commit()
 
+    def session_context(self):
+        with self.lock:
+            context = self._context()
+            self._save_context(context)
+            return context['contextId']
+
+    def new_session(self, context_id=None):
+        """Forget local continuation receipts; retain old native runs and prepared data."""
+        with self.lock, self.db:
+            if context_id is not None and self._context()['contextId'] != context_id:
+                raise ValueError('This local app session has changed. Reload the page to reconnect.')
+            context = {'contextId': str(uuid.uuid4())}
+            self.db.execute('DELETE FROM app_commands WHERE app=? AND revision=?',
+                (self.app_id, self.config.revision))
+            self._save_context(context)
+            return context['contextId']
+
     def _wait_for_read_task(self, task, context):
         task_id = task.get('id')
         deadline = time.monotonic() + 180
@@ -106,7 +123,7 @@ class A2AppApplication:
                 'A2A reported task failure after returning this matching result; inspect native diagnostics.')
         return value
 
-    def invoke(self, raw):
+    def invoke(self, raw, *, context_id=None):
         started = time.monotonic()
         request = {}
         revision = self.config.revision
@@ -117,6 +134,8 @@ class A2AppApplication:
             return error_response(request, revision, error)
         with self.lock:
             context = self._context()
+            if context_id is not None and context['contextId'] != context_id:
+                raise ValueError('This local app session has changed. Reload the page to reconnect.')
             semantic = {k: v for k, v in request.items() if k not in {'requestId', 'presentation', 'channel'}}
             key = request.get('idempotencyKey')
             previous = None

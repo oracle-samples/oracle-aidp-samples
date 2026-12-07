@@ -180,7 +180,7 @@ export async function a2appClient(appId, target, chart, initialCatalog = 'https:
             lastUserAction = request;
         let response, value;
         try {
-            response = await fetch(base, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(request), signal: options.signal });
+            response = await fetch(base, { method: 'POST', headers: { 'content-type': 'application/json', ...(options.contextId ? {'X-A2App-Context': options.contextId} : {}) }, body: JSON.stringify(request), signal: options.signal });
             value = await response.json();
         } catch (error) {
             if (current()) recordReadiness(request, {status: 'error'});

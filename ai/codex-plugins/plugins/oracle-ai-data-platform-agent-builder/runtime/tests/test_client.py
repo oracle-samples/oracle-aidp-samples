@@ -1,6 +1,7 @@
 """Offline boundary and HTTP tests; no OCI credentials or cloud calls."""
 from copy import deepcopy
 from contextlib import redirect_stdout
+from concurrent.futures import ThreadPoolExecutor
 from http.cookiejar import CookieJar
 import io
 import json
@@ -66,6 +67,8 @@ class ClientTests(unittest.TestCase):
         config = self.config(displayTimeZone='America/Chicago')
         class App:
             app_id = 'test-agent'
+            def session_context(self):
+                return 'context-one'
             def invoke(self, _body):
                 raise AssertionError('A display preference must not invoke the native agent')
         server = make_server(config, application=App())
@@ -78,7 +81,7 @@ class ClientTests(unittest.TestCase):
         with browser.open(server.client_url + '/api/config') as result:
             value = json.load(result)
         self.assertEqual(value['displayTimeZone'], 'America/Chicago')
-        self.assertEqual(set(value), {'agentKey', 'catalogId', 'title', 'displayTimeZone'})
+        self.assertEqual(set(value), {'agentKey', 'catalogId', 'title', 'contextId', 'displayTimeZone'})
 
     def test_configuration_is_explicit_and_endpoint_is_constrained(self):
         self.assertEqual(self.config().values['authType'], 'security_token')
@@ -469,10 +472,126 @@ class ClientTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'DataPart'):
             app.invoke(self.request())
 
+    def session_app(self, before_reply=None):
+        config, calls = self.config(), []
+        def send(_method, _url, packet, **_kwargs):
+            calls.append(deepcopy(packet))
+            if before_reply:
+                before_reply()
+            message = packet['params']['message']
+            value = response(message['parts'][0]['data'], config.revision,
+                result={'context': message['contextId']})
+            return 200, {'result': {'kind': 'task', 'id': 'task-1', 'contextId': message['contextId'],
+                'status': {'state': 'completed'}, 'artifacts': [{'parts': [
+                    {'kind': 'data', 'data': value, 'metadata': {'mimeType': APP_MIME}}]}]}}
+        app = A2AppApplication(config, call=send)
+        self.addCleanup(app.close)
+        return config, app, calls
+
+    def test_new_session_keeps_prepared_data_and_native_history_but_forgets_local_receipts(self):
+        config, app, calls = self.session_app()
+        prepared = self.root / 'prepared-evidence.json'
+        prepared.write_bytes(b'{"sourceEvidence":"unchanged"}')
+        old_context = app.session_context()
+        request = self.request('tasks', 'display', idempotencyKey='reused-key')
+        old = app.invoke(request, context_id=old_context)
+        self.assertEqual(len(calls), 1)
+        app._save_context({'contextId': old_context, 'taskId': 'old-task',
+            'taskState': 'working', 'interruptId': 'a' * 32, 'pendingRequest': request})
+        app.db.execute('INSERT INTO app_commands VALUES (?,?,?,?,?)',
+            (app.app_id, 'other-revision', 'other-key', '{}', '{}'))
+        app.db.commit()
+        fresh = app.new_session(old_context)
+        self.assertNotEqual(fresh, old_context)
+        self.assertEqual(app._context(), {'contextId': fresh})
+        self.assertEqual(len(calls), 1, 'session switching must not contact or delete native history')
+        self.assertEqual(prepared.read_bytes(), b'{"sourceEvidence":"unchanged"}')
+        self.assertEqual(app.db.execute('SELECT revision FROM app_commands').fetchall(), [('other-revision',)])
+        with self.assertRaisesRegex(ValueError, 'session has changed'):
+            app.invoke(request, context_id=old_context)
+        with self.assertRaisesRegex(ValueError, 'session has changed'):
+            app.new_session(old_context)
+        self.assertEqual(len(calls), 1, 'stale clients must fail before sending a native request')
+        new = app.invoke(request, context_id=fresh)
+        self.assertEqual(len(calls), 2)
+        self.assertNotEqual(old['result'], new['result'])
+        self.assertNotIn('replayed', new)
+        self.assertEqual(calls[-1]['params']['message']['contextId'], fresh)
+        self.assertNotIn('taskId', calls[-1]['params'])
+        app.close()
+        reopened = A2AppApplication(config, call=lambda *a, **kw: self.fail('unexpected cloud call'))
+        self.addCleanup(reopened.close)
+        self.assertEqual(reopened.session_context(), fresh)
+        self.assertTrue(reopened.invoke(request, context_id=fresh)['replayed'])
+
+    def test_new_session_waits_for_local_request_and_its_late_result_cannot_restore_old_context(self):
+        entered, release = threading.Event(), threading.Event()
+        def before_reply():
+            entered.set()
+            if not release.wait(3):
+                raise AssertionError('test request did not finish')
+        _config, app, _calls = self.session_app(before_reply)
+        old_context = app.session_context()
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            pending = workers.submit(app.invoke, self.request(), context_id=old_context)
+            try:
+                self.assertTrue(entered.wait(2))
+                rotation = workers.submit(app.new_session, old_context)
+                with self.assertRaises(TimeoutError):
+                    rotation.result(timeout=0.03)
+            finally:
+                release.set()
+            pending.result(timeout=2)
+            fresh = rotation.result(timeout=2)
+        self.assertEqual(app._context(), {'contextId': fresh})
+        self.assertNotEqual(fresh, old_context)
+
+    def test_new_session_http_requires_authorized_same_origin_bounded_json_and_rejects_stale_tabs(self):
+        _config, app, calls = self.session_app()
+        server = make_server(app.config, application=app)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        browser = build_opener(ProxyHandler({}), HTTPCookieProcessor(CookieJar()))
+        direct = build_opener(ProxyHandler({}))
+        with browser.open(server.client_url) as result:
+            self.assertIn(b'New app session', result.read())
+        with browser.open(server.client_url + '/api/config') as result:
+            context = json.load(result)['contextId']
+        headers = {'Content-Type': 'application/json', 'Origin': server.client_url,
+            'X-A2App-Context': context}
+        endpoint = server.client_url + '/api/apps/test-agent/session'
+        rejected = [(direct, '{}', headers, 403),
+            (browser, '{}', headers | {'Origin': 'https://evil.example'}, 403),
+            (browser, '{}', {k: v for k, v in headers.items() if k != 'Origin'}, 403),
+            (browser, '{"deletePrepared":true}', headers, 400),
+            (browser, '[]', headers, 400),
+            (browser, 'x' * 65537, headers, 400)]
+        for opener, body, supplied, status in rejected:
+            with self.subTest(status=status, body=body[:30]), self.assertRaises(HTTPError) as failure:
+                opener.open(Request(endpoint, data=body.encode(), headers=supplied))
+            self.assertEqual(failure.exception.code, status)
+            failure.exception.close()
+        self.assertEqual(app.session_context(), context)
+        with browser.open(Request(endpoint, data=b'{}', headers=headers)) as result:
+            fresh = json.load(result)['contextId']
+        self.assertNotEqual(fresh, context)
+        with browser.open(server.client_url + '/api/config') as result:
+            self.assertEqual(json.load(result)['contextId'], fresh)
+        with self.assertRaises(HTTPError) as failure:
+            browser.open(Request(server.client_url + '/api/apps/test-agent/a2app',
+                data=json.dumps(self.request()).encode(), headers=headers))
+        self.assertEqual(failure.exception.code, 400)
+        self.assertIn('session has changed', json.load(failure.exception)['error'])
+        failure.exception.close()
+        self.assertEqual(calls, [])
+
     def test_same_binding_servers_keep_independent_cookies_in_one_browser(self):
         config = self.config()
         class App:
             app_id = 'test-agent'
+            def session_context(self):
+                return 'context-one'
             def invoke(self, body):
                 return response(body, config.revision, result={'ok': True})
         servers = [make_server(config, application=App()), make_server(config, application=App())]
@@ -511,6 +630,8 @@ class ClientTests(unittest.TestCase):
         config = self.config()
         class App:
             app_id = 'test-agent'
+            def session_context(self):
+                return 'context-one'
             def invoke(self, body):
                 return response(body, config.revision, result={'ok': True})
         server = make_server(config, application=App())
@@ -538,7 +659,7 @@ class ClientTests(unittest.TestCase):
         failure.exception.close()
         with opener.open(Request(server.client_url + '/api/config', headers={'Cookie': headers['Cookie']})) as result:
             public = json.load(result)
-        self.assertEqual(set(public), {'agentKey', 'catalogId', 'title'})
+        self.assertEqual(set(public), {'agentKey', 'catalogId', 'title', 'contextId'})
 
 
 if __name__ == '__main__':

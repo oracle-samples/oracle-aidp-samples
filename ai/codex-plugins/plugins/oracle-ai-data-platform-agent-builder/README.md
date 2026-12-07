@@ -169,6 +169,14 @@ python PLUGIN/runtime/client.py --config CLIENT.json invoke COMPONENT ACTION --a
 python PLUGIN/runtime/client.py --config CLIENT.json chat 'Explain the saved recommendations.'
 ```
 
+The shared Preview includes **New app session** for every app. It starts a fresh
+native conversation and clears local continuation and retry receipts while keeping
+prepared data, code and contracts. Previous native sessions/history remain stored;
+running native work is not canceled. All tabs and CLI calls using this local host
+share its active session. Run one host per saved client configuration. Other open
+tabs must reload after switching sessions.
+The choice survives a host restart, and the Preview URL stays the same.
+
 The gateway signs calls, carries Parts/task/continuation metadata and stores
 private transport receipts. Native checkpoints own business state and process
 progress. The shared renderer supports its bundled catalog, not arbitrary custom
@@ -192,7 +200,7 @@ reporting a release ready.
 ```sh
 python -m unittest discover -s PLUGIN/tests -v
 python -m unittest discover -s PLUGIN/runtime/tests -v
-node --test PLUGIN/runtime/tests/test_ui.mjs
+node --test PLUGIN/runtime/tests/test_*.mjs
 ```
 
 These tests use explicit synthetic data/fake transports. They require no Oracle

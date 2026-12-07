@@ -1,5 +1,6 @@
 """Describe saved LangGraph declarations without executing generated Python."""
 import ast
+from itertools import islice
 import json
 from pathlib import Path
 
@@ -48,6 +49,38 @@ def saved_graph(root):
         return {'graph': graph, 'source': entry}
     except (OSError, ValueError, TypeError, KeyError, SyntaxError, UnicodeError):
         return {'graph': None, 'message': 'Saved graph could not be inspected safely; inspect the source in AIDP.'}
+
+
+def literal_iterations(loop):
+    """Resolve simple literal registrations such as for name, handler in [...]."""
+    variables = loop.target.elts if isinstance(loop.target, (ast.Tuple, ast.List)) else [loop.target]
+    if (not all(isinstance(variable, ast.Name) for variable in variables)
+            or not isinstance(loop.iter, (ast.Tuple, ast.List)) or len(loop.iter.elts) > 100):
+        return None
+    rows = []
+    for item in loop.iter.elts:
+        values = item.elts if isinstance(loop.target, (ast.Tuple, ast.List)) and isinstance(item, (ast.Tuple, ast.List)) else [item]
+        if len(values) != len(variables) or not all(isinstance(value, (ast.Constant, ast.Name)) for value in values):
+            return None
+        rows.append(dict(zip((variable.id for variable in variables), values)))
+    return rows
+
+
+def graph_declarations(tree):
+    attributes = {'add_node', 'add_edge', 'add_conditional_edges'}
+    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+             and isinstance(node.func, ast.Attribute) and node.func.attr in attributes]
+    declarations = set(calls)
+    bindings_by_call = {}
+    for loop in (node for node in ast.walk(tree) if isinstance(node, ast.For)):
+        body_calls = [statement.value for statement in loop.body
+                      if isinstance(statement, ast.Expr) and statement.value in declarations]
+        rows = literal_iterations(loop) if len(body_calls) == len(loop.body) else None
+        bindings_by_call.update(dict.fromkeys(body_calls, rows))
+    for call in calls:
+        rows = bindings_by_call.get(call, [{}])
+        for bindings in rows if rows is not None else [None]:
+            yield call, bindings
 
 
 def describe_graph(source, package, helpers=None):
@@ -107,7 +140,13 @@ def describe_graph(source, package, helpers=None):
                 return True
         return False
 
-    def kind(handler):
+    def kind(handler, bindings=None, seen=None):
+        bindings = {} if bindings is None else bindings
+        handler = bound(handler, bindings)
+        seen = set() if seen is None else seen
+        if id(handler) in seen:
+            return 'unknown'
+        seen = seen | {id(handler)}
         function = functions.get(handler.id) if isinstance(handler, ast.Name) else None
         if function:
             if uses_model(function):
@@ -119,52 +158,88 @@ def describe_graph(source, package, helpers=None):
                 return 'tool'
             if symbol(value.func) in {'create_agent', 'init_oci_llm'}:
                 return 'reasoning'
+            factory = functions.get(value.func.id) if isinstance(value.func, ast.Name) else None
+            if factory:
+                if uses_model(factory):
+                    return 'reasoning'
+                parameters = [argument.arg for argument in factory.args.posonlyargs + factory.args.args]
+                callbacks = dict(zip(parameters, value.args))
+                callbacks.update({argument.arg: argument.value for argument in value.keywords if argument.arg})
+                returned = {statement.value.id for statement in factory.body
+                            if isinstance(statement, ast.Return) and isinstance(statement.value, ast.Name)}
+                forwarded = {node.func.id for statement in factory.body
+                             if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef))
+                             and statement.name in returned for node in ast.walk(statement)
+                             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                             and node.func.id in callbacks}
+                kinds = [kind(callbacks[parameter], bindings, seen) for parameter in forwarded]
+                if 'reasoning' in kinds:
+                    return 'reasoning'
+                return kinds[0] if kinds and len(set(kinds)) == 1 else 'unknown'
         return 'unknown'
 
-    def name(value):
+    def bound(value, bindings):
+        return bindings.get(value.id, value) if isinstance(value, ast.Name) else value
+
+    def name(value, bindings):
+        value = bound(value, bindings)
         if isinstance(value, ast.Constant) and isinstance(value.value, str):
             return value.value
         if isinstance(value, ast.Name) and value.id in {'START', 'END'}:
             return value.id
         return None
 
-    def targets(value):
+    def targets(value, bindings):
         if isinstance(value, ast.IfExp):
-            return targets(value.body) + targets(value.orelse)
+            return targets(value.body, bindings) + targets(value.orelse, bindings)
         if isinstance(value, ast.Dict):
-            return [name(v) for v in value.values]
+            return [name(v, bindings) for v in value.values]
+        if isinstance(value, (ast.Tuple, ast.List)):
+            return [name(item, bindings) for item in value.elts]
         if isinstance(value, ast.Lambda):
-            return targets(value.body)
+            return targets(value.body, bindings)
         if isinstance(value, ast.Name) and value.id in functions:
             return [target for node in ast.walk(functions[value.id]) if isinstance(node, ast.Return)
-                    for target in targets(node.value)]
-        return [name(value)]
+                    for target in targets(node.value, {})]
+        return [name(value, bindings)]
 
-    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)]
-    for call in calls:
-        if call.func.attr != 'add_node' or len(call.args) < 2 or not name(call.args[0]):
+    calls = list(islice(graph_declarations(tree), 401))
+    if len(calls) > 400:
+        raise ValueError('Graph inspection limit')
+    for call, bindings in calls:
+        if call.func.attr != 'add_node':
             continue
-        handler = call.args[1].id if isinstance(call.args[1], ast.Name) else ''
+        identifier = name(call.args[0], bindings) if bindings is not None and len(call.args) >= 2 else None
+        if not identifier:
+            complete = False
+            continue
+        value = bound(call.args[1], bindings)
+        handler = value.id if isinstance(value, ast.Name) else ''
         function = functions.get(handler)
-        nodes.append({'id': name(call.args[0]), 'label': name(call.args[0]).replace('_', ' ').title(),
+        nodes.append({'id': identifier, 'label': identifier.replace('_', ' ').title(),
                       'function': handler, 'line': function.lineno if function else None,
-                      'kind': kind(call.args[1])})
-    for call in calls:
+                      'kind': kind(value, bindings)})
+    for call, bindings in calls:
         if call.func.attr not in {'add_edge', 'add_conditional_edges'} or len(call.args) < 2:
             continue
-        origin = name(call.args[0])
-        destinations = ([name(call.args[1])] if call.func.attr == 'add_edge'
-                        else targets(call.args[2] if len(call.args) > 2 else call.args[1]))
+        origin = name(call.args[0], bindings) if bindings is not None else None
         if not origin:
             complete = False
             continue
+        if call.func.attr == 'add_edge':
+            destinations = [name(call.args[1], bindings)]
         if call.func.attr == 'add_conditional_edges':
+            route = bound(call.args[1], bindings)
+            path_map = call.args[2] if len(call.args) > 2 else next(
+                (argument.value for argument in call.keywords if argument.arg == 'path_map'), route)
+            destinations = targets(path_map, bindings)
             decision = 'decision:' + origin + ':' + str(call.lineno)
             while decision in {node['id'] for node in nodes} | {'START', 'END'}:
                 decision += ':'
             # GRAPH-06: an Explain-only node represents the existing edge function.
-            nodes.append({'id': decision, 'label': 'Decision', 'kind': 'decision',
-                          'line': call.lineno, 'routing': ast.unparse(call.args[1]),
+            label = route.id.replace('_', ' ').title() if isinstance(route, ast.Name) else 'Decision'
+            nodes.append({'id': decision, 'label': label, 'kind': 'decision',
+                          'line': call.lineno, 'routing': ast.unparse(route),
                           'displayOnly': True})
             edges.append({'from': origin, 'to': decision, 'label': ''})
             origin = decision

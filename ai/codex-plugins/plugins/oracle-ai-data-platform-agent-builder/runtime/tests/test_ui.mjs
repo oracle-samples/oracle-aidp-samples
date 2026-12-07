@@ -46,7 +46,7 @@ function reply(status = 'accepted', version = 1) {
 async function client(t, initial = reply(), initialDisplay, options = {}) {
   const keys = ['document', 'HTMLInputElement', 'HTMLElement', 'fetch', 'setTimeout', 'clearTimeout', 'crypto', 'Date'];
   const descriptors = new Map(keys.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
-  const target = new Element('main'), requests = [], timers = new Map(), slow = deferred();
+  const target = new Element('main'), requests = [], requestHeaders = [], timers = new Map(), slow = deferred();
   let timerId = 0, now = options.now;
   const timerDelays = new Map(), NativeDate = globalThis.Date;
   const globals = {
@@ -59,6 +59,7 @@ async function client(t, initial = reply(), initialDisplay, options = {}) {
     setTimeout(callback, delay) {timers.set(++timerId, callback); timerDelays.set(timerId, delay); return timerId;},
     clearTimeout(id) {timers.delete(id); timerDelays.delete(id);},
     async fetch(_url, requestOptions) {
+      requestHeaders.push(requestOptions.headers);
       requests.push(JSON.parse(requestOptions.body));
       const value = options.respond ? await options.respond(requests.at(-1), requests.length) : requests.length === 1 ? initial : requests.length === 2 ? await (initialDisplay ?? slow.promise) : reply('ok', 3);
       return {ok: true, json: async () => value};
@@ -71,7 +72,7 @@ async function client(t, initial = reply(), initialDisplay, options = {}) {
   });
   const dispose = await a2appClient('sample', target, () => new Element('figure'), catalogId, options.lifecycle);
   t.after(() => dispose?.());
-  return {target, requests, slow, dispose,
+  return {target, requests, requestHeaders, slow, dispose,
     advanceTime(ms) {now += ms;},
     timerCount: () => timers.size,
     async tick(delay) {const entry = [...timers.entries()].find(([id]) => timerDelays.get(id) === delay);
@@ -875,4 +876,12 @@ test('a genuine read-only draft defers an accepted process view without unlockin
   assert.ok(page.target.textContent.includes('Item two'));
   assert.equal(page.button('Apply').disabled, false);
   assert.equal(control(page, 'question').value, 'An unsaved question');
+});
+
+// Context guards apply only to the loopback transport, never the native A2A payload.
+test('local preview attaches the session guard without changing the business request', async t => {
+  const page = await client(t, reply('ok'), undefined, {lifecycle: {contextId: 'context-one'}});
+  assert.equal(page.requestHeaders[0]['X-A2App-Context'], 'context-one');
+  assert.equal(page.requestHeaders[0]['content-type'], 'application/json');
+  assert.equal(Object.hasOwn(page.requests[0], 'contextId'), false);
 });

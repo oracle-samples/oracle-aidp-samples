@@ -12,7 +12,12 @@
     <header><a class="brand" href="/">AIDP AGENT BUILDER</a><span class="badge">LOCAL CLIENT</span></header>
     <h1 id="title">Agent application</h1>
     <p class="subtitle">Shared UI · A2A · native AIDP agent</p>
-    <nav aria-label="Application information"><a class="button secondary" href="/explain">Explain agent</a></nav>
+    <nav aria-label="Application information">
+      <a class="button secondary" href="/explain">Explain agent</a>
+      <button id="new-session" class="secondary" type="button" disabled
+        title="Start fresh and keep prepared data. Previous sessions remain stored and running work is not stopped.">New app session</button>
+    </nav>
+    <p id="session-status" class="status" role="status" aria-live="polite"></p>
     <div id="app" aria-live="polite"><p role="status">Connecting to the configured agent…</p></div>
   </main>
 </body>
