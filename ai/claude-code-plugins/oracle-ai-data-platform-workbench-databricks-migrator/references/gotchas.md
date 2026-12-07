@@ -220,8 +220,8 @@ or extend `_IMPORT_TO_PIP` in `engine/scripts/cluster_lifecycle.py` when the
 import→distribution mapping is unambiguous.
 
 The same applies to a `%pip install` that names a custom index or wheel source
-(`--index-url`/`--pypi-url`, `--extra-index-url`, `-f/--find-links`, `--no-index`): the listed packages
+(`-i/--index-url/--pypi-url`, `--extra-index-url`, `-f/--find-links`, `--no-index`, abbreviated or clustered forms): the listed packages
 are NOT resolvable against the default index, so the migrator reports the
 command as unresolved instead of installing same-named distributions from
-public PyPI (dependency confusion). Install those packages through the cluster
-libraries API from your own index.
+public PyPI (dependency confusion). Supply those packages yourself: download
+them from your index and install the files through the cluster libraries API.

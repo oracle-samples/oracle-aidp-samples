@@ -136,7 +136,9 @@ def test_batch_survives_a_rejected_import(monkeypatch, capsys):
 
 def test_single_install_refuses_unmapped(monkeypatch, capsys):
     """Caller-level pin on the REAL install_missing_package: an unmapped import
-    returns False (its boolean contract) and writes nothing."""
+    returns False (its boolean contract) and writes nothing — neither through
+    the kernel nor through the REST requirements path (the install mechanism
+    actually used; a kernel-only assertion could never fail)."""
     import asyncio
 
     monkeypatch.setattr(cl, "_pypi_cache", {})
@@ -144,6 +146,21 @@ def test_single_install_refuses_unmapped(monkeypatch, capsys):
     monkeypatch.setattr(cl, "_pypi_reachable", lambda: True)
 
     executed = []
+    rest_calls = []
+
+    class _Resp:
+        status_code = 200
+        text = "{}"
+        def json(self):
+            return {}
+        def raise_for_status(self):
+            return None
+
+    for verb in ("get", "patch", "post", "put"):
+        if hasattr(cl.http_requests, verb):
+            monkeypatch.setattr(
+                cl.http_requests, verb,
+                lambda *a, _v=verb, **k: (rest_calls.append((_v, a)), _Resp())[1])
 
     class _Session:
         cluster_id = "fake-cluster"
@@ -158,5 +175,7 @@ def test_single_install_refuses_unmapped(monkeypatch, capsys):
 
     ok = asyncio.run(_drive())
     assert ok is False
-    assert not any("pip install" in c for c in executed), "nothing may be installed"
+    assert not any("totally_unmapped_import" in str(c) for c in rest_calls), \
+        "the unmapped name reached the REST requirements path"
+    assert not any("pip install" in c for c in executed)
     assert "no curated pip mapping" in capsys.readouterr().out

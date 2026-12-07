@@ -34,6 +34,22 @@ PIP_VALUE_FLAGS = frozenset({
     "--hash", "--group",
 })
 _SHORT_VALUE_FLAGS = frozenset({"-r", "-e", "-c", "-f", "-i", "-t", "-b", "-d", "-C"})
+# pip install's no-value short options (for clustered-short expansion: in
+# `-Ui<url>` the -U is upgrade and -i takes the rest as its value).
+_SHORT_NOVALUE = frozenset("qvUIh")
+# Long options pip install accepts WITHOUT a value — needed (together with the
+# long members of PIP_VALUE_FLAGS) to resolve optparse-style unambiguous
+# abbreviations the way pip itself does (`--extra-index` == `--extra-index-url`).
+_NOVALUE_LONG_FLAGS = frozenset({
+    "--no-index", "--require-hashes", "--upgrade", "--user", "--pre",
+    "--quiet", "--verbose", "--no-deps", "--no-dependencies",
+    "--no-cache-dir", "--force-reinstall", "--ignore-installed",
+    "--no-build-isolation", "--check-build-dependencies", "--use-pep517",
+    "--no-use-pep517", "--no-clean", "--prefer-binary", "--require-virtualenv",
+    "--require-venv", "--no-input", "--isolated", "--break-system-packages",
+    "--no-warn-script-location", "--no-warn-conflicts", "--compile",
+    "--no-compile", "--ignore-requires-python", "--no-color",
+})
 _INDIRECT_FLAGS = frozenset({"-r", "--requirement", "-e", "--editable", "-c", "--constraint"})
 # Flags that redirect WHERE pip resolves the listed names. A bare name from
 # such a command must never be projected for installation from the default
@@ -108,12 +124,39 @@ def _normalise_tokens(tokens: list[str]) -> list[str]:
         if token.startswith("--") and "=" in token:
             key, _, value = token.partition("=")
             out.extend((key, value))
-        elif (len(token) > 2 and token.startswith("-")
-              and token[:2] in _SHORT_VALUE_FLAGS):
-            out.extend((token[:2], token[2:]))
+        elif (len(token) > 1 and token.startswith("-")
+              and not token.startswith("--")):
+            # Expand clustered short options (`-Ui<url>` → -U -i <url>): walk
+            # known no-value shorts until a value-taking short, whose value is
+            # the rest of the token. An unknown letter keeps the token as-is
+            # (the parse loop's unknown-option path handles it).
+            rest, expanded, known = token[1:], [], True
+            while rest:
+                flag = "-" + rest[0]
+                if flag in _SHORT_VALUE_FLAGS:
+                    expanded.append(flag)
+                    if len(rest) > 1:
+                        expanded.append(rest[1:])
+                    rest = ""
+                elif rest[0] in _SHORT_NOVALUE:
+                    expanded.append(flag)
+                    rest = rest[1:]
+                else:
+                    known = False
+                    break
+            out.extend(expanded if known and expanded else (token,))
         else:
             out.append(token)
     return out
+
+
+_KNOWN_LONG_FLAGS = (frozenset(f for f in PIP_VALUE_FLAGS if f.startswith("--"))
+                     | _NOVALUE_LONG_FLAGS | {"--hash", "--group"})
+
+
+def _redact_userinfo(value: str) -> str:
+    """Private index URLs often embed `user:token@`; never echo it in findings."""
+    return re.sub(r"://[^/@\s]+@", "://<redacted>@", value)
 
 
 def _artifact_distribution_name(spec: str) -> str | None:
@@ -209,6 +252,24 @@ def parse_pip_tokens(tokens: list[str], *, legacy_dynamic_versions: bool = False
         if isinstance(token, _ShellBoundary):
             break
         if token.startswith("-"):
+            if token.startswith("--") and token not in _KNOWN_LONG_FLAGS and len(token) > 3:
+                # pip's optparse accepts unambiguous long-option abbreviations
+                # (`--extra-index` == `--extra-index-url`). Resolve them the
+                # same way so an abbreviated index option cannot slip past the
+                # dependency-confusion guard; an ambiguous abbreviation that
+                # could be an index option fails closed.
+                matches = [f for f in _KNOWN_LONG_FLAGS if f.startswith(token)]
+                if len(matches) == 1:
+                    token = matches[0]
+                elif len(matches) > 1:
+                    result.inference_barrier = True
+                    if any(m in _INDEX_FLAGS or m == "--no-index" for m in matches):
+                        result.installation_blocked = True
+                    result.unresolved.append(
+                        f"{token} — ambiguous option abbreviation "
+                        f"({', '.join(sorted(matches))}); arguments need manual review")
+                    i += 1
+                    continue
             if token == "--hash":
                 result.installation_blocked = True
                 hash_blocked = True
@@ -279,9 +340,10 @@ def parse_pip_tokens(tokens: list[str], *, legacy_dynamic_versions: bool = False
                 result.inference_barrier = True
                 value = tokens[i + 1] if i + 1 < len(tokens) else "?"
                 result.unresolved.append(
-                    f"{token} {value} — custom package index/source; the listed "
-                    "packages are not resolvable against the default index and "
-                    "are not installed automatically")
+                    f"{token} {_redact_userinfo(value)} — custom package "
+                    "index/source; the listed packages are not resolvable "
+                    "against the default index and are not installed "
+                    "automatically")
                 i += 2
             elif token in PIP_VALUE_FLAGS:
                 i += 2
@@ -409,8 +471,13 @@ def parse_pip_arguments(args_text: str, *, legacy_dynamic_versions: bool = False
     """Parse shell-style pip arguments, retaining complete requirement specs."""
     text = (args_text or "").strip()
     findings = []
+    continued = False
     if text.endswith("\\"):
-        findings.append("line continuation (`\\`) — command spans multiple lines")
+        continued = True
+        findings.append(
+            "line continuation (`\\`) — command spans multiple lines; the "
+            "unseen remainder may name a custom index, so nothing from this "
+            "command is installed automatically")
         text = text.rstrip("\\").strip()
     tokens, notices, shell_findings = _shell_arguments(text)
     result = parse_pip_tokens(tokens, legacy_dynamic_versions=legacy_dynamic_versions)
@@ -420,5 +487,10 @@ def parse_pip_arguments(args_text: str, *, legacy_dynamic_versions: bool = False
         # An incomplete shell parse may hide an arbitrary provider.  Keep the
         # barrier structured so every caller suppresses inference consistently.
         result.inference_barrier = True
+    if continued:
+        # The continuation's unseen remainder can carry --index-url/-f etc.
+        # (dependency confusion): fail closed — the seen names must not be
+        # projected for default-index installation either.
+        result.installation_blocked = True
     result.notices.extend(notices)
     return result

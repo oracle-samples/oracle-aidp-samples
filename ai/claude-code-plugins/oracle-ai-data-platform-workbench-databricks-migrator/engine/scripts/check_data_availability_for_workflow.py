@@ -2274,9 +2274,14 @@ def _scala_class_forname_candidates(cls: str) -> list:
 
 
 async def check_libraries(session, python_imports: list, scala_imports: list) -> dict:
-    """Check library availability on cluster. Auto-installs missing Python packages via pip.
+    """Check library availability on cluster — REPORT-ONLY, installs nothing.
 
-    Returns {"python": {module: {"available": bool, "installed": bool, "error": str}},
+    The check must never mutate the customer's cluster (review #184 round 4:
+    the former auto-install step bypassed the curated-only dependency rule and
+    changed cluster state during a check). Missing libraries are reported for
+    the operator to supply via the cluster libraries API.
+
+    Returns {"python": {module: {"available": bool, "error": str}},
              "scala":  {class:  {"available": bool, "error": str}}}
     Only missing/failed entries are returned — available packages are omitted from report.
     """
@@ -2287,7 +2292,7 @@ async def check_libraries(session, python_imports: list, scala_imports: list) ->
     py_json = json.dumps(python_imports)
     sc_json = json.dumps(scala_imports)
     check_result = await session.execute(f"""
-import json, importlib, subprocess
+import json, importlib
 
 py_imports = {py_json}
 sc_imports = {sc_json}
@@ -2315,32 +2320,18 @@ for mod in py_imports:
     except Exception:
         missing_py.append(mod)
 
-# Step 2: Try pip install for missing packages
-installed = []
-for mod in missing_py:
-    top = mod.split(".")[0]
-    # Map common import names to pip package names
-    pip_name = {{"sklearn": "scikit-learn", "cv2": "opencv-python",
-                "pil": "Pillow", "yaml": "pyyaml", "attr": "attrs",
-                "dateutil": "python-dateutil", "bs4": "beautifulsoup4",
-                "crypto": "pycryptodome"}}.get(top.lower(), top)
-    try:
-        r = subprocess.run(["pip", "install", "--quiet", pip_name],
-                           capture_output=True, text=True, timeout=120)
-        if r.returncode == 0:
-            installed.append(mod)
-    except Exception:
-        pass
-
-# Step 3: Re-check everything that was missing
+# Step 2: Record what is missing — REPORT-ONLY, nothing is installed.
+# This check must never mutate the customer's cluster: the old auto-install
+# step installed every unimportable name, which both changed cluster state
+# during a *check* and bypassed the curated-only dependency rule (an
+# unmapped name would fetch whatever same-named distribution the index
+# carries). The operator supplies missing libraries via the cluster
+# libraries API; the migrator's own install path enforces the curated rule.
 for mod in missing_py:
     top = mod.split(".")[0]
     try:
         importlib.import_module(top)
-        if mod in installed:
-            results["python"][mod] = {{"available": True, "installed": True}}
-        else:
-            results["python"][mod] = {{"available": True}}
+        results["python"][mod] = {{"available": True}}
     except ImportError as e:
         results["python"][mod] = {{"available": False, "error": str(e)[:200]}}
     except Exception as e:
