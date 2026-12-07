@@ -47,7 +47,7 @@ For example, paste this note with the output:
 - **Python 3.8 or later.** The script uses only the standard library.
 - **The OCI CLI** on your `PATH`. See [Installing the CLI](https://docs.oracle.com/iaas/Content/API/SDKDocs/cliinstall.htm).
 - **An OCI CLI configuration file** (`~/.oci/config`, or the path in `$OCI_CLI_CONFIG_FILE`) with a profile that uses API key authentication or a session token. For a session-token profile (created with `oci session authenticate`), pass `--auth security_token`, or set `OCI_CLI_AUTH=security_token`.
-- **A subscription to the region** you query.
+- **A subscription to the region** you query. In an unsubscribed region the very first call (listing availability domains) fails — typically with a connection error or `NotAuthorizedOrNotFound` — and the script exits with a setup error (`1`) before any probe runs.
 - **IAM policies** for the group that runs the report:
 
   ```text
