@@ -112,6 +112,12 @@ def test_separator_cannot_be_an_option_value(flag, separator):
     "-f /dbfs/wheels acme-utils",
     "acme-utils --index-url https://pkgs.corp/simple",  # name first
     "acme-utils --index-url",                            # truncated option
+    # pip's own alias of --index-url (cmdoptions.py: index_url) and the
+    # indexes-disabled flag — the same source-restriction class.
+    "--pypi-url https://pkgs.corp/simple acme-utils",
+    "--pypi-url=https://pkgs.corp/simple acme-utils",
+    "--no-index acme-utils",
+    "acme-utils --no-index",
 ])
 def test_custom_index_blocks_default_index_installation(args):
     """Dependency-confusion guard: a command that names a custom index or
@@ -126,9 +132,7 @@ def test_custom_index_blocks_default_index_installation(args):
     assert parsed.managed_names == []
     assert parsed.installation_blocked
     assert parsed.inference_barrier
-    assert any("--index-url" in item or "--extra-index-url" in item
-               or "--find-links" in item or item.startswith(("-i ", "-f "))
-               or item.startswith(("-i —", "-f —"))
+    assert any("not installed automatically" in item or "missing option value" in item
                for item in parsed.unresolved)
     # The migrator's name-only projection reports the finding too.
     names, unresolved = migrator._parse_pip_args(args)
@@ -145,6 +149,22 @@ def test_benign_value_flags_still_project_names():
     assert parsed.names == ["requests"]
     assert not parsed.installation_blocked
     assert not parsed.inference_barrier
+
+
+@pytest.mark.parametrize("flag", [
+    "--log-file", "--local-log", "--default-timeout", "--source",
+    "--source-dir", "--source-directory", "--build-option", "--exclude",
+])
+def test_pip_alias_value_flags_consume_their_values(flag):
+    """Every pip alias that takes a value must be in PIP_VALUE_FLAGS — a
+    missing alias lets its VALUE be projected as a package name
+    (`--log-file mylog pkg` would otherwise install 'mylog'). The list is
+    synced from pip's own cmdoptions.py."""
+    from scripts.pip_commands import parse_pip_arguments
+
+    parsed = parse_pip_arguments(f"{flag} optvalue requests")
+    assert parsed.names == ["requests"]
+    assert not parsed.installation_blocked
 
 
 def test_hash_marker_not_emitted_for_index_blocks():
@@ -258,7 +278,7 @@ def test_shell_separators_do_not_corrupt_quoted_requirements(args, specs):
     "--hash", "--group",
     # index/source flags block installation entirely (dependency-confusion
     # guard; see test_custom_index_blocks_default_index_installation).
-    "-i", "--index-url", "--extra-index-url", "-f", "--find-links",
+    "-i", "--index-url", "--pypi-url", "--extra-index-url", "-f", "--find-links",
 }))
 def test_every_known_value_option_has_the_same_consumer_behavior(flag):
     args = f"{flag} option_value sample_pkg[extra]==1.2"

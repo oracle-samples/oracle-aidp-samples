@@ -6,15 +6,16 @@ All notable changes to this plugin are documented here. Format loosely follows [
 
 ### Fixed (fix-forward on 0.3.0)
 - **Dependency-confusion guard in `%pip` handling**: a pip install that names
-  a custom index or wheel source (`-i/--index-url`, `--extra-index-url`,
-  `-f/--find-links`, spaced / `=` / attached forms) never projects its bare
-  package names for installation — resolving them against the DEFAULT index
+  a custom index or wheel source (`-i/--index-url/--pypi-url`,
+  `--extra-index-url`, `-f/--find-links`, `--no-index`, spaced / `=` /
+  attached forms) never projects its bare package names for installation — resolving them against the DEFAULT index
   would fetch whatever same-named distribution public PyPI carries. The gap is
   reported as an unresolved finding, not silently dropped.
 - **The sensitive-info scan tool no longer echoes matched text** into model
   context: it reports pattern type, cell index and 1-based line number only,
   so a credential found in a notebook is never itself sent to the model
-  provider.
+  provider. Its parse-error branch likewise reports length only, never a
+  raw prefix of the unscanned output.
 - **Unmapped import names never leave the machine**: PyPI is consulted only to
   validate curated mappings; the speculative `google → google-cloud-storage`
   mapping is removed (shared namespace — no single package can be inferred).

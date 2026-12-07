@@ -19,10 +19,12 @@ from packaging.utils import InvalidWheelFilename, canonicalize_name, parse_wheel
 
 PIP_VALUE_FLAGS = frozenset({
     "-r", "--requirement", "-e", "--editable", "-c", "--constraint",
-    "-f", "--find-links", "-i", "--index-url", "--extra-index-url",
+    "-f", "--find-links", "-i", "--index-url", "--pypi-url", "--extra-index-url",
     "-t", "--target", "--prefix", "--root", "--no-binary", "--only-binary",
-    "-b", "--build", "-d", "--dest", "--src", "--log", "--cache-dir",
-    "--proxy", "--timeout", "--retries", "--python-version", "--platform",
+    "-b", "--build", "-d", "--dest", "--src", "--source", "--source-dir",
+    "--source-directory", "--log", "--log-file", "--local-log", "--cache-dir",
+    "--proxy", "--timeout", "--default-timeout", "--retries",
+    "--build-option", "--exclude", "--path", "--python-version", "--platform",
     "--abi", "--implementation", "--upgrade-strategy", "--progress-bar",
     "--exists-action", "--trusted-host", "--client-cert", "--cert",
     "--global-option", "--install-option", "--config-settings", "-C",
@@ -37,8 +39,11 @@ _INDIRECT_FLAGS = frozenset({"-r", "--requirement", "-e", "--editable", "-c", "-
 # such a command must never be projected for installation from the default
 # index: the customer's `--index-url https://pkgs.corp/simple acme-utils`
 # would otherwise install whatever `acme-utils` is on public PyPI
-# (dependency confusion).
-_INDEX_FLAGS = frozenset({"-i", "--index-url", "--extra-index-url", "-f", "--find-links"})
+# (dependency confusion). `--pypi-url` is pip's own alias of `--index-url`
+# (pip _internal/cli/cmdoptions.py: index_url); `--no-index` (no value) means
+# "ignore package indexes entirely", so its names are equally non-projectable.
+_INDEX_FLAGS = frozenset({"-i", "--index-url", "--pypi-url", "--extra-index-url",
+                          "-f", "--find-links"})
 _NONNAME_PREFIXES = ("git+", "hg+", "svn+", "bzr+", "http://", "https://", "file://")
 _NONNAME_SUFFIXES = (".txt", ".whl", ".tar.gz", ".zip")
 _DIRECT_REFERENCE_RE = re.compile(
@@ -254,6 +259,18 @@ def parse_pip_tokens(tokens: list[str], *, legacy_dynamic_versions: bool = False
                 value = tokens[i + 1] if i + 1 < len(tokens) else "?"
                 result.unresolved.append(f"{token} {value} — dependencies are declared elsewhere")
                 i += 2
+            elif token == "--no-index":
+                # A no-value flag: "ignore package indexes entirely" — the
+                # command's names resolve only from --find-links sources, so
+                # projecting them onto the default index is the same
+                # dependency-confusion path as a custom index. Fail closed.
+                result.installation_blocked = True
+                result.inference_barrier = True
+                result.unresolved.append(
+                    "--no-index — package indexes disabled for this command; "
+                    "the listed packages are not resolvable against the "
+                    "default index and are not installed automatically")
+                i += 1
             elif token in _INDEX_FLAGS:
                 # Dependency-confusion guard: never project this command's
                 # names for installation from the default index (see
