@@ -30,9 +30,11 @@ Codex port #184; same engine files).
   custom index); pip's unambiguous long-option abbreviations and clustered
   short options are resolved the way pip resolves them; index-URL findings
   redact embedded `user:token@` credentials.
-- **Unmapped import names never leave the machine**: PyPI is consulted only to
+- **Unmapped import names are never sent to PyPI**: PyPI is consulted only to
   validate curated mappings; the speculative `google → google-cloud-storage`
   mapping is removed (shared namespace — no single package can be inferred).
+  (The `import` statement itself is still part of the notebook source that
+  goes to the model provider — see PRIVACY.md.)
 - Three residual source-workspace name fragments (an internal endpoint
   alias, a workspace folder fragment, a job-name fragment) replaced with
   neutral fixtures in regex and prose sites; PRIVACY.md now names the

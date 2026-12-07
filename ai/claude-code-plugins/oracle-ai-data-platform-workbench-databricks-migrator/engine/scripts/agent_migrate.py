@@ -2799,6 +2799,16 @@ def call_opus(system: str, user_content: str, max_tokens: int = 32000) -> Tuple[
             _record_usage(_infer_route(system), response.usage)
             return full_text, {"input": response.usage.input_tokens, "output": response.usage.output_tokens}
         except Exception as exc:
+            if type(exc).__name__ == "TruncatedBeforeTextError":
+                # openai-provider adapter signal (type-name check keeps this
+                # file provider-neutral): the budget was consumed by reasoning
+                # before any text. Record the spent tokens, then let the
+                # caller decide on a degraded answer — retrying here would
+                # hit the same budget.
+                _usage = getattr(exc, "usage", None)
+                if _usage is not None:
+                    _record_usage(_infer_route(system), _usage)
+                raise
             _s = str(exc)
             _is_conn = isinstance(exc, (anthropic.APIConnectionError, anthropic.APITimeoutError))
             # NARROWED (review #49): only the bare opaque "Invalid request data"
@@ -4318,7 +4328,17 @@ async def call_opus_with_tools(system: str, user_content: str, session=None,
         # it would be stripped on send anyway, and a thinking-only reply would
         # then go out as an empty (rejected) assistant turn.
         kept = strip_thinking_blocks([{"role": "assistant", "content": reply.content}])[0]
-        if kept["content"]:
+        # A turn whose only blocks are BLANK text (e.g. a truncated
+        # reasoning-only reply's empty facade) must be skipped like an empty
+        # one — replaying an all-blank assistant message adds nothing and may
+        # be rejected by the API.
+        def _block_has_substance(b):
+            btype = b.get("type") if isinstance(b, dict) else getattr(b, "type", None)
+            if btype == "text":
+                text = b.get("text", "") if isinstance(b, dict) else getattr(b, "text", "")
+                return bool(str(text).strip())
+            return btype is not None
+        if any(_block_has_substance(b) for b in kept["content"]):
             messages.append(kept)
         pending = [
             {"type": "tool_result", "tool_use_id": block.id,
@@ -4761,17 +4781,33 @@ async def call_opus_with_tools(system: str, user_content: str, session=None,
     # {"type":"enabled","budget_tokens":N} format returns 400 on this family.
     # Sampling params (temperature/top_p/top_k) are not supported on 4.7+ — omit them.
     _final_max = max(max_tokens, llm_config.MAX_TOKENS)
-    final_response = await _create_message_with_529_retry(loop, lambda: claude().messages.create(
-        model=llm_config.MODEL,
-        max_tokens=_final_max,
-        timeout=600,
-        system=_cached_system,
-        # No tools: the changed tool set invalidates replayed thinking blocks.
-        messages=strip_thinking_blocks(messages),
-        **llm_config.thinking_kwargs(),
-        **_effort_kw,
-        # No tools - forces text response
-    ), log_fn=_log)
+    try:
+        final_response = await _create_message_with_529_retry(loop, lambda: claude().messages.create(
+            model=llm_config.MODEL,
+            max_tokens=_final_max,
+            timeout=600,
+            system=_cached_system,
+            # No tools: the changed tool set invalidates replayed thinking blocks.
+            messages=strip_thinking_blocks(messages),
+            **llm_config.thinking_kwargs(),
+            **_effort_kw,
+            # No tools - forces text response
+        ), log_fn=_log)
+    except Exception as exc:
+        if type(exc).__name__ != "TruncatedBeforeTextError":
+            raise
+        # openai-provider adapter signal: the forced-final budget was consumed
+        # by reasoning before any text. Same contract as a non-end_turn final
+        # reply below — return no text — but record the spent tokens first.
+        _usage = getattr(exc, "usage", None)
+        if _usage is not None:
+            total_usage["input"] += _usage.input_tokens
+            total_usage["output"] += _usage.output_tokens
+            _record_usage(f"{route}_final", _usage, max_tool_rounds + 2, _log,
+                          effort=effort)
+        _log("Forced final reply truncated before any text (reasoning consumed "
+             "the budget); its text is not returned")
+        return "", total_usage
     total_usage["input"] += final_response.usage.input_tokens
     total_usage["output"] += final_response.usage.output_tokens
     _record_usage(f"{route}_final", final_response.usage, max_tool_rounds + 2, _log,

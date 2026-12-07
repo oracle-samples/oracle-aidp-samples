@@ -213,7 +213,8 @@
 Cluster-side dependency resolution installs CURATED mappings only. When a
 notebook imports something with no curated mapping, the migrator logs
 `no curated pip mapping — NOT installed` and moves on (the unmapped name is
-not sent to PyPI, so internal package names never leave the machine).
+not sent to PyPI; note the `import` line itself is still part of the notebook
+source that goes to the model provider).
 To supply the dependency: install it through the cluster libraries API (or your
 workspace's library UI), or add an explicit `%pip install <distribution>` cell,
 or extend `_IMPORT_TO_PIP` in `engine/scripts/cluster_lifecycle.py` when the

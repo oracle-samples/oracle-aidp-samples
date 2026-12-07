@@ -51,6 +51,18 @@ def test_bad_delivery_retried_without_exploration(monkeypatch, bad):
     assert len(requests) == 2
     assert [t["name"] for t in requests[1]["tools"]] == ["submit_code"]
     assert requests[1]["messages"][0] == requests[0]["messages"][0]
+    if not bad.strip():
+        # An assistant turn whose only block is blank text is skipped, not
+        # replayed (round-5 item 6): the retry request must carry no
+        # empty assistant message.
+        for message in requests[1]["messages"]:
+            if message.get("role") != "assistant":
+                continue
+            assert any(
+                (getattr(b, "type", None) == "tool_use")
+                or str(getattr(b, "text", "")).strip()
+                for b in message["content"]
+            ), "blank assistant turn was replayed"
 
 
 def test_exhausted_exploration_preserves_successful_result_once(monkeypatch):

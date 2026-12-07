@@ -702,7 +702,7 @@ agents = spark.read.format(\"hudi\").load(agents_path).filter(col(\"month_start_
 def test_known_false_dbfs_guard_does_not_corrupt_aidp_volume_path():
     correct_path = (
         "/Volumes/default/default/dbfs/FileStore/user4/exrisk_revamp/"
-        "batch_repeat_scoring_output_v2.csv"
+        "nightly_model_outputs.csv"
     )
     nb = _mk_nb([
         'decision_path = aidputils.widgets.get("decision_path").strip()',

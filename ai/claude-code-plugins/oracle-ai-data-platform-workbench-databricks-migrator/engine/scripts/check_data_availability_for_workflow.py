@@ -769,13 +769,17 @@ def merge_library_results_by_notebook(refs: dict,
                 for cluster_id in checked_clusters:
                     kind_results = cluster_results.get(cluster_id, {}).get(kind, {})
                     info = kind_results.get(name)
-                    if info is None and kind == "python" and "." in name:
+                    root = name.split(".")[0] if kind == "python" else ""
+                    if info is None and root and root != name:
                         # The probe records a missing import under its ROOT
                         # package (`acme_utils`), while notebooks reference
                         # the dotted form (`acme_utils.client`). Without this
                         # fallback the missing dependency would vanish from
-                        # the notebook report entirely.
-                        info = kind_results.get(name.split(".")[0])
+                        # the notebook report entirely. Relative imports
+                        # (leading dot → empty root) resolve locally and are
+                        # skipped — the root fallback must not mark them
+                        # missing.
+                        info = kind_results.get(root)
                     if info is not None:
                         attention[cluster_id] = info
                 if not attention:
@@ -3046,7 +3050,7 @@ def print_report(report: dict):
             l for l in libraries
             if not l.get("available") and not l.get("unverified")
         ]
-        installed_libs = [l for l in libraries if l.get("available") and l.get("installed")]
+        # report-only check: nothing is auto-installed any more
         if missing_libs:
             print(f"\n  LIBRARIES — MISSING ({len(missing_libs)}):")
             for l in missing_libs:
@@ -3054,10 +3058,6 @@ def print_report(report: dict):
                 print(f"    MISSING  [{ltype}]  {l['module']}")
                 if l.get("error"):
                     print(f"             {l['error']}")
-        if installed_libs:
-            print(f"\n  LIBRARIES — auto-installed ({len(installed_libs)}):")
-            for l in installed_libs:
-                print(f"    INSTALLED  [PYTHON]  {l['module']}")
         if unverified_libs:
             print(f"\n  LIBRARIES — UNVERIFIED ({len(unverified_libs)}):")
             for l in unverified_libs:
@@ -3087,8 +3087,7 @@ def print_report(report: dict):
         f"{summary['mlflow_artifact_probe_errors']} probe errors"
     )
     print(
-        f"  Libraries:  {summary['libs_installed']} auto-installed, "
-        f"{summary['libs_missing']} missing, "
+        f"  Libraries:  {summary['libs_missing']} missing, "
         f"{summary.get('libs_unverified', 0)} unverified"
     )
     print(f"  Unresolved: {summary['unresolved']} (source/parameter/analysis gaps)")

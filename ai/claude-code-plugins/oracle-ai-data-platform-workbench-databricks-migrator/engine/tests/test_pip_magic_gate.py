@@ -159,7 +159,15 @@ _SHAPES = [
     ("attached_eq_requirement", "!pip install --requirement=requirements.txt", []),
     ("attached_short_requirement", "!pip install -rrequirements.txt", []),
     ("attached_short_editable", "!pip install -e./local_pkg", []),
-    ("attached_short_constraint_plus_pkg", "!pip install -c/dbfs/c.txt pkg", ["pkg"]),
+    # a requirements/constraints file can redirect the index for the WHOLE
+    # command — names alongside -r/-c are not installed from the default index
+    ("attached_short_constraint_plus_pkg", "!pip install -c/dbfs/c.txt pkg", []),
+    ("requirements_file_blocks_sibling_names",
+     "%pip install -r /dbfs/requirements.txt acme-utils", []),
+    # backslash continuation: the unseen remainder may name a custom index
+    ("continuation_blocks_names",
+     "%pip install acme-utils==1.4 \\\n--extra-index-url https://pkgs.corp/simple",
+     []),
     ("unknown_option_swallows_its_value", "!pip install --log /tmp/pip.log foo", ["foo"]),
 ]
 

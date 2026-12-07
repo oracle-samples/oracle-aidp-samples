@@ -112,8 +112,11 @@ class ParsedPipArguments:
 
     @property
     def name_only_findings(self) -> list[str]:
+        # Findings are operator/model-facing: redact credentials embedded in
+        # reference URLs (git+https://token@host/...). The installable spec
+        # itself stays verbatim in `dependencies`/`requirements`.
         return self.unresolved + [
-            f"{dependency.spec} — {dependency.name_only_reason}"
+            f"{_redact_userinfo(dependency.spec)} — {dependency.name_only_reason}"
             for dependency in self.dependencies if dependency.name_only_reason
         ]
 
@@ -256,7 +259,7 @@ def parse_pip_tokens(tokens: list[str], *, legacy_dynamic_versions: bool = False
         if isinstance(token, _ShellBoundary):
             break
         if token.startswith("-"):
-            if token.startswith("--") and token not in _KNOWN_LONG_FLAGS and len(token) > 3:
+            if token.startswith("--") and token not in _KNOWN_LONG_FLAGS and len(token) > 2:
                 # pip's optparse accepts unambiguous long-option abbreviations
                 # (`--extra-index` == `--extra-index-url`). Resolve them the
                 # same way so an abbreviated index option cannot slip past the
@@ -267,8 +270,9 @@ def parse_pip_tokens(tokens: list[str], *, legacy_dynamic_versions: bool = False
                     token = matches[0]
                 elif len(matches) > 1:
                     result.inference_barrier = True
-                    if any(m in _INDEX_FLAGS or m == "--no-index" for m in matches):
-                        result.installation_blocked = True
+                    # pip rejects an ambiguous abbreviation outright, so no
+                    # package from this command would install — mirror that.
+                    result.installation_blocked = True
                     result.unresolved.append(
                         f"{token} — ambiguous option abbreviation "
                         f"({', '.join(sorted(matches))}); arguments need manual review")
@@ -321,8 +325,16 @@ def parse_pip_tokens(tokens: list[str], *, legacy_dynamic_versions: bool = False
                 i += 2
             elif token in _INDIRECT_FLAGS:
                 result.inference_barrier = True
+                # A requirements/constraints file can carry index options
+                # (--index-url/--no-index/...) for the WHOLE command, so bare
+                # names alongside -r/-c must not be resolved against the
+                # default index either (same dependency-confusion class).
+                result.installation_blocked = True
                 value = tokens[i + 1] if i + 1 < len(tokens) else "?"
-                result.unresolved.append(f"{token} {value} — dependencies are declared elsewhere")
+                result.unresolved.append(
+                    f"{token} {_redact_userinfo(value)} — dependencies are declared "
+                    "elsewhere; any packages listed alongside are not installed "
+                    "automatically")
                 i += 2
             elif token == "--no-index":
                 # A no-value flag: "ignore package indexes entirely" — the
@@ -347,7 +359,8 @@ def parse_pip_tokens(tokens: list[str], *, legacy_dynamic_versions: bool = False
                     f"{token} {_redact_userinfo(value)} — custom package "
                     "index/source; the listed packages are not resolvable "
                     "against the default index and are not installed "
-                    "automatically")
+                    "automatically; download them from that source and "
+                    "install the files via the cluster libraries API")
                 i += 2
             elif token in PIP_VALUE_FLAGS:
                 i += 2
