@@ -69,7 +69,8 @@ state; it does not start analysis or execute a business action. Both `@app.descr
 and `@app.initialize` must include `result.definition` from `public_definition`.
 The shared UI bootstraps with initialize and needs that definition before it can
 render navigation and action controls. Include `process` only when the agent has
-a continuing process; independent dashboard reads do not require one. Validate structured
+a continuing process; independent dashboard reads and report exports do not
+require one. Validate structured
 commands before model reasoning. Unknown IDs return errors with possible matches;
 a fuzzy suggestion is not permission to execute a corrected command. Unsupported
 schema constructs fail validation rather than being silently ignored.
@@ -152,10 +153,14 @@ silently after native validation fails.
 
 ## State, effects and explanation
 
-Distinguish read actions, process transitions and artifact generation. Mutations
-carry idempotency and exact expected versions; case/draft/report edits may have
-their own versions. Duplicate semantic requests replay; changed input with the
-same key rejects. Read actions do not imply approval or clear mandatory flags.
+Distinguish read actions, process transitions and artifact generation. Every
+process or artifact action carries an idempotency key. Process transitions also
+require the exact expected process version. An independent artifact action
+omits `process` and needs no checkpoint or interrupt receipt. An artifact tied
+to a continuing process supplies `process` and retains its expected-version and
+continuation checks. Case/draft/report edits may have their own versions.
+Duplicate semantic requests replay; changed input with the same key rejects.
+Read actions do not imply approval or clear mandatory flags.
 
 Clients may retain context/task IDs and derived display caches. Those are not
 authoritative business state or a replacement graph checkpoint. Aggregate and

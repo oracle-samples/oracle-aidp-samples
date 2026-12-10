@@ -4,6 +4,27 @@ The full native A2App profile is experimental. A CODE agent or A2UI-capable clie
 does not establish all required features. Separate public sample behavior,
 target-specific evidence and proposed features in the readiness record.
 
+## Client catalogs and Agent Hub
+
+Generated A2App surfaces use this sample's `aidp.local` catalog and do not render
+in the platform's standard Agent Hub renderer. They require the bundled shared
+browser client. Support for A2UI itself, a different Agent Hub catalog, or a
+separate AIDP A2App UI integration does not establish compatibility with these
+custom components, including Metric, BarChart, Table, Markdown and RuleSection.
+
+Before emitting UI, check the client's advertised catalog capabilities and emit
+only components from a compatible catalog. For an ordinary text/chat client that
+does not advertise the A2App catalog, implement a plain-text result or explanation
+instead of sending unsupported A2UI. For a structured A2App client, return a typed
+unsupported-capability error when its requested catalog cannot be served. Verify
+the selected response mode and fallback in the generated agent. The strict
+bundled app client does not automatically reinterpret text as Parts or downgrade
+to a different renderer; fallback must not silently change that wire contract.
+
+The demonstrated authoring path is Codex. A minimal Claude Code adapter is
+packaged, but native deployment from Claude is unqualified; loading the skill
+alone is not evidence of publish/runtime compatibility.
+
 ## Existing public building blocks
 
 - [Ask AIDP](https://github.com/oracle-samples/oracle-aidp-samples/tree/main/ai/codex-plugins/plugins/ask-aidp)
@@ -159,3 +180,10 @@ registrations and generated helpers consistent. Resolve resources according
 to the target's loader: an entrypoint may be relocated, making a packaged helper
 or resource location safer than the entry file's `__file__`. Never substitute
 a developer-specific filesystem path or private service hostname.
+
+## Recorded qualification example
+
+See the [native-runtime verification record](../../../docs/native-runtime-verification.md)
+for a generated agent deployment, typed actions, real checkpoint progression and
+a read-only reconnect. Historical and fresh checks are identified separately;
+their documented limits do not replace qualification on the selected target.

@@ -488,6 +488,7 @@ def resolve(request, definition, revision):
         key = request.get('idempotencyKey')
         if not isinstance(key, str) or not re.fullmatch(r'[A-Za-z0-9-]{8,100}', key):
             raise ProtocolError('INVALID_REQUEST', 'State changes require an idempotency key')
+    if action['effect'] == 'process' or action['effect'] == 'artifact' and 'process' in request:
         if type(request.get('process', {}).get('expectedStateVersion')) is not int:
             raise ProtocolError('STALE_STATE', 'Refresh and supply the current process version')
     return action

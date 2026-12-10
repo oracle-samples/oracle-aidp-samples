@@ -191,17 +191,15 @@ export async function a2appClient(appId, target, chart, initialCatalog = 'https:
             if (current()) recordReadiness(request, {status: 'error'});
             throw new Error(value.error || 'A2App transport failed');
         }
+        // A response hidden by an active draft must not authorize that draft's action.
+        if (!current() || (background && editing())) return value;
         revision = value.definitionRevision;
         if (value.result?.definition)
             definition = value.result.definition;
         if (value.process)
             process = value.process;
-      if (!current()) return value;
         recordReadiness(request, value);
-        // Keep the mutation lock until its terminal view can replace the old form.
-        const deferPresentation = background && editing();
-        // A status response arriving during typing must not reset input bindings.
-        const messages = deferPresentation || request.type === 'chat' ? [] : value.presentation?.a2ui || [];
+        const messages = request.type === 'chat' ? [] : value.presentation?.a2ui || [];
         const updates = messages.filter(message => message.surfaceUpdate);
         for (const message of messages) {
             if (message.surfaceUpdate) {
@@ -244,7 +242,7 @@ export async function a2appClient(appId, target, chart, initialCatalog = 'https:
             else
                 throw new Error('Unsupported A2UI message');
         }
-        if (pendingProcess === request.componentId && background && !deferPresentation && value.status !== 'accepted')
+        if (pendingProcess === request.componentId && background && value.status !== 'accepted')
             pendingProcess = undefined;
         warning = value.telemetry?.taskFinalizationWarning || '';
         last = value;
@@ -299,6 +297,9 @@ export async function a2appClient(appId, target, chart, initialCatalog = 'https:
         if (disposed || (pending && human) || (human && pendingProcess
             && definition.components.find(c => c.id === componentId)?.actions[actionId]?.effect !== 'read'))
             return;
+        const action = definition.components.find(c => c.id === componentId)?.actions[actionId];
+        const viewed = human && action && action.effect !== 'read'
+            ? {revision, process: {...process}, catalogId: definition.catalogId} : undefined;
         if (human) {
             pending = true;
             failure = '';
@@ -306,19 +307,22 @@ export async function a2appClient(appId, target, chart, initialCatalog = 'https:
             render();
         }
         try {
-            // Serialize the click behind a status read, then use its latest version.
+            // Wait for transport work while keeping mutation arguments tied to the clicked view.
             if (human) {
                 await backgroundRequest;
                 if (disposed || !current()) return;
                 clearTimeout(timer);
             }
             // A component without status can always refresh its display.
-            const action = definition.components.find(c => c.id === componentId)?.actions[actionId];
             if (!action && !human)
                 actionId = 'display';
-            const metadata = { protocolVersion: 1, requestId: crypto.randomUUID(), channel: 'ui', definitionRevision: revision,
-                idempotencyKey: crypto.randomUUID(), process: { runId: process.runId, expectedStateVersion: process.stateVersion },
-                presentation: { a2uiVersion: '0.8', catalogId: definition.catalogId } };
+            const commandState = viewed || {revision, process, catalogId: definition.catalogId};
+            const metadata = { protocolVersion: 1, requestId: crypto.randomUUID(), channel: 'ui', definitionRevision: commandState.revision,
+                idempotencyKey: crypto.randomUUID(),
+                presentation: { a2uiVersion: '0.8', catalogId: commandState.catalogId } };
+            if (typeof commandState.process.runId === 'string' && commandState.process.runId
+                    && Number.isInteger(commandState.process.stateVersion) && commandState.process.stateVersion >= 0)
+                metadata.process = {runId: commandState.process.runId, expectedStateVersion: commandState.process.stateVersion};
             const packet = event ? { kind: 'data', data: { userAction: event },
                 metadata: { mimeType: 'application/json+a2ui', 'aidp.a2app': metadata } } :
                 { protocol: 'aidp.a2app', type: 'command', ...metadata, componentId, actionId, arguments: args };
@@ -426,6 +430,15 @@ export async function a2appClient(appId, target, chart, initialCatalog = 'https:
         const cdef = definition.components.find(c => c.id === selected);
         const surface = surfaces.get(selected);
         if (surface) {
+            try { target.append(renderSurface(surface)); }
+            catch (error) {
+                renderedActionKeys.clear();
+                const alert = el('p', error instanceof Error ? error.message : String(error), 'error');
+                alert.setAttribute('role', 'alert');
+                target.append(alert);
+            }
+        }
+        function renderSurface(surface) {
             const nodes = new Map(surface.components.map((n) => [n.id, n]));
             const path = new Set(), model = models.get(selected) || {};
             function component(id) {
@@ -486,7 +499,10 @@ export async function a2appClient(appId, target, chart, initialCatalog = 'https:
                         const args = {};
                         for (const entry of p.action.context || []) {
                             let value = bound(entry.value, model);
-                            const kind = cdef.actions[aid].inputSchema.properties[entry.key]?.type;
+                            const schema = cdef.actions[aid].inputSchema, field = schema.properties[entry.key];
+                            if (field && !schema.required?.includes(entry.key) && (value === '' || value === undefined)
+                                    && !field.enum?.includes(value)) continue;
+                            const kind = field?.type;
                             if (kind === 'boolean' && typeof value === 'string' && /^(true|false)$/i.test(value))
                                 value = value.toLowerCase() === 'true';
                             else if (['integer', 'number'].includes(kind) && typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value)))
@@ -548,7 +564,7 @@ export async function a2appClient(appId, target, chart, initialCatalog = 'https:
                 path.delete(id);
                 return box;
             }
-            target.append(component(roots.get(selected) || 'root'));
+            return component(roots.get(selected) || 'root');
         }
         function actionControl(cid, aid, boundArgs = {}, defaults = {}, choices = {}, sourceId = cid + '.' + aid) {
           const action = definition.components.find(c => c.id === cid)?.actions[aid];

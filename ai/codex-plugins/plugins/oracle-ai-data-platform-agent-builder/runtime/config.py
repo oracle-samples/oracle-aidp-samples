@@ -11,6 +11,29 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from a2app_protocol import validate_definition
 
 
+DNS_LABEL = r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?'
+DNS_HOST = DNS_LABEL + r'(?:\.' + DNS_LABEL + r')*'
+
+
+def valid_hostname(value):
+    return isinstance(value, str) and len(value) <= 253 and re.fullmatch(DNS_HOST, value) is not None
+
+
+def https_url(value, label):
+    # Check the original spelling before parsers can strip controls or disagree on authority.
+    if (not isinstance(value, str) or '\\' in value
+            or any(character.isspace() or ord(character) < 32 or ord(character) == 127 for character in value)):
+        raise ValueError(label + ' must be an unambiguous HTTPS URL')
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        raise ValueError(label + ' must be an unambiguous HTTPS URL') from None
+    authority = re.fullmatch('(' + DNS_HOST + r')(?::443)?', parsed.netloc)
+    if parsed.scheme != 'https' or not authority or not valid_hostname(authority.group(1)):
+        raise ValueError(label + ' must have an exact DNS hostname and HTTPS port')
+    return parsed
+
+
 def private_directory(path):
     path = Path(path).expanduser().absolute()
     if path.is_symlink():
@@ -71,10 +94,9 @@ def load_configuration(filename):
             raise ValueError(key + ' must be a nonempty string')
     if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', values['agentKey']):
         raise ValueError('agentKey must be an identifier, not a path')
-    endpoint = urlsplit(values['endpoint'])
+    endpoint = https_url(values['endpoint'], 'endpoint')
     expected = values.get('expectedHostname')
-    if expected is not None and (not isinstance(expected, str) or
-            not re.fullmatch(r'[A-Za-z0-9.-]+', expected)):
+    if expected is not None and not valid_hostname(expected):
         raise ValueError('expectedHostname must be an exact hostname')
     hostname_ok = bool(endpoint.hostname and
         (endpoint.hostname.endswith('.oraclecloud.com') or
@@ -84,7 +106,7 @@ def load_configuration(filename):
             or not endpoint.path.rstrip('/').endswith('/a2a')):
         raise ValueError('endpoint must be an advertised HTTPS A2A endpoint on the approved OCI hostname')
     if 'agentCardUrl' in values:
-        card = urlsplit(values['agentCardUrl'])
+        card = https_url(values['agentCardUrl'], 'agentCardUrl')
         if (card.scheme != 'https' or card.netloc != endpoint.netloc or card.username or
                 card.password or card.query or card.fragment or not card.path.startswith(endpoint.path.rstrip('/') + '/')):
             raise ValueError('agentCardUrl must be advertised under the configured A2A endpoint')

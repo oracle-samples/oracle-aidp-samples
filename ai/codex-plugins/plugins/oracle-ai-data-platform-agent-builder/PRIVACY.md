@@ -28,6 +28,19 @@ the native agent's business-process checkpointer. The gateway also creates a
 private per-run access token; it is not an OCI credential. The browser receives
 an HttpOnly, SameSite cookie, and CLI access uses the private local token.
 
+The cookie/token, Host and Origin checks, SameSite policy and content-security
+policy protect browser requests against cross-origin access. They do not isolate
+local users or processes: any local HTTP client that can reach the loopback
+listener can GET the landing page and receive its session cookie. All clients
+using that host act through its configured OCI identity. Use operating-system
+account/process separation when other local users or programs are untrusted.
+
+On POSIX systems, the client checks ownership and private modes on its state
+directory (0700) and files (0600). Those owner/mode checks are skipped on Windows;
+file-type and symlink checks still apply. Windows installations must protect
+`stateDirectory`, credentials and process access through filesystem ACLs and
+operating-system account separation.
+
 **New app session** replaces this host's active conversation and clears its local
 cached command requests/responses for this app revision. It preserves prepared
 artifacts and old native checkpoint history; it does not cancel running native

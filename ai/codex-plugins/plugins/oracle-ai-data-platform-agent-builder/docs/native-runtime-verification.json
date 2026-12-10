@@ -1,0 +1,82 @@
+{
+  "capturedAt": "2026-12-10T22:27:08.189126+00:00",
+  "operation": "one read-only status reconnect",
+  "originalStateOpenedReadOnly": true,
+  "temporaryStateCopy": true,
+  "interactiveLoginAttempted": false,
+  "businessActionsRun": false,
+  "preparationRun": false,
+  "deploymentRun": false,
+  "notificationsSent": false,
+  "success": true,
+  "status": "ok",
+  "definitionRevision": "4d3711875e7aa215",
+  "protocol": "aidp.a2app",
+  "protocolVersion": 1,
+  "process": {
+    "phase": "ready",
+    "stateVersion": 8
+  },
+  "summary": {
+    "acceptedAsIs": false,
+    "analyzed": 9,
+    "eligible": 9,
+    "flagged": 3,
+    "pending": 0,
+    "reviewed": 3
+  },
+  "sameNativeContextAsSavedClient": true,
+  "contextSha256": "2a0ba599b9e8728230f62b5c94058907bd4236b04253fc44c7a690ace6e9a3a8",
+  "hasInterruptReceipt": true,
+  "transport": "a2a-parts",
+  "stateAuthority": "native-checkpointer",
+  "a2uiDataParts": 2,
+  "gatewayElapsedMs": 3060.6,
+  "nativeTaskFinalizationWarning": false,
+  "wire": [
+    {
+      "method": "message/send",
+      "requestPartKinds": [
+        "data"
+      ],
+      "requestMimeTypes": [
+        "application/json+aidp-a2app"
+      ],
+      "httpStatus": 200,
+      "resultKind": "task",
+      "taskState": "submitted",
+      "responsePartKinds": [],
+      "responseMimeTypes": [],
+      "nativeTaskMatchesRequestedContext": true
+    },
+    {
+      "method": "tasks/get",
+      "httpStatus": 200,
+      "resultKind": "task",
+      "taskState": "completed",
+      "responsePartKinds": [
+        "data",
+        "data",
+        "data"
+      ],
+      "responseMimeTypes": [
+        "application/json+aidp-a2app",
+        "application/json+a2ui",
+        "application/json+a2ui"
+      ]
+    }
+  ],
+  "messageSendCount": 1,
+  "taskPollCount": 1,
+  "historicalPreparedSnapshotContextMatches": true,
+  "historicalAutomaticContextMatches": true,
+  "sourceProvenance": {
+    "currentValidatedSourceRevision": "74f8e11a37631848",
+    "pinnedSourceRevision": "74f8e11a37631848",
+    "pinnedRuntimeRevision": "4d3711875e7aa215",
+    "currentSourceMatchesPinnedPlan": true,
+    "nativeRuntimeMatchesPinnedPlan": true,
+    "originalArchiveFilesStillAvailable": false,
+    "recordedToolPackageSha256": "348f97a94f1dbc0740073e570680f7b061f93382cfcb5e9c918804c4c8038d3b"
+  }
+}

@@ -885,3 +885,103 @@ test('local preview attaches the session guard without changing the business req
   assert.equal(page.requestHeaders[0]['content-type'], 'application/json');
   assert.equal(Object.hasOwn(page.requests[0], 'contextId'), false);
 });
+
+for (const effect of ['read', 'artifact']) {
+  test(`a ${effect} action without a process omits process metadata`, async t => {
+    const fixture = structuredClone(reply('ok'));
+    delete fixture.process;
+    fixture.result.definition.components[0].actions.run.effect = effect;
+    const page = await client(t, fixture, undefined, {respond: () => structuredClone(fixture)});
+    page.button('Run').click(); await flush();
+    assert.equal(page.requests.length, 2);
+    const metadata = page.requests[1].metadata['aidp.a2app'];
+    assert.equal(Object.hasOwn(metadata, 'process'), false, 'a stateless action sent an empty process object');
+    assert.equal(typeof metadata.idempotencyKey, 'string');
+  });
+}
+
+function reviewedVersion(version, status = 'ok') {
+  const fixture = structuredClone(reply(status, version));
+  fixture.definitionRevision = 'release-' + version;
+  const action = fixture.result.definition.components[0].actions.run;
+  action.effect = 'process';
+  action.inputSchema = {properties: {item: {type: 'string'}}, required: ['item']};
+  const nodes = fixture.presentation.a2ui[0].surfaceUpdate.components;
+  nodes[0].component.Column.children.explicitList.unshift('item');
+  nodes.push({id: 'item', component: {Text: {text: {literalString: 'Item ' + version}}}});
+  nodes.find(node => node.id === 'run').component.Button.action.context = [
+    {key: 'item', value: {literalString: 'item-' + version}},
+  ];
+  return fixture;
+}
+
+test('an unseen background response cannot authorize the next human mutation', async t => {
+  const latest = deferred();
+  const page = await client(t, undefined, undefined, {respond: (_packet, count) =>
+    count === 1 ? reviewedVersion(1, 'accepted') : count === 2 ? latest.promise : reviewedVersion(2)});
+  await page.poll();
+  const notes = page.input('Notes'); notes.value = 'My draft'; notes.oninput(); notes.focus();
+  latest.resolve(reviewedVersion(2)); await flush();
+  assert.ok(page.target.textContent.includes('Item 1'));
+  assert.equal(page.target.textContent.includes('Item 2'), false);
+  page.button('Run').click(); await flush();
+  const request = page.requests[2];
+  assert.equal(request.data.userAction.context.item, 'item-1');
+  assert.equal(request.metadata['aidp.a2app'].definitionRevision, 'release-1');
+  assert.equal(request.metadata['aidp.a2app'].process.expectedStateVersion, 1);
+});
+
+test('a human mutation waiting for background status retains the version the user clicked', async t => {
+  const latest = deferred();
+  const page = await client(t, undefined, undefined, {respond: (_packet, count) =>
+    count === 1 ? reviewedVersion(1, 'accepted') : count === 2 ? latest.promise : reviewedVersion(2)});
+  await page.poll();
+  page.button('Run').click(); await flush();
+  assert.equal(page.requests.length, 2, 'the mutation raced the status read');
+  latest.resolve(reviewedVersion(2)); await flush();
+  const request = page.requests[2];
+  assert.equal(request.data.userAction.context.item, 'item-1');
+  assert.equal(request.metadata['aidp.a2app'].definitionRevision, 'release-1');
+  assert.equal(request.metadata['aidp.a2app'].process.expectedStateVersion, 1);
+});
+
+test('raw A2UI buttons omit blank optional fields and preserve required and explicit scalar values', async t => {
+  const fixture = structuredClone(reply('ok'));
+  fixture.result.definition.components[0].actions.run.inputSchema = {
+    properties: {count: {type: 'integer'}, note: {type: 'string', minLength: 2}, requiredCount: {type: 'integer'},
+      zero: {type: 'integer'}, approved: {type: 'boolean'}, choice: {type: 'string', enum: ['', 'keep']}},
+    required: ['requiredCount'],
+  };
+  const nodes = fixture.presentation.a2ui[0].surfaceUpdate.components;
+  nodes[0].component.Column.children.explicitList.unshift('count', 'note', 'required-count');
+  for (const [id, label, field] of [['count', 'Count', 'count'], ['note', 'Note', 'note'], ['required-count', 'Required count', 'requiredCount']])
+    nodes.push({id, component: {TextField: {label: {literalString: label}, text: {path: '/' + field, literalString: ''},
+      ...(field === 'note' ? {} : {textFieldType: 'number'})}}});
+  nodes.find(node => node.id === 'run').component.Button.action.context = [
+    ...['count', 'note', 'requiredCount'].map(key => ({key, value: {path: '/' + key}})),
+    {key: 'zero', value: {literalNumber: 0}}, {key: 'approved', value: {literalBoolean: false}},
+    {key: 'choice', value: {literalString: ''}},
+  ];
+  const page = await client(t, fixture, undefined, {respond: () => structuredClone(fixture)});
+  page.button('Run').click(); await flush();
+  assert.deepEqual(page.requests[1].data.userAction.context,
+    {requiredCount: '', zero: 0, approved: false, choice: ''});
+});
+
+test('a surface render failure keeps navigation available to refresh the invalid cached view', async t => {
+  const invalid = structuredClone(reply('ok'));
+  invalid.presentation.a2ui[0].surfaceUpdate.components = invalid.presentation.a2ui[0].surfaceUpdate.components
+    .filter(node => node.id !== 'notes');
+  const page = await client(t, invalid, undefined, {respond: (_packet, count) =>
+    structuredClone(count === 1 ? invalid : reply('ok', 2))});
+  const alert = walk(page.target).find(node => node.getAttribute('role') === 'alert');
+  assert.ok(alert, 'render failure did not expose an accessible error');
+  assert.match(alert.textContent, /Invalid A2UI component graph/);
+  assert.ok(page.button('Overview'), 'render failure removed refresh navigation');
+  page.button('Overview').click(); await flush();
+  assert.equal(page.requests.length, 2);
+  assert.equal(page.requests[1].componentId, 'overview');
+  assert.equal(page.requests[1].actionId, 'display');
+  assert.ok(page.input('Notes'), 'fresh valid surface was not rendered');
+  assert.equal(walk(page.target).some(node => node.getAttribute('role') === 'alert'), false);
+});

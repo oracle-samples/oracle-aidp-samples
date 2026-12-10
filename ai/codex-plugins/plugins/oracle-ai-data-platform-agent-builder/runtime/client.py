@@ -93,7 +93,7 @@ def main(argv=None):
                 raise ValueError('Agent initialization returned incomplete process state')
             packet['process'] = {'runId': process['runId'],
                 'expectedStateVersion': args.expected_version if args.expected_version is not None else process['stateVersion']}
-        elif action and action['effect'] != 'read':
+        elif action and action['effect'] == 'process':
             raise ValueError('This action requires process state, but agent initialization returned none')
         result = send(packet)
         deadline = time.monotonic() + 900

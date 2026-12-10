@@ -12,6 +12,20 @@ generated business Python or require a generated frontend for each agent.
 standard. It reuses A2A DataParts and A2UI 0.8 controls/events, adding business
 component discovery, contracts, typed actions and exact process/revision rules.
 
+**Client compatibility:** Generated A2App surfaces do not render in the platform's
+standard Agent Hub renderer. They require this sample's shared browser client.
+A separately integrated A2App view is not Agent Hub catalog compatibility.
+
+**Authoring support:** Native deployment qualification is Codex-only for now.
+The package includes a minimal Claude Code adapter for loading the same
+skill/helpers, but native AIDP deployment from Claude has not been qualified.
+See [the builder handoff](skills/aidp-agent-builder/references/builder-handoff.md)
+for that adapter's loading instructions and limits.
+
+A [recorded native-runtime qualification](docs/native-runtime-verification.md)
+includes deployment, typed actions, checkpoint progression and a fresh reconnect
+check, with its target-specific limits.
+
 ## How this relates to the existing samples
 
 | Existing sample | Reused foundation | What this builder adds |
@@ -185,6 +199,11 @@ input. Explain shows saved component contracts, registered tools and a graph der
 from the saved Python declarations, with node types and conditional routing.
 It works as the first browser link. Static inspection is not an execution trace
 or proof that the implementation satisfies every contract sentence.
+
+The local host serializes invocations for its active app behind one lock,
+including OCI CLI calls. A slow request can delay queued status reads, chat,
+clicks and **New app session**. This is a single-user local transport; a progress
+poll does not guarantee an immediate response while another call holds the lock.
 
 ## Change and republish
 
