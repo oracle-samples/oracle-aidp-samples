@@ -63,7 +63,7 @@ Otherwise, pick the right skill from this table and **invoke that skill**. Don't
 | "Google BigQuery", "BigQuery", "GBQ", `type=GOOGLE_BIGQUERY` | [`aidp-google-bigquery`](../aidp-google-bigquery/SKILL.md) — read-only ingestion and external catalogs |
 | "ADLS", "Azure Data Lake", "abfss" | [`aidp-azure-adls`](../aidp-azure-adls/SKILL.md) |
 | "S3", "AWS S3", "s3a" | [`aidp-aws-s3`](../aidp-aws-s3/SKILL.md) |
-| "Generic REST", "manifest URL", "manifest.path", "manifest.content", REST endpoint with manifest schema (Basic, OAuth2 or no auth) | [`aidp-rest-generic`](../aidp-rest-generic/SKILL.md) |
+| "Generic REST", "manifest URL", "manifest.file.path", "manifest.content", REST endpoint with manifest schema (Basic, OAuth2 or no auth) | [`aidp-rest-generic`](../aidp-rest-generic/SKILL.md) |
 | "Custom JDBC", "ClickHouse", "DuckDB", "SAP HANA", any DB without a dedicated skill | [`aidp-jdbc-custom`](../aidp-jdbc-custom/SKILL.md) |
 | ".xlsx", "Excel", "spreadsheet ingestion" | [`aidp-excel`](../aidp-excel/SKILL.md) |
 
