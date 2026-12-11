@@ -44,7 +44,12 @@ PR #46):
 * ``catalog.id``       — reference an existing AIDP external catalog by id
                          (replaces host/port/user/password)
 * ``manifest.path``    — workspace/volume path to a REST manifest file
-                         (alternative to ``manifest.url``)
+                         (alternative to ``manifest.url``; ``manifest.file.path``
+                         and inline ``manifest.content`` are the other two)
+
+GENERIC_REST ``auth.type`` is ``basic`` (``user.name``/``password``),
+``no.auth``, or ``oauth2`` (``oauth.access.token.url``, ``oauth.client``,
+``oauth.client.secret``, plus optional ``oauth.scope``/``oauth.grant``).
 """
 
 from __future__ import annotations

@@ -4,6 +4,12 @@ All notable changes to this plugin are documented here. The format follows [Keep
 
 ## [Unreleased]
 
+- `aidp-rest-generic` now matches the official `Read_Only_Ingestion_Connectors/REST.ipynb` sample.
+  It covers OAuth2 and `no.auth` as well as Basic (it used to say Basic only), adds the
+  `manifest.file.path` and inline `manifest.content` sources, and adds `auth.header`,
+  `fetch.size` and partitioned reads. `schema` is now documented as a path or resource in
+  the manifest (it used to say a Spark schema with `default`), and the broken sample link is
+  fixed. The unverified manifest field names and the `maxPageSize` paging claim are gone.
 - Security: the per-row live-test evidence files under `tests/live-results/` are no
   longer published; they recorded the test tenancy's identifiers and, in one row, a
   live Essbase credential. `RESULTS.md` keeps the scoreboard. Example hosts, buckets,
