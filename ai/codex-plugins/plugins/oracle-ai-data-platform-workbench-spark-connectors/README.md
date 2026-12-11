@@ -62,7 +62,7 @@ ai/codex-plugins/plugins/oracle-ai-data-platform-workbench-spark-connectors/.cod
 | `aidp-google-bigquery` ⭐ NEW | Google BigQuery (read-only) | `aidataplatform` (`type=GOOGLE_BIGQUERY`) | Service account (full JSON from AIDP secret) |
 | `aidp-azure-adls` | Azure ADLS Gen2 | Spark `abfss://` | OAuth client-credentials (Service Principal) |
 | `aidp-aws-s3` | Amazon S3 | Spark `s3a://` (runtime-loaded `hadoop-aws` + `aws-java-sdk-bundle`) | AWS access keys |
-| `aidp-rest-generic` | Any REST API with a manifest URL or Volume `manifest.path` | `aidataplatform` (`type=GENERIC_REST`) | HTTP Basic |
+| `aidp-rest-generic` | Any REST API with a manifest (`manifest.url`, workspace/Volume `manifest.file.path`, or inline `manifest.content`) | `aidataplatform` (`type=GENERIC_REST`) | HTTP Basic, OAuth2, or none |
 | `aidp-jdbc-custom` | Any DB with a JDBC driver | Spark `format("jdbc")` (runtime-loaded driver) | Driver-specific |
 | `aidp-excel` | `.xlsx` files in Volumes / Object Storage | stdlib `zipfile` + XML parser (no extra deps) | None (file-based) |
 
@@ -74,7 +74,7 @@ The new oracle-samples PR #46 introduced three patterns that are wired into ever
 |---|---|
 | `pushdown.sql` | Push a complete source SQL query at the database — replaces schema/table option building. Useful for joins, filters, derived columns, and bulk-table avoidance. |
 | `catalog.id` | Reference an existing AIDP external catalog connection by id — drops host/port/user/password from the option list. Pairs with three-part `spark.table()` / `saveAsTable()` for the cleanest read/write code. |
-| `manifest.path` | (REST only) Reference a manifest file by workspace/Volume path instead of HTTP URL. Lets manifests be hand-authored and version-pinned alongside the notebook. |
+| `manifest.file.path` | (REST only) Reference a manifest file by workspace/Volume path instead of HTTP URL. Lets manifests be hand-authored and version-pinned alongside the notebook. |
 
 ## How to use
 

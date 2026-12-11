@@ -704,7 +704,7 @@ def rest_generic_read() -> List[dict]:
     return [
         md(
             "# `aidp-rest-generic` live test — `aidataplatform` `type=GENERIC_REST`\n"
-            "Reads from any REST endpoint that publishes a `manifest.url`.\n",
+            "Reads from any REST endpoint described by a manifest (`manifest.url` here).\n",
         ),
         sys_path_setup(),
         code(
@@ -725,7 +725,7 @@ def rest_generic_read() -> List[dict]:
             "    type='GENERIC_REST',\n",
             "    user=os.environ['REST_USER'],\n",
             "    password=os.environ['REST_PASSWORD'],\n",
-            "    schema=os.environ.get('REST_SCHEMA', 'default'),\n",
+            "    schema=os.environ['REST_SCHEMA'],  # path/resource in the manifest\n",
             "    extra=extra,\n",
             ")\n",
         ),

@@ -43,8 +43,12 @@ PR #46):
                          host/schema/table option building
 * ``catalog.id``       — reference an existing AIDP external catalog by id
                          (replaces host/port/user/password)
-* ``manifest.path``    — workspace/volume path to a REST manifest file
-                         (alternative to ``manifest.url``)
+* ``manifest.file.path`` — workspace/volume path to a REST manifest file
+                          (alternatives: ``manifest.url`` or inline ``manifest.content``)
+
+GENERIC_REST ``auth.type`` is ``basic`` (``user.name``/``password``),
+``no.auth``, or ``oauth2`` client credentials (``oauth.access.token.url``,
+``oauth.client``, ``oauth.client.secret``, and optional ``oauth.scope``).
 """
 
 from __future__ import annotations
