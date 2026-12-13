@@ -9,8 +9,8 @@ All notable changes to this plugin are documented here. The format follows [Keep
   dead). It documents `basic`, `oauth2` (client credentials) and `no.auth`;
   the manifest sources `manifest.url`, `manifest.file.path` (Workspace and
   Volume files; documented as `manifest.path` since 0.5.0) and inline
-  `manifest.content`; `auth.header`, `fetch.size`, and manifest-driven
-  pagination for parallel reads with `partition.num` and `partition.upper`.
+  `manifest.content`; `auth.header`; and manifest-driven pagination for
+  parallel reads with `partition.num` and `partition.upper`.
 - `schema` for `GENERIC_REST` names a path in the manifest, not a Spark
   schema: `REST_SCHEMA` no longer defaults to `default` in `.env.example` and
   the `rest_generic_read` example. `.env.example` adds the `REST_OAUTH_*`

@@ -95,9 +95,7 @@ extra={
 
 Set `schema` to the exact key under the manifest's OpenAPI `paths` object, and set `api` to the operation's `operationId`.
 
-## Batching and parallel reads
-
-`fetch.size` sets how many records are read per batch.
+## Parallel reads
 
 For a parallel read, the manifest operation must declare the REST pagination parameters. Set `partition.num` and an integer `partition.upper` (the exclusive upper bound). The start comes from `derived.property.firstRowNumber` (row-offset pagination) or `derived.property.firstPageNumber` (page-number pagination). Page-number pagination also needs `derived.property.maximumPageSize`.
 
@@ -131,7 +129,6 @@ pagination_options = {
 | `schema` | Y | A path or resource in the manifest. It is not a Spark schema name |
 | `api` | Y | An operation name from the manifest |
 | `derived.property.<name>` | N | Values for path params, query params or headers |
-| `fetch.size` | N | Records per batch |
 | `partition.num` | N | Number of REST range partitions. |
 | `partition.upper` | Y for range partitioning | Exclusive integer row or page upper bound. |
 
