@@ -4,6 +4,17 @@ All notable changes to this plugin are documented here. The format follows [Keep
 
 ## [Unreleased]
 
+- `aidp-rest-generic` follows the official
+  `Read_Only_Ingestion_Connectors/REST.ipynb` sample (the old sample link was
+  dead). It documents `basic`, `oauth2` (client credentials) and `no.auth`;
+  the manifest sources `manifest.url`, `manifest.file.path` (Workspace and
+  Volume files; documented as `manifest.path` since 0.5.0) and inline
+  `manifest.content`; `auth.header`; and manifest-driven pagination for
+  parallel reads with `partition.num` and `partition.upper`.
+- `schema` for `GENERIC_REST` names a path in the manifest, not a Spark
+  schema: `REST_SCHEMA` no longer defaults to `default` in `.env.example` and
+  the `rest_generic_read` example. `.env.example` adds the `REST_OAUTH_*`
+  variables the OAuth2 example reads.
 - Security: the per-row live-test evidence files under `tests/live-results/` are no
   longer published; they recorded the test tenancy's identifiers and, in one row, a
   live Essbase credential. `RESULTS.md` keeps the scoreboard. Example hosts, buckets,
