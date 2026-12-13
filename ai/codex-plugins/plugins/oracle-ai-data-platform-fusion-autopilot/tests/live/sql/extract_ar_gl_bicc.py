@@ -7,7 +7,7 @@ PVO names: live-confirmed against demo-pod BICC catalog 2026-04-30.
 Output: bronze tables under fusion_catalog.bronze.*
 
 Pattern mirrors the official Oracle AIDP sample notebook
-(Read_Only_Ingestion_Connectors.ipynb) — uses the AIDP `aidataplatform` Spark
+(Read_Only_Ingestion_Connectors/Fusion_BICC.ipynb) — uses the AIDP `aidataplatform` Spark
 format handler with `fusion-bicc` connector.
 
 Requires the bundle's BICC env vars set in the AIDP secrets (or pass inline):

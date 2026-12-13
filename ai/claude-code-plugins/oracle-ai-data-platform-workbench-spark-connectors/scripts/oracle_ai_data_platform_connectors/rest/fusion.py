@@ -173,7 +173,7 @@ def read_bicc_via_aidp_format(
 
     This mirrors the official Oracle AIDP sample
     (oracle-samples/oracle-aidp-samples →
-    ``data-engineering/ingestion/Read_Only_Ingestion_Connectors.ipynb``):
+    ``data-engineering/ingestion/Read_Only_Ingestion_Connectors/Fusion_BICC.ipynb``):
 
         spark.read.format("aidataplatform")
             .option("type", "FUSION_BICC")

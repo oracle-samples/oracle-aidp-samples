@@ -1,7 +1,7 @@
 """Unit tests for the BICC extractor option-builder.
 
 Tests verify that the option dict matches the verbatim shape from the official
-Oracle AIDP sample notebook (`Read_Only_Ingestion_Connectors.ipynb`) and from
+Oracle AIDP sample notebook (`Read_Only_Ingestion_Connectors/Fusion_BICC.ipynb`) and from
 pdf1 Step 3 — without invoking Spark.
 """
 
@@ -23,7 +23,7 @@ class TestBuildOptionsDict:
             password="REDACTED",
             fusion_external_storage="my_external_storage",
         )
-        # Per pdf1 Step 3 + Read_Only_Ingestion_Connectors.ipynb:
+        # Per pdf1 Step 3 + Read_Only_Ingestion_Connectors/Fusion_BICC.ipynb:
         assert opts == {
             "type": "FUSION_BICC",
             "fusion.service.url": "https://my-pod.fa.us-phoenix-1.oraclecloud.com",

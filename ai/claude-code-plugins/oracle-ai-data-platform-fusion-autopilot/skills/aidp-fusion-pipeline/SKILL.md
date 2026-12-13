@@ -145,5 +145,5 @@ Mirrors pdf1 §"What Can You Do Once the Data is in Oracle AI Data Platform":
 - Sibling plugin (single-PVO connector): [`oracle-ai-data-platform-workbench-spark-connectors`](../../../oracle-ai-data-platform-workbench-spark-connectors/)
 - Official Oracle BICC blog: https://blogs.oracle.com/ai-data-platform/bring-fusion-data-into-oracle-ai-data-platform-workbench-using-bicc
 - Ateam blog (saas-batch path): https://www.ateam-oracle.com/how-to-extract-fusion-data-using-oracle-ai-data-platform
-- Official sample notebook: [`oracle-aidp-samples/data-engineering/ingestion/Read_Only_Ingestion_Connectors.ipynb`](../../../../data-engineering/ingestion/Read_Only_Ingestion_Connectors.ipynb)
+- Official sample notebook: [`oracle-aidp-samples/data-engineering/ingestion/Read_Only_Ingestion_Connectors/Fusion_BICC.ipynb`](https://github.com/oracle-samples/oracle-aidp-samples/blob/main/data-engineering/ingestion/Read_Only_Ingestion_Connectors/Fusion_BICC.ipynb)
 - OAC MCP Preview docs: https://docs.oracle.com/en/cloud/paas/analytics-cloud/acsdv/access-oracle-analytics-cloud-mcp-server-preview.html
