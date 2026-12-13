@@ -10,7 +10,7 @@ Reads a REST API into a Spark DataFrame. Read-only. The connector needs a **mani
 
 ## When to use
 - Any REST endpoint you have (or can write) a manifest for. Custom enterprise APIs are the usual case.
-- Mentioned: "Generic REST", "manifest URL", "manifest.file.path", "REST connector".
+- Mentioned: "Generic REST", "manifest URL", "manifest.file.path", "manifest.content", "REST connector".
 
 ## When NOT to use
 - For **Fusion ERP/HCM/SCM** REST → [`aidp-fusion-rest`](../aidp-fusion-rest/SKILL.md). Different shape (no manifest; ≤499/page paging).
@@ -38,7 +38,7 @@ opts = aidataplatform_options(
         "auth.type":    "basic",
         "api":          os.environ["REST_API"],          # operation name from the manifest
         # Each derived.property.<name> fills a path param, query param or header defined in the manifest:
-        "derived.property.orderNo": os.environ["REST_ORDER_NO"],
+        "derived.property.orderNo": os.environ["REST_PROP_orderNo"],
     },
 )
 df = spark.read.format(AIDP_FORMAT).options(**opts).load()
@@ -47,7 +47,7 @@ df.show(5)
 
 ## Read (OAuth2)
 
-Use `auth.type=oauth2` for the client credentials grant (`CLIENT_CREDENTIALS`). Keep the client secret in a credential store or environment variable. For the token request, `oauth.client.auth.type` defaults to `HEADER`. Set it to `BODY` if your token endpoint expects the client ID and secret in the form body.
+Use `auth.type=oauth2` for the client credentials grant (`CLIENT_CREDENTIALS`). Keep the client secret in a credential store or environment variable, never in the notebook. For the token request, `oauth.client.auth.type` defaults to `HEADER`. Set it to `BODY` if your token endpoint expects the client ID and secret in the form body.
 
 ```python
 opts = aidataplatform_options(
@@ -83,24 +83,25 @@ Set exactly one of these:
 
 ```python
 extra={
-    "base.url":      os.environ["REST_BASE_URL"],
+    "base.url":           os.environ["REST_BASE_URL"],
     "manifest.file.path": "/Volumes/default/connectors/rest-manifests/orders_manifest.json",
-    "auth.type":     "basic",
-    "api":           "searchOrders",
+    "auth.type":          "basic",
+    "api":                "searchOrders",
     "derived.property.fromDate": "2025-01-01",
     "derived.property.toDate":   "2025-12-31",
     "derived.property.status":   "OPEN",
 }
 ```
 
-Set `schema` to the exact key under OpenAPI `paths` and `api` to the operation’s `operationId`.
+Set `schema` to the exact key under the manifest's OpenAPI `paths` object, and set `api` to the operation's `operationId`.
 
 ## Batching and parallel reads
 
-- `fetch.size`: how many records are read per batch.
-For a parallel read, the manifest operation must declare the REST pagination parameters. Set `partition.num` and an integer `partition.upper`. The planner uses the manifest-derived `firstRowNumber` or `firstPageNumber` as the lower bound. Page-number pagination also needs `maximumPageSize`.
+`fetch.size` sets how many records are read per batch.
 
-For a row-offset API whose operation declares these pagination parameters, add the following entries to `extra` in the read example. Use the actual query parameter names and bounds for your API.
+For a parallel read, the manifest operation must declare the REST pagination parameters. Set `partition.num` and an integer `partition.upper` (the exclusive upper bound). The start comes from `derived.property.firstRowNumber` (row-offset pagination) or `derived.property.firstPageNumber` (page-number pagination). Page-number pagination also needs `derived.property.maximumPageSize`.
+
+For a row-offset API whose operation declares these pagination parameters, add the following entries to the `extra` dict of the read example. Use the actual query parameter names and bounds for your API.
 
 ```python
 pagination_options = {
@@ -125,13 +126,14 @@ pagination_options = {
 | `oauth.access.token.url`, `oauth.client`, `oauth.client.secret` | Y for `oauth2` | Uses the `CLIENT_CREDENTIALS` grant. |
 | `oauth.scope` | N | Scope requested from the OAuth2 token endpoint. |
 | `oauth.client.auth.type` | N | Send client credentials in `HEADER` (default) or `BODY`. |
+| `oauth.grant` | N | `CLIENT_CREDENTIALS` (default). |
 | `auth.header` | N | Optional authentication header name for HTTP Basic. |
 | `schema` | Y | A path or resource in the manifest. It is not a Spark schema name |
 | `api` | Y | An operation name from the manifest |
 | `derived.property.<name>` | N | Values for path params, query params or headers |
 | `fetch.size` | N | Records per batch |
 | `partition.num` | N | Number of REST range partitions. |
-| `partition.upper` | Required for range partitioning | Exclusive integer row or page upper bound. |
+| `partition.upper` | Y for range partitioning | Exclusive integer row or page upper bound. |
 
 ## Gotchas
 - **Read-only.** The connector has no write path back to the API.
