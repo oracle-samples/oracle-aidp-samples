@@ -299,7 +299,7 @@ def fusion_bicc_to_dataframe() -> List[dict]:
     return [
         md(
             "# `aidp-fusion-bicc` live test — AIDP `aidataplatform` format (BICC PVO → Spark)\n",
-            "**Live-test row 10.** Uses AIDP's built-in `spark.read.format('aidataplatform')` connector — matches the official Oracle AIDP sample at `oracle-samples/oracle-aidp-samples` (`Read_Only_Ingestion_Connectors.ipynb`). The connector triggers the BICC extract, polls for completion, and reads the resulting CSVs from OCI Object Storage internally.\n",
+            "**Live-test row 10.** Uses AIDP's built-in `spark.read.format('aidataplatform')` connector — matches the official Oracle AIDP sample at `oracle-samples/oracle-aidp-samples` (`Read_Only_Ingestion_Connectors/Fusion_BICC.ipynb`). The connector triggers the BICC extract, polls for completion, and reads the resulting CSVs from OCI Object Storage internally.\n",
         ),
         sys_path_setup(),
         code(

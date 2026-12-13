@@ -347,7 +347,7 @@ the tenant's live BICC console.
 - **Sibling plugin** (single-PVO connector skill): `oracle-ai-data-platform-workbench-spark-connectors`.
 - **Official Oracle BICC blog**: https://blogs.oracle.com/ai-data-platform/bring-fusion-data-into-oracle-ai-data-platform-workbench-using-bicc
 - **Ateam saas-batch blog**: https://www.ateam-oracle.com/how-to-extract-fusion-data-using-oracle-ai-data-platform
-- **Official sample notebook**: `Read_Only_Ingestion_Connectors.ipynb` from the Oracle AIDP samples repository.
+- **Official sample notebook**: `Read_Only_Ingestion_Connectors/Fusion_BICC.ipynb` from the Oracle AIDP samples repository.
 - **OAC MCP Preview**: https://docs.oracle.com/en/cloud/paas/analytics-cloud/acsdv/access-oracle-analytics-cloud-mcp-server-preview.html
 - **OAC MCP Server announcement**: https://blogs.oracle.com/analytics/oracle-analytics-cloud-mcp-server-bridging-enterprise-analytics-and-ai
 - **Modernize SAP with AIDP + Fusion**: https://docs.oracle.com/en/solutions/modernize-sap-aidp-fusion/

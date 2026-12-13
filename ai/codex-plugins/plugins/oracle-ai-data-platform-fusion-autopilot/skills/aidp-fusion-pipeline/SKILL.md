@@ -155,5 +155,5 @@ Mirrors pdf1 §"What Can You Do Once the Data is in Oracle AI Data Platform":
   `$aidp-essbase` Skill when that plugin is installed.
 - Official Oracle BICC blog: https://blogs.oracle.com/ai-data-platform/bring-fusion-data-into-oracle-ai-data-platform-workbench-using-bicc
 - Ateam blog (saas-batch path): https://www.ateam-oracle.com/how-to-extract-fusion-data-using-oracle-ai-data-platform
-- Official sample notebook: `oracle-aidp-samples/data-engineering/ingestion/Read_Only_Ingestion_Connectors.ipynb` (not bundled)
+- Official sample notebook: `oracle-aidp-samples/data-engineering/ingestion/Read_Only_Ingestion_Connectors/Fusion_BICC.ipynb` (not bundled)
 - OAC MCP Preview docs: https://docs.oracle.com/en/cloud/paas/analytics-cloud/acsdv/access-oracle-analytics-cloud-mcp-server-preview.html

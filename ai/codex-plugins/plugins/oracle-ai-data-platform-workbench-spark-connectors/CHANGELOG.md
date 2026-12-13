@@ -24,6 +24,10 @@ All notable changes to this plugin are documented here. The format follows [Keep
   as its default example.
 - Security: the `aidp-aws-s3` and `aidp-postgresql` skills verify the SHA-256 of the
   runtime-loaded JARs.
+- Docs: references to the removed `Read_Only_Ingestion_Connectors.ipynb` sample now point at
+  the per-source notebooks in `data-engineering/ingestion/Read_Only_Ingestion_Connectors/`
+  (`Fusion_BICC.ipynb` for `aidp-fusion-bicc`, its example notebook, `.env.example` and the
+  `read_bicc_via_aidp_format()` docstring; `MySQL_HeatWave.ipynb` for `aidp-mysql`).
 
 ## [0.8.0] — 2026-10-19
 

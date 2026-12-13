@@ -4,6 +4,11 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+### Fixed — official sample notebook reference
+- The README, the `aidp-fusion-pipeline` skill and the BICC extractor docstrings named
+  `Read_Only_Ingestion_Connectors.ipynb`, which no longer exists. They now point at
+  `data-engineering/ingestion/Read_Only_Ingestion_Connectors/Fusion_BICC.ipynb`.
+
 ### Fixed — first-run preflight for a missing catalog or a mis-keyed credential
 - **A missing catalog now stops `bootstrap` and `run` before dispatch.** The
   catalog in `bundle.yaml` → `aidp.catalog` is an admin prerequisite (runs
@@ -217,7 +222,7 @@ All notable changes to this project are documented here.
 Phase 1 deliverable per [PLAN](../../../.codex/plans/oracle-ai-data-platform-fusion-autopilot.md): core BICC path + Supplier Extract.
 
 ### Achieved
-- BICC extractor for `FscmTopModelAM.SupplierExtractPVO` mirroring [`oracle-aidp-samples/data-engineering/ingestion/Read_Only_Ingestion_Connectors.ipynb`](../../../data-engineering/ingestion/Read_Only_Ingestion_Connectors.ipynb)
+- BICC extractor for `FscmTopModelAM.SupplierExtractPVO` mirroring [`oracle-aidp-samples/data-engineering/ingestion/Read_Only_Ingestion_Connectors/Fusion_BICC.ipynb`](../../../../data-engineering/ingestion/Read_Only_Ingestion_Connectors/Fusion_BICC.ipynb)
 - GL trio (Journal Lines, Period Balances, Chart of Accounts)
 - `dim_account` + `dim_calendar` + `dim_supplier`
 - Bootstrap probe (BICC role, External Storage profile, IAM policy)

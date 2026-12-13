@@ -6,7 +6,7 @@ allowed-tools: Read, Write, Edit, Bash
 
 # `aidp-fusion-bicc` — Fusion BICC bulk extract → Spark
 
-Mirrors the official Oracle AIDP sample at [oracle-samples/oracle-aidp-samples → `data-engineering/ingestion/Read_Only_Ingestion_Connectors.ipynb`](https://github.com/oracle-samples/oracle-aidp-samples/blob/main/data-engineering/ingestion/Read_Only_Ingestion_Connectors.ipynb), which routes BICC through AIDP's built-in `aidataplatform` format handler.
+Mirrors the official Oracle AIDP sample at [oracle-samples/oracle-aidp-samples → `data-engineering/ingestion/Read_Only_Ingestion_Connectors/Fusion_BICC.ipynb`](https://github.com/oracle-samples/oracle-aidp-samples/blob/main/data-engineering/ingestion/Read_Only_Ingestion_Connectors/Fusion_BICC.ipynb), which routes BICC through AIDP's built-in `aidataplatform` format handler.
 
 ## When to use
 - User wants a **bulk** extract from Fusion (millions of rows, daily snapshots, full-table loads).
@@ -102,5 +102,5 @@ print("rows:", df.count())
 
 ## References
 - Helpers: [scripts/oracle_ai_data_platform_connectors/rest/fusion.py](../../scripts/oracle_ai_data_platform_connectors/rest/fusion.py)
-- Official Oracle AIDP sample: [Read_Only_Ingestion_Connectors.ipynb](https://github.com/oracle-samples/oracle-aidp-samples/blob/main/data-engineering/ingestion/Read_Only_Ingestion_Connectors.ipynb)
+- Official Oracle AIDP sample: [Read_Only_Ingestion_Connectors/Fusion_BICC.ipynb](https://github.com/oracle-samples/oracle-aidp-samples/blob/main/data-engineering/ingestion/Read_Only_Ingestion_Connectors/Fusion_BICC.ipynb)
 - BICC docs: https://docs.oracle.com/en/cloud/saas/applications-common/24a/oafsm/

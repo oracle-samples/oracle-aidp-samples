@@ -2,7 +2,7 @@
 
 Single canonical entry point: :func:`extract_pvo`, which composes the
 ``aidataplatform`` Spark format options exactly as documented in
-``oracle-aidp-samples/data-engineering/ingestion/Read_Only_Ingestion_Connectors.ipynb``
+``oracle-aidp-samples/data-engineering/ingestion/Read_Only_Ingestion_Connectors/Fusion_BICC.ipynb``
 and pdf1 Step 3:
 
 .. code-block:: python
