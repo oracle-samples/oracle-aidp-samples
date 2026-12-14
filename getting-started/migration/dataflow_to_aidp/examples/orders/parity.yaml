@@ -1,0 +1,9 @@
+test_root: oci://sample-test@example/verification/orders
+outputs:
+  - name: orders
+    format: parquet
+    argument_index: 3
+    reference: oci://sample-reference@example/orders
+imports:
+  sample-pricing: [sample_pricing]
+  sample-units: [sample_units]
