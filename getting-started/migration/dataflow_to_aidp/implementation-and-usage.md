@@ -25,7 +25,7 @@ Choose the scope for the whole job. Within that scope, the planner decides how t
 
 ## Collect the inputs
 
-Start from a successful Data Flow run with a retained output you can read. Save its JSON export and the exact script and ZIP it submitted. For a full deployment, install the sample with its cloud dependencies in the virtual environment. These commands run from `getting-started/migration/dataflow_to_aidp`. Set `DF_PROFILE`, `DF_REGION` and `DF_RUN_ID` for the source run and `AIDP_PROFILE` and `AIDP_REGION` for the destination.
+Start from a successful Data Flow run with a retained output you can read. Save its JSON export and the exact script and ZIP it submitted. These commands run from `getting-started/migration/dataflow_to_aidp`. Set `DF_PROFILE`, `DF_REGION` and `DF_RUN_ID` for the source run and `AIDP_PROFILE` and `AIDP_REGION` for the destination. If your OCI CLI profile uses a session token, run `export OCI_CLI_AUTH=security_token` before the reads.
 
 ```bash
 python -m pip install '.[apply]'
@@ -34,7 +34,18 @@ oci data-flow run get --run-id "$DF_RUN_ID" --profile "$DF_PROFILE" \
   --region "$DF_REGION" --output json > work/run.json
 ```
 
-Use the exported `file-uri` and `archive-uri` to collect the source objects from their buckets. In the commands below, `SCRIPT` and `ARCHIVE` are local paths to those files. The Object Storage reads and Data Flow lookup use the OCI CLI. API-key and session-token profiles are supported. For OCI CLI reads with a session token, select its authentication mode with `OCI_CLI_AUTH=security_token`.
+Read `data.file-uri` and `data.archive-uri` in the export to locate the submitted files. For a URI of the form `oci://bucket@namespace/path/to/object`, the object name is the full path after the first slash, with any URL escapes decoded. Set the bucket, namespace and object name for each file below, and set each region to the region of that bucket. For a run with architecture-specific archives, select the ZIP used by the reference run that matches the target architecture.
+
+```bash
+SCRIPT="work/$(basename "$SCRIPT_OBJECT")"
+ARCHIVE=work/archive.zip
+oci os object get --namespace-name "$SCRIPT_NAMESPACE" --bucket-name "$SCRIPT_BUCKET" \
+  --name "$SCRIPT_OBJECT" --file "$SCRIPT" --profile "$DF_PROFILE" --region "$SCRIPT_REGION"
+oci os object get --namespace-name "$ARCHIVE_NAMESPACE" --bucket-name "$ARCHIVE_BUCKET" \
+  --name "$ARCHIVE_OBJECT" --file "$ARCHIVE" --profile "$DF_PROFILE" --region "$ARCHIVE_REGION"
+```
+
+Use the script and archive bytes from the reference run for both `plan` and `apply`. If the objects have changed since that run, use the retained copies or specify their original Object Storage version IDs when downloading them.
 
 Describe the target in `work/target.yaml`. Replace the placeholders below with existing resource identifiers and a writable workspace folder. Set the Python and Spark versions to the values on your cluster. If a dependency is already present at the same version on all nodes, list it under `provided_packages`. Add `supported_tags` from the target when the archive contains native wheels.
 
@@ -124,4 +135,4 @@ When the Data Flow submission specifies `spark.sql.session.timeZone`, a notebook
 | Rebuild wheels and deploy a job | [Artifact preparation](df2aidp/artifacts.py), [deployment](df2aidp/apply.py), [notebook launcher](df2aidp/notebook.py) |
 | Bind outputs and record the comparison | [Parity case](df2aidp/parity.py), [verification](df2aidp/verify.py), [Spark runtime checks](df2aidp/verify_runtime.py) |
 
-For an offline walkthrough with a complete archive builder, run export and verification case, use the [order-pricing example](README.md#try-the-order-pricing-example).
+For runnable applications with synthetic inputs, open the worked examples. Each entry links to its Python script, the complete archive inventory, and a local output check. [Worked examples](examples/README.md)

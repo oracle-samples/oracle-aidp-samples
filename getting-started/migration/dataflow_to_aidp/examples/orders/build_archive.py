@@ -1,4 +1,10 @@
-"""Build a deterministic dependency archive for the offline order-pricing example."""
+"""Build the dependency archive shared by orders.py and timestamps.py.
+
+Package sample_pricing.py and sample_units.py with each distribution's METADATA,
+WHEEL and RECORD. Include the original sample_units wheel in python/lib/user/.
+archive-contents.txt lists the nine ZIP members. Submit each entry script and
+its JSON input separately.
+"""
 
 import argparse
 import base64
@@ -68,6 +74,6 @@ def build(destination):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("destination", type=Path, help="Output path for the example archive.zip")
     print(build(parser.parse_args().destination))

@@ -1,4 +1,11 @@
-"""Read order lines from JSON and write totals as Parquet."""
+"""Read order lines from input.jsonl and write one Parquet row per line.
+
+Submit orders.py as the entry script. Its archive.zip supplies sample_pricing.py
+and sample_units.py under python/lib/python3.11/site-packages/ and the original
+sample_units wheel under python/lib/user/. See archive-contents.txt beside this
+script for the full member list. build_archive.py builds the ZIP from those two
+modules. Each row keeps its order ID, including repeated IDs.
+"""
 
 import argparse
 
@@ -7,7 +14,7 @@ from sample_pricing import total_cents
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--input", required=True)
     parser.add_argument("--output", required=True)
     args = parser.parse_args()

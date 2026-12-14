@@ -1,0 +1,6 @@
+{"event_id":"A1","instant":"2024-02-01T00:15:00Z","quantity":2,"unit_price_cents":125}
+{"event_id":"A2","instant":"2024-03-10T09:59:59Z","quantity":1,"unit_price_cents":90}
+{"event_id":"A3","instant":"2024-03-10T10:00:00Z","quantity":3,"unit_price_cents":50}
+{"event_id":"A4","instant":"2024-11-03T08:30:00Z","quantity":2,"unit_price_cents":110}
+{"event_id":"A5","instant":"2024-11-03T09:30:00Z","quantity":4,"unit_price_cents":55}
+{"event_id":"A6","instant":"2024-07-01T06:59:59Z","quantity":1,"unit_price_cents":300}

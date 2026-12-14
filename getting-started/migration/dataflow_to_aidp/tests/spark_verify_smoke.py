@@ -1,4 +1,10 @@
-"""Run with spark-submit on two disposable executors. Only the driver needs the helper file."""
+"""Check driver and executor imports and Parquet comparisons with local test data.
+
+Run this script with spark-submit on two disposable executors. It calls
+df2aidp/verify_runtime.py on the driver, probes the packaging library installed
+on each node, and creates its own sample rows in temporary directories.
+This example uses the Spark environment directly and requires no archive.zip.
+"""
 
 import base64
 import importlib.metadata

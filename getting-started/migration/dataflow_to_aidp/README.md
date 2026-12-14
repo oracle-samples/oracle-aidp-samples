@@ -24,7 +24,9 @@ The plan is saved to `work/notebook/plan.json`. For this archive it reports two 
 | `sample-units==1.0.0` | The original Python wheel matches the target and the copy installed in the archive. | Reuse the wheel. |
 | `sample-pricing==1.0.0` | The installed Python module has a complete distribution record with file hashes. | Reconstruct a wheel. |
 
-The original script multiplies quantities by unit prices in cents. The three example order lines produce `(A, 250)`, `(B, 120)` and `(B, 120)`. The repeated line makes a duplicate lost during replay visible in the comparison. [Original script](examples/orders/orders.py) · [Input rows](examples/orders/input.jsonl) · [Verification case](examples/orders/parity.yaml)
+The original script multiplies quantities by unit prices in cents. The three example order lines produce `(A, 250)`, `(B, 120)` and `(B, 120)`. The repeated line makes a duplicate lost during replay visible in the comparison. [Original script](examples/orders/orders.py) · [Input rows](examples/orders/input.jsonl) · [Archive inventory](examples/orders/archive-contents.txt) · [Verification case](examples/orders/parity.yaml)
+
+The timestamp example uses the same libraries and adds a local date and time to each order. Its six input rows cross midnight and both Los Angeles daylight-saving transitions. The worked examples link each script to its archive, its expected rows and the commands that check them. [Worked examples](examples/README.md)
 
 ## Use your own Data Flow run
 
