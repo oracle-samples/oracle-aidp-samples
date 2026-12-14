@@ -2,8 +2,8 @@
 
 Submit orders.py as the entry script. Its archive.zip supplies sample_pricing.py
 and sample_units.py under python/lib/python3.11/site-packages/ and the original
-sample_units wheel under python/lib/user/. See archive-contents.txt beside this
-script for the full member list. build_archive.py builds the ZIP from those two
+sample_units wheel under python/lib/user/. See the [archive inventory](archive-contents.txt)
+for the full member list. build_archive.py builds the ZIP from those two
 modules. Each row keeps its order ID, including repeated IDs.
 """
 

@@ -1,0 +1,4 @@
+{"sample_id":"H01","actual":11.0,"prediction":10.0,"absolute_error":1.0}
+{"sample_id":"H02","actual":28.0,"prediction":30.0,"absolute_error":2.0}
+{"sample_id":"H03","actual":10.0,"prediction":10.0,"absolute_error":0.0}
+{"sample_id":"H04","actual":33.0,"prediction":30.0,"absolute_error":3.0}

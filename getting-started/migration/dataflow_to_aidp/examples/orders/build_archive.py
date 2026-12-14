@@ -34,13 +34,14 @@ def zip_bytes(files):
     return output.getvalue()
 
 
-def distribution(module, requirements=()):
-    dist_info = f"{module}-{VERSION}.dist-info"
-    metadata = ["Metadata-Version: 2.1", "Name: " + module.replace("_", "-"),
-                "Version: " + VERSION, "Requires-Python: >=3.9"]
+def installed_files(name, version, payload, requirements=()):
+    """Add wheel metadata and a hashed RECORD to a sample's Python files."""
+    dist_info = f"{name}-{version}.dist-info"
+    metadata = ["Metadata-Version: 2.1", "Name: " + name.replace("_", "-"),
+                "Version: " + version, "Requires-Python: >=3.9"]
     metadata.extend("Requires-Dist: " + item for item in requirements)
     files = {
-        module + ".py": (HERE / (module + ".py")).read_bytes(),
+        **payload,
         dist_info + "/METADATA": ("\n".join(metadata) + "\n").encode(),
         dist_info + "/WHEEL": f"Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: {TAG}\n".encode(),
     }
@@ -53,6 +54,11 @@ def distribution(module, requirements=()):
     writer.writerow([record, "", ""])
     files[record] = lines.getvalue().encode()
     return files
+
+
+def distribution(module, requirements=()):
+    filename = module + ".py"
+    return installed_files(module, VERSION, {filename: (HERE / filename).read_bytes()}, requirements)
 
 
 def build(destination):

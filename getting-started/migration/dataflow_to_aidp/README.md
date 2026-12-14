@@ -28,6 +28,8 @@ The original script multiplies quantities by unit prices in cents. The three exa
 
 The timestamp example uses the same libraries and adds a local date and time to each order. Its six input rows cross midnight and both Los Angeles daylight-saving transitions. The worked examples link each script to its archive, its expected rows and the commands that check them. [Worked examples](examples/README.md)
 
+To try native wheels, a reconstructed application package or a Python library backed by a JVM JAR, use the six additional archive recipes. They cover two NumPy versions, CSV to Parquet, random forest, GraphFrames and the OCI SDK Success model. Each recipe includes synthetic data and a complete inventory of its ZIP. [Build and replay a sample](examples/README.md#prepare-and-replay-a-sample)
+
 ## Use your own Data Flow run
 
 Choose the Python library scope during `plan`. Use `cluster` to share packages across workloads on the cluster, or `notebook` to give the notebook its own dependencies. When your plan is ready, `apply` creates an unscheduled AIDP job for the original script. Then `verify` checks driver and executor imports and compares the replay’s test output with your recorded Data Flow output. The guide includes the target profile, output bindings and commands for all three steps. [Implementation and usage guide](implementation-and-usage.md)

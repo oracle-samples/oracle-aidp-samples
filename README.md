@@ -61,6 +61,11 @@ Foundational examples to help you get up and running on AIDP Workbench.
 |---|---|
 | [Migrate a Python Data Flow Job to AIDP](getting-started/migration/dataflow_to_aidp/README.md) | Migrate a Python batch job from OCI Data Flow, check imports on the AIDP driver and executors, and compare the replay output with the reference run. |
 | [Replay Timestamped Orders](getting-started/migration/dataflow_to_aidp/examples/README.md#timestamp-sensitive-orders) | Compare six timestamped orders in two Spark session time zones and see how the choice affects Parquet output. |
+| [Compare Two NumPy Versions](getting-started/migration/dataflow_to_aidp/examples/README.md#two-numpy-versions) | Run the same orders with NumPy 1.26.4 and 2.2.6 and compare the scalar result type. |
+| [Convert Invoice CSV to Parquet](getting-started/migration/dataflow_to_aidp/examples/README.md#csv-to-parquet) | Convert 100 synthetic invoice lines with pandas and Arrow and compare every output row. |
+| [Reconstruct a Random Forest Helper](getting-started/migration/dataflow_to_aidp/examples/README.md#random-forest) | Reconstruct an application wheel and use it to score predictions from a Spark ML random forest. |
+| [Calculate GraphFrames Degrees](getting-started/migration/dataflow_to_aidp/examples/README.md#graphframes) | Pair the GraphFrames Python binding with its Spark 3.5 JAR and count edges at each stop. |
+| [Replay the OCI SDK Success Model](getting-started/migration/dataflow_to_aidp/examples/README.md#success-model) | Build a ten-package AMD64 archive and check how the OCI SDK serializes six synthetic messages. |
 | [Migrate Files from Databricks to AIDP](getting-started/migration/databricks_to_aidp/recursive-files-to-aidp.ipynb) | Recursively export notebooks and files from a Databricks workspace to AIDP using the `databricks-sdk` library. |
 | [Download from Git to AIDP](getting-started/migration/git_download_and_extract_to_aidp.ipynb) | Download notebooks and files from a Git repository as a ZIP archive and extract them directly into an AIDP workspace volume. |
 

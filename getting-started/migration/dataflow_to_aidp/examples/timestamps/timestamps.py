@@ -3,7 +3,7 @@
 Submit timestamps.py with its own input.jsonl. The dependency ZIP is built by
 ../orders/build_archive.py. It contains sample_pricing.py, sample_units.py,
 their distribution metadata and the original sample_units wheel. The exact
-member paths are in ../orders/archive-contents.txt. expected.csv lists the
+member paths are in the [archive inventory](../orders/archive-contents.txt). expected.csv lists the
 output for UTC and America/Los_Angeles.
 """
 
