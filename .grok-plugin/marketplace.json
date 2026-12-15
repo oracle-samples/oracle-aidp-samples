@@ -1,0 +1,16 @@
+{
+  "name": "oracle-aidp-grok",
+  "owner": {
+    "name": "Oracle AI Data Platform"
+  },
+  "description": "Oracle AI Data Platform plugins for Grok Build.",
+  "plugins": [
+    {
+      "name": "oracle-aidp",
+      "source": "./ai/grok-plugins/oracle-aidp",
+      "description": "Install, configure, and operate Oracle AI Data Platform with Grok Build.",
+      "category": "data",
+      "version": "1.0.0"
+    }
+  ]
+}

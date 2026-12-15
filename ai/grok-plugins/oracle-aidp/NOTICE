@@ -1,0 +1,23 @@
+Oracle AI Data Platform
+Grok Build plugin
+
+Copyright (c) 2026 Oracle and/or its affiliates. Licensed under the Universal
+Permissive License (UPL), Version 1.0; see the LICENSE file.
+
+The skills, references, commands, and helper scripts in this plugin are the
+same as the Oracle AI Data Platform plugin for Codex and Claude Code published
+in https://github.com/oracle/aidataplatform-sdk (plugins/aidp, release branch
+release/aidp-plugin-20261109-000000, commit d5f91e43), packaged for Grok Build.
+
+The plugin uses the AIDP CLI, the AIDP Python client, and the OCI CLI installed
+on the user's machine; those packages remain subject to their own license and
+notice files.
+
+Trademarks
+
+Oracle and Java are registered trademarks of Oracle and/or its affiliates.
+Other names may be trademarks of their respective owners. Grok and xAI are
+trademarks of X.AI Corp. Claude is a trademark of Anthropic, PBC. OpenAI and
+Codex are trademarks of OpenAI. Third-party names are used only to identify
+the products this plugin works with; it is not affiliated with, sponsored by,
+or endorsed by X.AI Corp., Anthropic, PBC, or OpenAI.

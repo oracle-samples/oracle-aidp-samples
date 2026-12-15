@@ -327,6 +327,7 @@ Agent Skills (`SKILL.md` packages) that give AI coding agents product-specific, 
 | Sample | Description |
 |---|---|
 | [Claude Code Plugins for AIDP](ai/claude-code-plugins/README.md) | Anthropic Claude Code plugins published by the Oracle AIDP team. Includes Ask AIDP for 43-tool Workbench operations through `aidp-cli`, signed REST, and native SDK clients, plus connector, engineering, migration, and Fusion-to-OAC workflow plugins. |
+| [Grok Build Plugins for AIDP](ai/grok-plugins/README.md) | xAI Grok Build plugins for AIDP. Includes the Oracle AI Data Platform plugin, which sets up the AIDP CLI, signs in to OCI, and manages workspaces, clusters, notebooks, workflows, catalogs, and other resources, with confirmation before chargeable, destructive, or credential changes. |
 
 ---
 
