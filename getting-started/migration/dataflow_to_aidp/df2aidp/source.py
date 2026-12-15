@@ -2,8 +2,10 @@
 
 import hashlib
 import json
+import os
 import re
 import shlex
+import shutil
 import subprocess
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
@@ -51,7 +53,17 @@ def configured_time_zone(resource):
 
 
 def oci_read(options, command):
-    args = ["oci", *command, "--output", "json"]
+    # Search explicit PATH directories. Windows can otherwise prepend the working directory.
+    executable = None
+    program = "oci.exe" if os.name == "nt" else "oci"
+    for directory in os.get_exec_path():
+        if os.path.isabs(directory) and not (os.name == "nt" and Path(directory).resolve() == Path.cwd()):
+            executable = shutil.which(os.path.join(directory, program))
+            if executable:
+                break
+    if not executable:
+        raise ValueError("Install the OCI CLI on PATH or supply exported JSON and local artifacts.")
+    args = [executable, *command, "--output", "json"]
     for name in ("profile", "region"):
         if getattr(options, name):
             args.extend(["--" + name, getattr(options, name)])
@@ -245,15 +257,24 @@ def submission(options, target):
         raise ValueError("Expected a Data Flow configuration object.")
     for key in sorted(conf_keys.intersection(configuration)):
         external.append(f"Inspect dependencies referenced outside the ZIP by {key}.")
+    handled = conf_keys | {SESSION_TIME_ZONE, "spark.customer.archive.amd", "spark.customer.archive.arm"}
+    for key in sorted(configuration.keys() - handled):
+        external.append(f"Spark setting {key} is not migrated. Review it for the target session or cluster.")
     execute = effective.get("execute") or ""
     if not isinstance(execute, str):
         raise ValueError("Expected a string for Data Flow execute.")
     source["spark_configuration"] = {SESSION_TIME_ZONE: configured_time_zone(effective)}
     tokens = shlex.split(execute)
+    previous = None
     for token in tokens:
+        if object_reference(token) and token.lower().endswith(".py"):
+            break
         key = token.removeprefix("--conf=").split("=", 1)[0]
         if key in flags or key in conf_keys:
             external.append(f"Inspect dependencies referenced outside the ZIP by {key}.")
+        elif (previous == "--conf" or token.startswith("--conf=")) and key not in handled and "=" in token:
+            external.append(f"Spark setting {key} is not migrated. Review it for the target session or cluster.")
+        previous = token
     return source, unsupported, sorted(set(external))
 
 

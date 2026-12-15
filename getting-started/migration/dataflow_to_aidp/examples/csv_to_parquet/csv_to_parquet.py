@@ -1,7 +1,7 @@
 """Convert 100 synthetic invoice lines to typed Parquet using an Arrow-backed pandas UDF.
 
 Submit csv_to_parquet.py with input.csv. The ZIP supplies NumPy, pandas,
-PyArrow and their Python dependencies. [Full archive inventory](archive-contents.txt).
+PyArrow and their Python dependencies. [Archive inventory](archive-inventory.md).
 expected.jsonl records all 100 output rows, including one repeated line.
 """
 

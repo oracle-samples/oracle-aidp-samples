@@ -2,7 +2,7 @@
 
 Submit this script separately from either dependency ZIP. Each ZIP contains
 one native NumPy wheel and its installed files. See the inventories for
-[NumPy 1.26.4](archive-1.26.4.txt) and [NumPy 2.2.6](archive-2.2.6.txt).
+[NumPy 1.26.4](archive-1.26.4.md) and [NumPy 2.2.6](archive-2.2.6.md).
 input.jsonl supplies the same orders for both runs.
 """
 

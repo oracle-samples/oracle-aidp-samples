@@ -152,6 +152,7 @@ class Library:
     extras: set = field(default_factory=set)
     tags: set = field(default_factory=set)
     claims: set = field(default_factory=set, repr=False)
+    script_members: set = field(default_factory=set, repr=False)
     payload: dict = field(default_factory=dict, repr=False)
     cached_bytecode: dict = field(default_factory=dict, repr=False)
     verified: bool = False
@@ -199,19 +200,43 @@ def read_records(index, root, directory, lib):
     record = directory + "/RECORD"
     data = index.read(root + record, limit=32 * 1024**2).decode("utf-8")
     rows = {}
+    scripts = set()
+    invalid_path = None
     for row in csv.reader(io.StringIO(data, newline=""), strict=True):
         if len(row) != 3:
             raise ValueError(f"Malformed row in {record}.")
         path, checksum, size = row
-        path = normalized_path(path)
+        # Pip records generated entry points relative to site-packages. Only match
+        # that layout, and never read or reconstruct a file via a parent path.
+        script = None
+        if lib.kind == "installed" and path.startswith("../") and len(path) <= 4096 and path.count("/") < 128:
+            script = re.fullmatch(r"((?:\.\./)+)((?:bin|Scripts)/[A-Za-z0-9_][A-Za-z0-9_.+-]*)", path)
+        if script:
+            if path in scripts:
+                raise ValueError(f"Duplicate console-script RECORD row {path!r}.")
+            scripts.add(path)
+            parents = PurePosixPath(root).parts
+            levels = script[1].count("/")
+            if levels <= len(parents):
+                member = str(PurePosixPath(*parents[:-levels], script[2]))
+                if member in index.files:
+                    lib.script_members.add(member)
+            continue
+        try:
+            path = normalized_path(path)
+        except ValueError as exc:
+            invalid_path = exc
+            continue  # Preserve ownership of the remaining ordinary files.
         if path == "." or path in rows:
             raise ValueError(f"Ambiguous or external RECORD path {path!r}. Supply the original wheel.")
         lib.claims.add(path)
         rows[path] = (checksum, size)
+    if invalid_path is not None:
+        raise invalid_path
     for required in ("METADATA", "WHEEL", "RECORD"):
         if directory + "/" + required not in rows:
             raise ValueError(f"{record} omits {required}.")
-    return rows
+    return rows, bool(scripts)
 
 
 def verify_payload(index, root, directory, rows, lib):
@@ -274,7 +299,7 @@ def inspect_distribution(index, root, directory, lib, target):
         filename_name, filename_version, _, tags = parse_wheel_filename(lib.wheel)
         if (filename_name, filename_version, tags) != (canonicalize_name(name), Version(version), lib.tags):
             raise ValueError("Wheel filename disagrees with its distribution metadata or tags.")
-    rows = read_records(index, root, directory, lib)
+    rows, has_scripts = read_records(index, root, directory, lib)
     if lib.kind == "installed":
         if any(root + directory + "/RECORD." + suffix in index.files for suffix in ("jws", "p7s")):
             raise ValueError("Signed distribution. Supply the original signed wheel.")
@@ -290,6 +315,8 @@ def inspect_distribution(index, root, directory, lib, target):
                          and python.contains(target.python, prereleases=True))
     if lib.kind == "installed" and (pure != "true" or any(t.platform != "any" or t.abi != "none" for t in lib.tags)):
         restriction = "Installed native/platform-specific distribution. Supply its target-compatible wheel."
+    if has_scripts:
+        restriction = "Pip recorded console scripts outside the install root. Supply the matching target-compatible wheel."
     if restriction:
         lib.reason = restriction
         return
@@ -350,6 +377,8 @@ def inventory(index, target, budget):
         except (ValueError, BadZipFile, csv.Error, OSError, NotImplementedError) as exc:
             lib.reason = str(exc)
         if not is_wheel:
+            for member in lib.script_members:
+                owners.setdefault(member, []).append(lib)
             for member in lib.claims:
                 owners.setdefault(root + member, []).append(lib)
                 if "/" in member:
@@ -385,6 +414,6 @@ def inventory(index, target, budget):
             elif basename.lower() == "requirements.txt":
                 action, reason = "review", "Dependency declarations need pinned wheels or verified runtime providers."
             else:
-                action, reason = "review", "Supply an import-root or asset mapping for this unowned file."
+                action, reason = "review", "Package this unowned file in a wheel or stage it separately and update the workload."
             libraries.append(Library(path, "file", PurePosixPath(path).name, action=action, reason=reason))
     return libraries

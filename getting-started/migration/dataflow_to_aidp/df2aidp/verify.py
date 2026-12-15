@@ -156,7 +156,7 @@ def launch(client, plan, destination, receipt, state, report, args, config, help
     client.ensure_object(helper_path, helper)
     spec = verification_job(applied, args, config, helper_path)
     if template is not None:
-        content = notebook.replay(template, args, config, helper_path)
+        content = notebook.replay(template, args, config, helper_path, helper.sha256)
         with tempfile.TemporaryDirectory(prefix="df2aidp-notebook-") as directory:
             notebook.stage_bytes(client, Path(directory), spec["tasks"][0]["notebookPath"], content)
     state["run_as"] = spec.get("runAs")
@@ -501,6 +501,10 @@ def monitor(client, state, report, config, deadline):
 def verify_plan(options):
     plan = json.loads(options.plan.read_text(encoding="utf-8"))
     validate_plan(plan)
+    if plan.get("library_scope") == "notebook":
+        zone = plan["source"].get("spark_configuration", {}).get(SESSION_TIME_ZONE)
+        if plan.get("notebook_recipe_sha256") != notebook.recipe_digest(zone):
+            raise ValueError("The notebook bootstrap changed. Regenerate the plan and apply it before verification.")
     destination = destination_for(plan, options)
     directory = options.state_dir or options.plan.parent / ".df2aidp"
     receipt_path = directory / (digest_json([plan, destination]) + ".json")

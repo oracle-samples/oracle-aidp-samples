@@ -71,7 +71,6 @@ def distribution_version(name, spec):
 
 
 def notebook_wheel_origin(dist, expected_digest):
-    # This function also runs verbatim in the applied notebook, before running user code.
     import json
     from pathlib import Path
 
@@ -250,7 +249,7 @@ def dataset(spark, output, side):
         return spark.read.table(location)
     reader = spark.read.format(fmt)
     if fmt == "csv":
-        reader = reader.options(header=True, inferSchema=True)
+        reader = reader.options(header=output.get("header", False), inferSchema=False)
     return reader.load(location)
 
 

@@ -8,12 +8,11 @@ import tempfile
 import unittest
 from zipfile import ZipFile
 
-from wheel_fixture import distribution, zip_bytes
+from wheel_fixture import console_wheel, dates_wheel, distribution, zip_bytes
 
 
 PROJECT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT))
-DATEUTIL = Path(__file__).parent / "fixtures" / "python_dateutil-2.9.0.post0-py2.py3-none-any.whl"
 SITE = "python/lib64/python3.11/site-packages/"
 
 
@@ -22,6 +21,9 @@ class PlanCliTest(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
+        self.dates = dates_wheel(self.root)
+        self.script = self.root / "app.py"
+        self.script.write_text("pass\n")
         self.app = self.root / "app.json"
         self.app.write_text(json.dumps({"data": {"id": "app-1", "language": "PYTHON", "type": "BATCH",
                                                    "archive-uri": "oci://apps@ns/default.zip"}}))
@@ -29,7 +31,9 @@ class PlanCliTest(unittest.TestCase):
         self.target = self.root / "target.yaml"
         self.target.write_text('python_version: "3.11.9"\nprovided_packages:\n  six: "1.16.0"\n')
 
-    def cli(self, *args, env=None):
+    def cli(self, *args, env=None, pin=True):
+        if pin:
+            args = (*args, "--script", self.script)
         return subprocess.run([sys.executable, "-m", "df2aidp", "plan", *map(str, args)], cwd=self.root,
                               env={**os.environ, "PYTHONPATH": str(PROJECT), **(env or {})},
                               text=True, capture_output=True)
@@ -67,11 +71,74 @@ class PlanCliTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Spark submit options"):
             launch_arguments({"execute": "spark-submit --conf spark.unknown=1 oci://b@n/app.py"})
 
+    def test_launch_issues_and_unhandled_spark_settings_block_readiness(self):
+        self.archive.write_bytes(zip_bytes({}))
+        app = json.loads(self.app.read_text())["data"]
+        script = "oci://apps@ns/app.py"
+        self.app.write_text(json.dumps({**app, "execute": f"spark-submit --conf spark.executor.memory=4g {script}"}))
+        for fmt in ("json", "text"):
+            out = self.cli("--application", self.app, "--archive", self.archive, "--format", fmt)
+            self.assertEqual(out.returncode, 1)
+            self.assertIn("needs an explicit migration of its Spark submit options", out.stdout)
+        config = {"spark.sql.ansi.enabled": "true", "spark.sql.legacy.timeParserPolicy": "LEGACY"}
+        self.app.write_text(json.dumps({**app, "configuration": config}))
+        findings = self.assess({}, status=1)["findings"]
+        self.assertEqual(len(findings), 2)
+        self.assertTrue(all(any(key in finding for finding in findings) for key in config))
+        self.app.write_text(json.dumps({**app, "execute": f"{script} --files data --jars chart"}))
+        self.assertEqual(self.assess({}, status=0)["findings"], [])
+        no_pin = self.cli("--application", self.app, "--archive", self.archive, "--format", "json", pin=False)
+        self.assertEqual(no_pin.returncode, 1)
+        self.assertIn("Supply --script", json.loads(no_pin.stdout)["findings"][0])
+
+    def test_packager_console_scripts_keep_claims_and_reuse_only_a_matching_wheel(self):
+        name, wheel = console_wheel()
+        installed = dict(wheel)
+        metadata = "sample_cli-1.0.0.dist-info/"
+        installed[metadata + "RECORD"] = (Path(__file__).parent / "fixtures/packager-console-record.csv").read_bytes()
+        for filename in ("INSTALLER", "direct_url.json", "REQUESTED"):
+            installed[metadata + filename] = b""
+        contents = {SITE + path: data for path, data in installed.items()}
+        contents["python/bin/sample-command"] = b"generated console script"
+        report = self.assess(contents, status=1)
+        lib, = report["libraries"]
+        self.assertEqual(lib["action"], "needs_build")
+        self.assertIn("console scripts", lib["reason"])
+        contents["python/lib/user/" + name] = zip_bytes(wheel)
+        lib, = self.assess(contents, status=0)["libraries"]
+        self.assertEqual(lib["provider"], "archive_wheel")
+        other_name, other = distribution("sample_cli", "1.0.0", files={"sample_cli.py": b"other build"})
+        contents["python/lib/user/" + other_name] = zip_bytes(other)
+        self.assertTrue(any(item["action"] == "review" for item in self.assess(contents, status=1)["libraries"]))
+
+    @unittest.skipUnless(os.environ.get("DF2AIDP_PACKAGER_ARCHIVE"), "set the path to the official packager test ZIP")
+    def test_original_data_flow_packager_archive(self):
+        source = Path(os.environ["DF2AIDP_PACKAGER_ARCHIVE"])
+        self.archive.write_bytes(source.read_bytes())
+        name, _ = console_wheel()
+        for add_wheel, status in ((False, 1), (True, 0)):
+            if add_wheel:
+                with ZipFile(self.archive, "a") as z:
+                    z.write(source.with_name(name), "python/lib/user/" + name)
+            out = self.cli("--application", self.app, "--archive", self.archive, "--format", "json")
+            self.assertEqual(out.returncode, status, out.stderr + out.stdout)
+            lib, = json.loads(out.stdout)["libraries"]
+            self.assertEqual(lib["action"], "reuse" if add_wheel else "needs_build")
+            self.assertEqual(lib["name"], "sample_cli")
+
+    def test_startup_file_requires_review_for_shared_install_only(self):
+        name, wheel = distribution("pthdemo", files={"pthdemo.pth": b"extra_modules\n"})
+        lib, = self.assess({name: zip_bytes(wheel)}, status=1)["libraries"]
+        self.assertEqual(lib["action"], "review")
+        self.assertIn(".pth", lib["reason"])
+        lib, = self.assess({name: zip_bytes(wheel)}, "--library-scope", "notebook", status=0)["libraries"]
+        self.assertEqual(lib["provider"], "archive_wheel")
+
     def test_mixed_archive_uses_run_override_and_reports_all_actions(self):
         _, installed = distribution()
         old, native = distribution("native", tag="cp38-cp38-manylinux_2_17_x86_64")
         contents = {SITE + p: b for p, b in installed.items()}
-        contents.update({DATEUTIL.name: DATEUTIL.read_bytes(), old: zip_bytes(native), "version.txt": b"3",
+        contents.update({self.dates.name: self.dates.read_bytes(), old: zip_bytes(native), "version.txt": b"3",
                          "java/connector.jar": b"fixture"})
         run = self.root / "run.json"
         run.write_text(json.dumps({"applicationId": "app-1", "id": "run-2", "language": "PYTHON",
@@ -82,21 +149,21 @@ class PlanCliTest(unittest.TestCase):
         self.assertEqual(report["summary"], {"reuse": 1, "reconstruct": 1, "needs_build": 1, "review": 1})
         entries = {entry["name"]: entry for entry in report["libraries"]}
         self.assertEqual(entries["orders_etl"]["wheel"], "orders_etl-1.4.0-py3-none-any.whl")
-        self.assertEqual(entries["python-dateutil"]["sha256"], hashlib.sha256(DATEUTIL.read_bytes()).hexdigest())
+        self.assertEqual(entries["sampledates"]["sha256"], hashlib.sha256(self.dates.read_bytes()).hexdigest())
         self.assertIn("cp38", entries["native"]["tags"][0])
         self.assertEqual(json.loads((self.root / "out/plan.json").read_text()), report)
         text = self.cli("--run", run, "--archive", self.archive)
         self.assertIn("Needs a compatible build (1)", text.stdout)
         self.assertIn(old, text.stdout)
 
-    def test_real_installed_distribution_and_matching_original(self):
-        with ZipFile(DATEUTIL) as wheel:
+    def test_installed_distribution_and_matching_original(self):
+        with ZipFile(self.dates) as wheel:
             contents = {SITE + n: wheel.read(n) for n in wheel.namelist()}
-        contents[SITE + "dateutil/__pycache__/easter.cpython-311.pyc"] = b"installer cache"
+        contents[SITE + "sampledates/__pycache__/calendar.cpython-311.pyc"] = b"installer cache"
         report = self.assess(contents, status=0)
-        self.assertEqual(report["libraries"][0]["wheel"], DATEUTIL.name)
+        self.assertEqual(report["libraries"][0]["wheel"], self.dates.name)
         self.assertEqual(report["summary"]["reconstruct"], 1)
-        contents["python/lib/user/" + DATEUTIL.name] = DATEUTIL.read_bytes()
+        contents["python/lib/user/" + self.dates.name] = self.dates.read_bytes()
         report = self.assess(contents, status=0)
         self.assertEqual(report["summary"]["reuse"], 1)
         self.assertEqual(len(report["libraries"]), 1)
@@ -243,8 +310,9 @@ class PlanCliTest(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("applicationId", result.stderr)
 
+    @unittest.skipUnless(os.name == "posix", "uses a POSIX fake OCI executable")
     def test_oci_read_path_uses_run_archive_and_object_name_as_one_argument(self):
-        self.archive.write_bytes(zip_bytes({DATEUTIL.name: DATEUTIL.read_bytes()}))
+        self.archive.write_bytes(zip_bytes({self.dates.name: self.dates.read_bytes()}))
         executable = self.root / "oci"
         executable.write_text(
             f"#!{sys.executable}\n"
@@ -266,6 +334,7 @@ class PlanCliTest(unittest.TestCase):
         self.assertEqual(calls[1][calls[1].index("--name") + 1], "a b.zip")
         self.assertIn("test-region", calls[1])
 
+    @unittest.skipUnless(os.name == "posix", "uses a POSIX fake OCI executable")
     def test_multi_arch_fetches_only_the_measured_target_and_pins_its_bytes(self):
         amd = "oci://apps@ns/release/pkg_x86_64.zip"
         arm = "oci://apps@ns/release/pkg_aarch64.zip"
@@ -338,7 +407,7 @@ class PlanCliTest(unittest.TestCase):
         self.assertEqual(plan["status"], "needs_input")
         self.assertEqual(plan["archive"], {"inspection": "incomplete",
                                          "sha256": hashlib.sha256(self.archive.read_bytes()).hexdigest()})
-        self.assertIn("5 bytes", plan["findings"][0])
+        self.assertTrue(any("5 bytes" in finding for finding in plan["findings"]))
         self.assertIn("compatibility is undetermined", text_report(plan))
         self.assertNotIn("Reuse (0)", text_report(plan))
         with self.assertRaisesRegex(ValueError, "needs_input"):

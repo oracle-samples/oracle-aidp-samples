@@ -1,7 +1,7 @@
 """Keep the public workload scripts, expected rows and archive inventories in sync."""
 
 import ast
-import gzip
+import hashlib
 from importlib.machinery import PathFinder
 import json
 import os
@@ -23,12 +23,6 @@ COUNTS = {"numpy-1.26.4": 4, "numpy-2.2.6": 4, "csv-to-parquet": 100,
           "random-forest": 4, "graphframes": 4, "success": 6}
 
 
-def inventory(spec):
-    path = EXAMPLES / spec["inventory"]
-    text = gzip.decompress(path.read_bytes()).decode() if path.suffix == ".gz" else path.read_text()
-    return text.splitlines()
-
-
 class WorkedExamplesTests(unittest.TestCase):
     def test_example_directory_names_leave_dependency_imports_to_the_environment(self):
         # spark-submit puts the directory of the driver script first on sys.path.
@@ -44,20 +38,13 @@ class WorkedExamplesTests(unittest.TestCase):
         for name, spec in CASES.items():
             with self.subTest(case=name):
                 script = EXAMPLES / spec["script"]
-                paths = inventory(spec)
+                inventory = (EXAMPLES / spec["inventory"]).read_text()
                 self.assertIn("(" + spec["script"] + ")", index)
-                self.assertEqual(paths, sorted(set(paths)))
-                self.assertNotIn(script.name, paths)
+                self.assertIn("(" + spec["inventory"] + ")", index)
+                self.assertIn(spec["inventory_sha256"], inventory)
+                self.assertIn(f"{spec['inventory_members']:,}", inventory)
                 header = ast.get_docstring(ast.parse(script.read_text()))
-                if name == "success":
-                    self.assertIn("(archive-inventory.md)", header)
-                    self.assertIn("(archive-contents.txt.gz)", (script.parent / "archive-inventory.md").read_text())
-                else:
-                    self.assertIn("(" + Path(spec["inventory"]).name + ")", header)
-                kept = {p.split("/")[-1] for p in paths if p.startswith("python/lib/user/")}
-                originals = {RELEASES[key]["filename"] for key in spec["packages"]
-                             if not RELEASES[key]["filename"].endswith("-none-any.whl")}
-                self.assertEqual(kept, originals)
+                self.assertIn("(" + Path(spec["inventory"]).name + ")", header)
                 rows = [json.loads(line) for line in (EXAMPLES / spec["expected"]).read_text().splitlines()]
                 self.assertEqual(len(rows), COUNTS[name])
                 self.assertTrue((EXAMPLES / spec["input"]).is_file())
@@ -84,7 +71,15 @@ class WorkedExamplesTests(unittest.TestCase):
                                 os.environ["DF2AIDP_SAMPLE_CACHE"], "--offline", "--out", str(out)], check=True,
                                stdout=subprocess.DEVNULL)
                 with ZipFile(out / "archive.zip") as archive:
-                    self.assertEqual(sorted(archive.namelist()), inventory(spec))
+                    paths = sorted(archive.namelist())
+                listing = (out / "archive-contents.txt").read_bytes()
+                self.assertEqual(paths, listing.decode().splitlines())
+                self.assertEqual(len(paths), spec["inventory_members"])
+                self.assertEqual(hashlib.sha256(listing).hexdigest(), spec["inventory_sha256"])
+                self.assertNotIn(Path(spec["script"]).name, paths)
+                originals = {RELEASES[key]["filename"] for key in spec["packages"]
+                             if not RELEASES[key]["filename"].endswith("-none-any.whl")}
+                self.assertEqual({Path(p).name for p in paths if p.startswith("python/lib/user/")}, originals)
                 subprocess.run([sys.executable, "-m", "df2aidp", "plan", "--run", str(out / "run.json"),
                                 "--script", str(EXAMPLES / spec["script"]), "--archive", str(out / "archive.zip"),
                                 "--target", str(out / "target.json"), "--library-scope", "notebook",

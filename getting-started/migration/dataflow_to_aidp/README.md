@@ -36,8 +36,12 @@ Choose the Python library scope during `plan`. Use `cluster` to share packages a
 
 ## Run the checks locally
 
+An earlier live pilot ran `plan`, `apply` and `verify` against successful OCI Data Flow runs and an AIDP workspace. In cluster scope, a Python task used a registered, reconstructed wheel and reproduced the reference output. In notebook scope, the pilot checked driver and executor imports and compared fresh sinks with Data Flow, including concurrent notebooks using different NumPy versions or session time zones. The public fixtures use synthetic inputs and expected rows for repeatable local validation.
+
 From the sample directory, use the environment created above. The tests exercise archive handling, wheel reconstruction, both library scopes and output verification. The service tests use in-memory responses. The orders test also imports both wheels prepared for the example and checks the three order lines.
 
 ```bash
 python -m unittest discover -s tests
 ```
+
+Run this suite locally. Two OCI CLI tests use a POSIX executable fixture and skip on Windows. Set `DF2AIDP_SAMPLE_CACHE` to the populated public release cache to rebuild all six dependency archives offline. With local PySpark 3.5 and Java 17 installed, set `DF2AIDP_SPARK_TEST=1` to exercise CSV headers, duplicates, leading zeroes and differing part-file counts. For the official Data Flow packager regression, set `DF2AIDP_PACKAGER_ARCHIVE` to the ZIP produced by the fixture recipe. [Packager test](tests/fixtures/README.md)

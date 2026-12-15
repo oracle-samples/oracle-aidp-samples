@@ -1,6 +1,7 @@
 import ast
 import base64
 import gzip
+import hashlib
 import io
 import json
 from contextlib import redirect_stderr, redirect_stdout
@@ -307,8 +308,11 @@ class VerifyTest(unittest.TestCase):
             def sources(path):
                 return {c["id"]: "".join(c["source"]) for c in json.loads(self.ws.objects[path][1])["cells"]}
             original, replay = sources(applied["notebook"]), sources(task["notebookPath"])
-            self.assertEqual(list(replay), ["libraries", "wheel-origin", "arguments", "probe", "application", "compare"])
-            for unchanged in ("libraries", "wheel-origin", "application"):
+            self.assertNotIn("notebook_wheel_origin", "".join(original.values()))
+            helper = str(Path(task["notebookPath"]).with_name("verify_runtime.py"))
+            self.assertIn(hashlib.sha256(self.ws.objects[helper][1]).hexdigest(), replay["probe"])
+            self.assertEqual(list(replay), ["libraries", "run-pinned", "arguments", "probe", "application", "compare"])
+            for unchanged in ("libraries", "run-pinned", "application"):
                 self.assertEqual(replay[unchanged], original[unchanged])
             replay_args = ast.literal_eval(ast.parse(replay["arguments"]).body[0].value)
             self.assertEqual(replay_args, [*self.run["arguments"][:3], report["outputs"][0]["test"], *self.run["arguments"][4:]])
@@ -328,13 +332,13 @@ class VerifyTest(unittest.TestCase):
                                "raise SystemExit(0)\n")
         def execute():
             book = json.loads(notebook.render(str(self.script), file_hash(self.script), args))
-            self.assertEqual([c["id"] for c in book["cells"]], ["arguments", "application"])
+            self.assertEqual([c["id"] for c in book["cells"]], ["run-pinned", "arguments", "application"])
             namespace = {}
             for cell in book["cells"]:
                 exec("".join(cell["source"]), namespace)
         execute()
         self.assertEqual(json.loads(self.script.with_suffix(".result").read_text()),
-                         ["__main__", str(self.script), [str(self.script), *args], str(self.root)])
+                         ["__main__", str(self.script), [str(self.script), *args], original_path[0]])
         self.script.write_text("raise SystemExit(7)\n")
         with self.assertRaises(SystemExit) as raised:
             execute()
@@ -342,11 +346,35 @@ class VerifyTest(unittest.TestCase):
         self.assertIs(sys.argv, original_argv)
         self.assertEqual(sys.path, original_path)
 
+    def test_notebook_executes_the_checked_bytes_and_rejects_a_changed_helper(self):
+        content = b"from dataclasses import dataclass\n@dataclass\nclass Result:\n    value: int\nanswer = Result(42).value\n"
+        digest = hashlib.sha256(content).hexdigest()
+        self.script.write_bytes(content)
+        with patch.object(Path, "read_bytes", side_effect=[content, b"raise AssertionError()"]) as read:
+            result = notebook.run_pinned(str(self.script), digest, "_sample_helper", [])
+        read.assert_called_once()
+        self.assertEqual(result["answer"], 42)
+        self.script.write_bytes(b"raise AssertionError('unexpected execution')")
+        with self.assertRaisesRegex(ValueError, "planned SHA-256"):
+            notebook.run_pinned(str(self.script), digest, "_sample_helper", [])
+
+    def test_csv_header_is_per_output_and_boolean(self):
+        settings = {"test_root": "oci://tests@ns/replays", "outputs": [
+            {"name": "first", "format": "csv", "reference": "oci://refs@ns/first", "argument_index": 0},
+            {"name": "second", "format": "csv", "reference": "oci://refs@ns/second", "argument_index": 1, "header": True}]}
+        args = [o["reference"] for o in settings["outputs"]]
+        _, outputs = output_bindings(settings, args, "attempt")
+        self.assertEqual([o["header"] for o in outputs], [False, True])
+        for fmt, header in (("csv", "true"), ("parquet", False)):
+            with self.subTest(fmt=fmt, header=header), self.assertRaisesRegex(ValueError, "boolean header"):
+                settings["outputs"][0].update(format=fmt, header=header)
+                output_bindings(settings, args, "attempt")
+
     def test_replay_keeps_the_applied_session_setup_ahead_of_probe_and_script(self):
         zone = "America/Los_Angeles"
         for lock, hashes in [(None, None), ("/workspace/requirements.txt", {"example": "0" * 64})]:
             applied = notebook.render(str(self.script), file_hash(self.script), ["source"], lock, hashes, session_time_zone=zone)
-            replay = notebook.replay(applied, ["fresh-sink"], {}, "/workspace/verify_runtime.py")
+            replay = notebook.replay(applied, ["fresh-sink"], {}, "/workspace/verify_runtime.py", "0" * 64)
             original, cells = [json.loads(book)["cells"] for book in (applied, replay)]
             ids = [c["id"] for c in cells]
             setup = next(c for c in original if c["id"] == "spark-session")

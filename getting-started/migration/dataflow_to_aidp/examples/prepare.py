@@ -6,7 +6,6 @@ script, input and expected output for each recipe.
 
 import argparse
 import errno
-import gzip
 import hashlib
 import json
 import os
@@ -112,7 +111,7 @@ def write_inputs(case, directory):
     if case == "graphframes":
         jar = RELEASES["graphframes-jar"]
         target["provided_jars"] = {"java/" + jar["filename"]: {
-            "workspace_path": "/Workspace/Shared/sample-libraries/" + jar["filename"], "sha256": jar["sha256"],
+            "workspace_path": "/Workspace/sample-deployments/libraries/" + jar["filename"], "sha256": jar["sha256"],
             "spark_version": "3.5.0", "scala_binary": "2.12", "class_name": "org.graphframes.GraphFrame",
         }}
     parity = {"test_root": "oci://sample-test@example/" + case, "imports": recipe["imports"],
@@ -127,12 +126,11 @@ def prepare(case, out, cache, offline=False):
         stage = Path(tmp) / "sample"
         stage.mkdir()
         names = write_archive(case, stage / "archive.zip", cache, offline)
-        inventory = HERE / CASES[case]["inventory"]
-        open_inventory = gzip.open if inventory.suffix == ".gz" else open
-        with open_inventory(inventory, "rt", encoding="utf-8") as source:
-            if names != source.read().splitlines():
-                raise ValueError(f"Built ZIP members differ from the published inventory {inventory.name}")
-        (stage / "archive-contents.txt").write_text("\n".join(names) + "\n", encoding="utf-8")
+        listing = ("\n".join(names) + "\n").encode("utf-8")
+        recipe = CASES[case]
+        if len(names) != recipe["inventory_members"] or hashlib.sha256(listing).hexdigest() != recipe["inventory_sha256"]:
+            raise ValueError(f"Built ZIP member list differs from the published inventory for {case}")
+        (stage / "archive-contents.txt").write_bytes(listing)
         write_inputs(case, stage)
         try:
             stage.rename(out)

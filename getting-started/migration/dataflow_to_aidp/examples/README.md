@@ -2,15 +2,17 @@
 
 These applications use synthetic inputs. Each script links to the inventory of the dependency archive submitted alongside it. You can build every ZIP and plan its migration without an OCI account. Run the commands below from `getting-started/migration/dataflow_to_aidp` after installing the sample. [Installation and quick start](../README.md#try-the-order-pricing-example)
 
+The dependency versions in these recipes are frozen to reproduce the sample outputs. Use these pins only for isolated tests. For a production migration, select supported versions, review current security advisories for the full dependency set, build a new archive, and compare it against a fresh reference. This applies in particular to the historical PyArrow, certifi, cryptography and pyOpenSSL versions in the CSV and Success examples.
+
 | Application | Submitted Python script | Input and expected output | Dependency ZIP |
 | --- | --- | --- | --- |
 | Order pricing | [orders.py](orders/orders.py) | [Three order lines](orders/input.jsonl) · [Expected totals](#order-pricing) | [Archive inventory](orders/archive-contents.txt) |
 | Timestamp-sensitive orders | [timestamps.py](timestamps/timestamps.py) | [Six timestamped orders](timestamps/input.jsonl) · [Expected rows in both zones](timestamps/expected.csv) | [Archive inventory](orders/archive-contents.txt) |
-| [NumPy 1.26.4](#two-numpy-versions) | [numpy_orders.py](numpy_versions/numpy_orders.py) | [Four orders](numpy_versions/input.jsonl) · [Expected rows](numpy_versions/expected-1.26.4.jsonl) | [917 files](numpy_versions/archive-1.26.4.txt) |
-| [NumPy 2.2.6](#two-numpy-versions) | [numpy_orders.py](numpy_versions/numpy_orders.py) | [Same four orders](numpy_versions/input.jsonl) · [Expected rows](numpy_versions/expected-2.2.6.jsonl) | [1,006 files](numpy_versions/archive-2.2.6.txt) |
-| [CSV to Parquet](#csv-to-parquet) | [csv_to_parquet.py](csv_to_parquet/csv_to_parquet.py) | [100 invoice lines](csv_to_parquet/input.csv) · [Expected rows](csv_to_parquet/expected.jsonl) | [4,580 files](csv_to_parquet/archive-contents.txt) |
-| [Random forest](#random-forest) | [random_forest.py](random_forest/random_forest.py) · [Application helper](random_forest/sample_forest_features.py) | [Training and held-out machines](random_forest/input.csv) · [Expected predictions](random_forest/expected.jsonl) | [921 files](random_forest/archive-contents.txt) |
-| [GraphFrames](#graphframes) | [graph_degrees.py](graph_degrees/graph_degrees.py) | [Vertices and edges](graph_degrees/input.jsonl) · [Expected degrees](graph_degrees/expected.jsonl) | [931 files](graph_degrees/archive-contents.txt) |
+| [NumPy 1.26.4](#two-numpy-versions) | [numpy_orders.py](numpy_versions/numpy_orders.py) | [Four orders](numpy_versions/input.jsonl) · [Expected rows](numpy_versions/expected-1.26.4.jsonl) | [917 files](numpy_versions/archive-1.26.4.md) |
+| [NumPy 2.2.6](#two-numpy-versions) | [numpy_orders.py](numpy_versions/numpy_orders.py) | [Same four orders](numpy_versions/input.jsonl) · [Expected rows](numpy_versions/expected-2.2.6.jsonl) | [1,006 files](numpy_versions/archive-2.2.6.md) |
+| [CSV to Parquet](#csv-to-parquet) | [csv_to_parquet.py](csv_to_parquet/csv_to_parquet.py) | [100 invoice lines](csv_to_parquet/input.csv) · [Expected rows](csv_to_parquet/expected.jsonl) | [4,580 files](csv_to_parquet/archive-inventory.md) |
+| [Random forest](#random-forest) | [random_forest.py](random_forest/random_forest.py) · [Application helper](random_forest/sample_forest_features.py) | [Training and held-out machines](random_forest/input.csv) · [Expected predictions](random_forest/expected.jsonl) | [921 files](random_forest/archive-inventory.md) |
+| [GraphFrames](#graphframes) | [graph_degrees.py](graph_degrees/graph_degrees.py) | [Vertices and edges](graph_degrees/input.jsonl) · [Expected degrees](graph_degrees/expected.jsonl) | [931 files](graph_degrees/archive-inventory.md) |
 | [Success model](#success-model) | [success_model.py](success/success_model.py) | [Six messages](success/input.jsonl) · [Expected SDK results](success/expected.jsonl) | [16,040 files and ten package pins](success/archive-inventory.md) |
 
 ## Build and inspect the shared archive
@@ -112,7 +114,7 @@ For the two NumPy jobs, use separate test roots and reference runs so each compa
 
 ## Two NumPy versions
 
-Each archive carries one original native wheel and its matching installed files. The same script scores four orders on Spark workers and checks the NumPy version on the driver and workers. The scores are 2, 19, 10 and 13 under both versions. Adding a Python float to a NumPy float32 scalar produces `float64` under 1.26.4 and `float32` under 2.2.6. [Script](numpy_versions/numpy_orders.py) · [1.26.4 inventory](numpy_versions/archive-1.26.4.txt) · [2.2.6 inventory](numpy_versions/archive-2.2.6.txt) · [NumPy promotion changes](https://numpy.org/doc/2.0/numpy_2_0_migration_guide.html#changes-to-numpy-data-type-promotion)
+Each archive carries one original native wheel and its matching installed files. The same script scores four orders on Spark workers and checks the NumPy version on the driver and workers. The scores are 2, 19, 10 and 13 under both versions. Adding a Python float to a NumPy float32 scalar produces `float64` under 1.26.4 and `float32` under 2.2.6. [Script](numpy_versions/numpy_orders.py) · [1.26.4 inventory](numpy_versions/archive-1.26.4.md) · [2.2.6 inventory](numpy_versions/archive-2.2.6.md) · [NumPy promotion changes](https://numpy.org/doc/2.0/numpy_2_0_migration_guide.html#changes-to-numpy-data-type-promotion)
 
 Prepare and plan both cases first. To exercise version isolation locally, start these commands together in Bash. Each process uses its own environment and sink. On AIDP, choose notebook scope for both plans and deploy them as separate jobs on the same cluster.
 
@@ -129,15 +131,15 @@ test "$status" -eq 0
 
 ## CSV to Parquet
 
-The script reads 100 synthetic invoice lines with an explicit schema and multiplies quantities by unit prices in an Arrow-backed pandas UDF. The plan reuses the Linux wheels for NumPy 2.4.6, pandas 2.2.2 and PyArrow 16.1.0 and reconstructs their four Python dependencies. The expected Parquet result includes both copies of invoice line 17. [Script](csv_to_parquet/csv_to_parquet.py) · [Archive inventory](csv_to_parquet/archive-contents.txt) · [All expected rows](csv_to_parquet/expected.jsonl)
+The script reads 100 synthetic invoice lines with an explicit schema and multiplies quantities by unit prices in an Arrow-backed pandas UDF. The plan reuses the Linux wheels for NumPy 2.4.6, pandas 2.2.2 and PyArrow 16.1.0 and reconstructs their four Python dependencies. The expected Parquet result includes both copies of invoice line 17. [Script](csv_to_parquet/csv_to_parquet.py) · [Archive inventory](csv_to_parquet/archive-inventory.md) · [All expected rows](csv_to_parquet/expected.jsonl)
 
 ## Random forest
 
-The script trains a seeded Spark ML regression forest on 12 synthetic machines and scores four held-out machines. Its error calculation imports an application-specific module on the workers. The plan reconstructs `sample_forest_features-1.0.0-py3-none-any.whl` from the archived module and its distribution record, and reuses the NumPy 1.26.4 wheel. The four expected absolute errors are 1, 2, 0 and 3. [Script](random_forest/random_forest.py) · [Helper source](random_forest/sample_forest_features.py) · [Archive inventory](random_forest/archive-contents.txt) · [Expected predictions](random_forest/expected.jsonl)
+The script trains a seeded Spark ML regression forest on 12 synthetic machines and scores four held-out machines. Its error calculation imports an application-specific module on the workers. The plan reconstructs `sample_forest_features-1.0.0-py3-none-any.whl` from the archived module and its distribution record, and reuses the NumPy 1.26.4 wheel. The four expected absolute errors are 1, 2, 0 and 3. [Script](random_forest/random_forest.py) · [Helper source](random_forest/sample_forest_features.py) · [Archive inventory](random_forest/archive-inventory.md) · [Expected predictions](random_forest/expected.jsonl)
 
 ## GraphFrames
 
-The ZIP pairs the GraphFrames 0.8.3 Python binding with the JVM JAR from the same Spark 3.5 and Scala 2.12 release. The plan reconstructs the binding and reuses NumPy 1.26.4. The local replay adds the JAR to Spark and checks the loaded class and file hash. For AIDP, register the JAR on your cluster and set `provided_jars` in your target profile to its actual workspace path, SHA-256, Spark version and Scala binary version before planning. The four expected degrees include both parallel edges and the isolated stop. [Script](graph_degrees/graph_degrees.py) · [Archive inventory](graph_degrees/archive-contents.txt) · [Expected degrees](graph_degrees/expected.jsonl) · [Upstream release](https://github.com/graphframes/graphframes/tree/v0.8.3)
+The ZIP pairs the GraphFrames 0.8.3 Python binding with the JVM JAR from the same Spark 3.5 and Scala 2.12 release. The plan reconstructs the binding and reuses NumPy 1.26.4. The local replay adds the JAR to Spark and checks the loaded class and file hash. For AIDP, register the JAR on your cluster and set `provided_jars` in your target profile to its actual workspace path, SHA-256, Spark version and Scala binary version before planning. The four expected degrees include both parallel edges and the isolated stop. [Script](graph_degrees/graph_degrees.py) · [Archive inventory](graph_degrees/archive-inventory.md) · [Expected degrees](graph_degrees/expected.jsonl) · [Upstream release](https://github.com/graphframes/graphframes/tree/v0.8.3)
 
 ## Success model
 

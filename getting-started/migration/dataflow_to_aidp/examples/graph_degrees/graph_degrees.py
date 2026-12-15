@@ -2,7 +2,7 @@
 
 Submit graph_degrees.py with input.jsonl. The ZIP supplies the GraphFrames
 Python binding and its matching Spark 3.5 / Scala 2.12 JAR, plus NumPy.
-[Full archive inventory](archive-contents.txt). Isolated stops have degree zero.
+[Archive inventory](archive-inventory.md). Isolated stops have degree zero.
 """
 
 import argparse

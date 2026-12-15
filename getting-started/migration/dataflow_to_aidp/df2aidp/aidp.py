@@ -38,7 +38,9 @@ def connect(destination, profile):
     except ImportError as exc:
         raise ValueError("Install the cloud client with python -m pip install '.[apply]' from the Data Flow migration sample directory.") from exc
     config, signer = signing_profile(profile)
-    region = destination.get("region") or os.environ.get("OCI_CLI_REGION") or config["region"]
+    region = destination.get("region") or os.environ.get("OCI_CLI_REGION") or config.get("region")
+    if not region:
+        raise ValueError("Set --region, deployment.region, OCI_CLI_REGION or a region in the OCI profile.")
     endpoint = oci.regions.endpoint_for("aidp", region=region,
                                        service_endpoint_template="https://aidp.{region}.oci.{secondLevelDomain}")
     session = requests.Session()

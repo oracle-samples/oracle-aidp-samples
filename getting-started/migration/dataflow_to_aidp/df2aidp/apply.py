@@ -409,9 +409,9 @@ def apply_plan(options):
     with tempfile.TemporaryDirectory(prefix="df2aidp-") as temp:
         scratch = Path(temp)
         deployment_uri = plan["archive"].get("deployment_uri")
+        script, args = prepare_script(options, plan["source"], scratch, require_source_archive=bool(deployment_uri))
         archive = archive_path(options, deployment_uri or plan["source"].get("archive_uri"), scratch)
         wheels, dependencies = prepare_wheels(plan, archive, target, scratch)
-        script, args = prepare_script(options, plan["source"], scratch, require_source_archive=bool(deployment_uri))
         with cluster_lock(destination), closing(aidp.connect(destination, options.profile)) as client:
             directory.mkdir(mode=0o700, parents=True, exist_ok=True)
             return deploy(client, destination, plan, script, args, wheels, dependencies, options, journal_path)

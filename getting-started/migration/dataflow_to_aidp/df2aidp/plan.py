@@ -161,6 +161,9 @@ def assess_archive(zipped, target, library_scope="cluster"):
         key = canonicalize_name(lib.name)
         if lib.verified and lib.runtime_match:
             lib.action, lib.reason = "reuse", f"Use target-provided {lib.name} {lib.version} declared in the target profile."
+        elif (library_scope == "cluster" and lib.kind == "wheel" and lib.action == "reuse"
+              and any(path.lower().endswith(".pth") for path in lib.payload)):
+            lib.action, lib.reason = "review", "Wheel contains a .pth startup file. Review it before installing on shared compute."
         elif lib.kind != "file" and key in {"pyspark", "py4j"}:
             lib.action, lib.reason = "review", f"Reconcile bundled {lib.name} with the Spark runtime's provided version."
         elif lib.action in USABLE and key in target.provided and library_scope == "cluster":
@@ -175,6 +178,10 @@ def build_plan(source, target, archive_path, unsupported, findings, library_scop
     libraries = []
     archive = None
     issues = set(findings)
+    if source.get("launch", {}).get("issue"):
+        issues.add(source["launch"]["issue"])
+    if not source.get("script"):
+        issues.add("Supply --script when planning to pin the original Python entry point before deployment.")
     for member, pin in target.provided_jars.items():
         if pin["spark_version"] != source.get("spark_version"):
             issues.add(f"Reviewed JAR {member} requires a source run on Spark {pin['spark_version']}.")

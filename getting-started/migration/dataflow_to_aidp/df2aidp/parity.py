@@ -94,7 +94,7 @@ def output_bindings(case, args, attempt):
     arguments = list(args)
     bound, names, protected, result = set(), set(), [], []
     for item in outputs:
-        if not isinstance(item, dict) or set(item) - {"name", "format", "argument_index", "reference", "snapshot", "partition_by"}:
+        if not isinstance(item, dict) or set(item) - {"name", "format", "argument_index", "reference", "snapshot", "partition_by", "header"}:
             raise ValueError("Unknown field in verification output.")
         name, fmt = item.get("name"), item.get("format")
         if not isinstance(name, str) or not re.fullmatch(IDENTIFIER, name) or name.lower() in names:
@@ -102,6 +102,8 @@ def output_bindings(case, args, attempt):
         names.add(name.lower())
         if not isinstance(fmt, str) or fmt not in FORMATS:
             raise ValueError(f"Unsupported Spark format for output {name}.")
+        if "header" in item and (fmt != "csv" or not isinstance(item["header"], bool)):
+            raise ValueError(f"Output {name} accepts a boolean header option only for CSV.")
         index = item.get("argument_index")
         original = item.get("reference")
         baseline = item.get("snapshot", original)
@@ -128,7 +130,7 @@ def output_bindings(case, args, attempt):
             raise ValueError(f"Invalid partition_by columns for {name}.")
         protected.extend((original, baseline))
         result.append({"name": name, "format": fmt, "source": original, "reference": baseline,
-                       "test": sink, "partition_by": columns})
+                       "test": sink, "partition_by": columns, **({"header": item.get("header", False)} if fmt == "csv" else {})})
     # A sink may also be embedded in a second option or JSON argument. Respect path/name
     # boundaries so an input such as orders_history is independent of the orders output.
     sink_patterns = [re.compile(r"(?<![\w.])" + re.escape(src.rstrip("/")) + r"""(?=$|[/\s'",;)\]}?#])""",

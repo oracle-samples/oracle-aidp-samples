@@ -25,6 +25,8 @@ Choose the scope for the whole job. Within that scope, the planner decides how t
 
 ## Collect the inputs
 
+Use Python 3.10 or later for the cloud client installed by `.[apply]`. Offline planning also supports Python 3.9.
+
 Start from a successful Data Flow run with a retained output you can read. Save its JSON export and the exact script and ZIP it submitted. These commands run from `getting-started/migration/dataflow_to_aidp`. Set `DF_PROFILE`, `DF_REGION` and `DF_RUN_ID` for the source run and `AIDP_PROFILE` and `AIDP_REGION` for the destination. If your OCI CLI profile uses a session token, run `export OCI_CLI_AUTH=security_token` before the reads.
 
 ```bash
@@ -56,11 +58,13 @@ deployment:
   instance_id: YOUR_AIDP_INSTANCE_OCID
   workspace_key: YOUR_WORKSPACE_KEY
   cluster_key: YOUR_CLUSTER_KEY
-  workspace_folder: /Workspace/Shared
+  workspace_folder: /Workspace/migration-releases
   spark_version: "3.5.0"
 ```
 
 ## Plan the migration
+
+Give write access to the release folder only to the deploying identity, and give the job identity read access. The job runs code from this folder. Cluster-scoped Python tasks read the staged script at run time. Workbench stores the original Data Flow arguments as written in the job definition or notebook, so pass secret references and let the workload retrieve credentials at run time.
 
 Set `LIBRARY_SCOPE` to `cluster` or `notebook`. The following command reads local inputs, checks package metadata and writes a plan that pins the archive and script by SHA-256. Use an application export with `--application` to assess application defaults, or a run export with `--run` to assess the effective submission.
 
@@ -78,6 +82,52 @@ df2aidp plan --run work/run.json --script "$SCRIPT" --archive "$ARCHIVE" \
 
 Use a plan with status `ready` for deployment. It establishes that the dependencies passed the archive checks. Executing the workload against a reference checks how they behave together.
 
+Planning without `--script` still inventories the ZIP and returns `needs_input`. Supply the original script to create the digest that `apply` checks, including when it downloads the script from Object Storage. Unsupported Spark submit options and unmigrated configuration keys appear under Findings. Review those settings on the destination before preparing a supported submission.
+
+Data Flow documents a single dependency ZIP per run. For exports that describe two architecture variants, this tool also recognizes architecture labels in the ZIP filenames or the keys `spark.customer.archive.amd` and `spark.customer.archive.arm`. It checks the target architecture against a root `version.txt` containing `build_platform=linux/amd64` or `linux/arm64`. These are conventions for this tool’s multi-archive input. An ordinary single-archive run can use its recorded URI directly. [Data Flow dependency archive format](https://docs.oracle.com/en-us/iaas/Content/data-flow/using/third-party-provide-archive.htm)
+
+### Supply a compatible wheel
+
+Pip-installed packages can contain compiled extensions or generated console commands outside `site-packages`. When the plan requests an original wheel, obtain the same release and build that fits the target’s measured Python, ABI and platform tags. For example, set `PIN` to the approved `package==version` and download an AMD64 CPython 3.11 wheel. Compare its SHA-256 with the publisher’s release record.
+
+```bash
+python -m pip download --only-binary=:all: --no-deps --implementation cp \
+  --python-version 311 --abi cp311 --platform manylinux2014_x86_64 \
+  --dest work/wheels "$PIN"
+python -m pip hash work/wheels/*.whl
+```
+
+Set `WHEEL` to that wheel’s path. This example copies the reference archive to a new file and adds the intact wheel under `python/lib/user/`. The planner verifies the in-root installed files against the wheel. If the target needs different compiled bytes, build a separate deployment archive with the intended wheels and dependencies so each package has one provider.
+
+```bash
+PREPARED=work/deployment-archive.zip
+python - "$ARCHIVE" "$WHEEL" "$PREPARED" <<'PY'
+from pathlib import Path
+import shutil
+import sys
+from zipfile import ZipFile
+
+original, wheel, prepared = map(Path, sys.argv[1:])
+with original.open("rb") as source, prepared.open("xb") as copy:
+    shutil.copyfileobj(source, copy)
+with ZipFile(prepared, "a") as archive:
+    member = "python/lib/user/" + wheel.name
+    if member in archive.namelist():
+        raise ValueError(f"{member} is already in the archive")
+    archive.write(wheel, member)
+PY
+```
+
+Upload the prepared ZIP to a new Object Storage object and set `DEPLOYMENT_ARCHIVE_URI` to its URI. Plan against the original run export, and use the same prepared bytes during deployment. The plan keeps the reference archive URI for verification and pins the replacement ZIP by SHA-256.
+
+```bash
+df2aidp plan --run work/run.json --script "$SCRIPT" --archive "$PREPARED" \
+  --deployment-archive-uri "$DEPLOYMENT_ARCHIVE_URI" --target work/target.yaml \
+  --library-scope "$LIBRARY_SCOPE" --out work/migration
+df2aidp apply work/migration/plan.json --source work/run.json --script "$SCRIPT" \
+  --archive "$PREPARED" --profile "$AIDP_PROFILE" --region "$AIDP_REGION"
+```
+
 ## Apply the plan
 
 The AIDP profile needs access to the target cluster, workspace files and jobs. Cluster-scope wheel registration also needs permission to manage cluster libraries. `apply` validates the source against the plan, prepares the wheels and creates an unscheduled job. In notebook mode, the generated launcher verifies the staged script, sets its arguments and executes it as `__main__`.
@@ -89,6 +139,8 @@ df2aidp apply work/migration/plan.json --source work/run.json \
 ```
 
 The receipt identifies the job, original script and installed or staged wheels. Keep the plan directory and its `.df2aidp` journal for verification and retries. A cluster-scoped installation that requires a restart reports that condition. Use `--allow-restart` when you intend to restart that shared cluster.
+
+A generated notebook executes the script bytes it checked against the plan. Package sibling imports in a wheel. The verification notebook additionally checks wheel provenance and imports on the driver and executors. After upgrading from an older notebook bootstrap, run `plan` and `apply` again before starting a new verification attempt.
 
 ## Verify with fresh test outputs
 
@@ -119,6 +171,8 @@ df2aidp verify work/migration/plan.json --reference-run work/run.json \
 
 A passing report records the import checks on the driver and executors and the comparison of schemas and rows, including duplicates. Read `outputs[].test` to locate each new sink.
 
+For a CSV output, set `format: csv`. The comparison reads every field as text, so `007` and `7` are distinct. Headerless CSV is the default. Add `header: true` to an individual output when both writers include a header in each part file.
+
 For a timestamp-sensitive job, print the effective time zone from the Spark session that computes the output. Include this line in the script used for the Data Flow reference and the AIDP replay.
 
 ```python
@@ -126,6 +180,15 @@ print("DF2AIDP_SESSION_TIME_ZONE=" + spark.conf.get("spark.sql.session.timeZone"
 ```
 
 When the Data Flow submission specifies `spark.sql.session.timeZone`, a notebook-scoped deployment applies it before launching the script. Verification compares the values observed on both services whenever the submission specifies a zone or the case sets `check_session_time_zone: true`. The Data Flow driver log must be readable through the profile and region used by `verify`.
+
+If the reference predates that log marker, or its stdout is inaccessible through that profile and region, verification returns `inconclusive` before starting an AIDP job. Create a fresh Data Flow reference that prints the value and make its driver log readable to the verification identity. A configured zone alone cannot establish which zone the script actually used.
+
+## Clean up
+
+1. Use the verification report to retain the evidence you need and locate each test sink in `outputs[].test`. After the replay finishes, remove those Object Storage prefixes or test tables. Keep the reference data and inputs for any future comparisons.
+2. In Workbench, remove the completed verification job named `df2aidp_verify_<attempt>` and its `verify_<attempt>` folder under the release. Repeat for each attempt. When retiring the migration, remove the unscheduled application job identified by the apply receipt and its `df2aidp_<release>` workspace folder.
+3. For cluster scope, check which workloads use each registered library in the receipt’s `installed` map. Uninstall a library that belonged exclusively to this migration and coordinate any required shared-cluster restart with its users. Notebook-scoped wheels belong to the session and require no cluster uninstall.
+4. Wheel files live in `wheel_<sha256>` folders and can serve multiple releases. Delete a folder after checking that no remaining job, notebook or cluster registration uses it. Remove local plans and journals once you have finished retaining evidence and resuming attempts.
 
 ## Find the implementation
 

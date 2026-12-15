@@ -33,3 +33,31 @@ def distribution(name="orders_etl", version="1.4.0", tag="py3-none-any", require
     writer.writerow((record, "", ""))
     contents[record] = output.getvalue().encode()
     return f"{name}-{version}-{tag}.whl", contents
+
+
+def dates_wheel(directory):
+    name, files = distribution("sampledates", "2.0.0", requires=("six>=1.5",),
+                               files={"sampledates/__init__.py": b"", "sampledates/calendar.py": b"MONTHS = 12\n"})
+    path = directory / name
+    path.write_bytes(zip_bytes(files))
+    return path
+
+
+def console_wheel():
+    return distribution("sample_cli", "1.0.0", files={
+        "sample_cli.py": b"def main():\n    return 0\n",
+        "sample_cli-1.0.0.dist-info/entry_points.txt": b"[console_scripts]\nsample-command = sample_cli:main\n",
+    })
+
+
+if __name__ == "__main__":
+    import argparse
+    from pathlib import Path
+
+    parser = argparse.ArgumentParser(description="Create inputs for the Data Flow packager regression test.")
+    parser.add_argument("directory", type=Path)
+    directory = parser.parse_args().directory
+    directory.mkdir(parents=True, exist_ok=True)
+    name, files = console_wheel()
+    (directory / name).write_bytes(zip_bytes(files))
+    (directory / "requirements.txt").write_text("/opt/dataflow/" + name + "\n")

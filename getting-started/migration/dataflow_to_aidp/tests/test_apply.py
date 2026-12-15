@@ -3,6 +3,7 @@ import csv
 import hashlib
 import io
 import json
+import os
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path, PurePosixPath
 import subprocess
@@ -13,9 +14,10 @@ from unittest.mock import patch
 from urllib.parse import unquote
 from zipfile import ZipFile
 
-from test_plan import DATEUTIL, PROJECT, SITE, distribution, zip_bytes
+from test_plan import PROJECT, SITE, distribution, zip_bytes
 
 sys.path.insert(0, str(PROJECT))
+from wheel_fixture import dates_wheel
 from df2aidp import aidp, notebook
 from df2aidp.__main__ import main
 from df2aidp.apply import cluster_lock
@@ -36,6 +38,15 @@ class Response:
 
     def iter_content(self, chunk_size):
         yield self.body
+
+
+class SigningProfileTest(unittest.TestCase):
+    def test_missing_region_reports_how_to_supply_it(self):
+        with patch.dict(sys.modules, {"oci": object(), "requests": object()}), \
+                patch.dict(os.environ, {"OCI_CLI_REGION": ""}), \
+                patch.object(aidp, "signing_profile", return_value=({}, object())):
+            with self.assertRaisesRegex(ValueError, "Set --region"):
+                aidp.connect({}, "sample")
 
 
 class Workspace:
@@ -134,20 +145,22 @@ class ApplyTest(unittest.TestCase):
         self.source.write_text(json.dumps(self.source_data))
         self.script = self.root / "original.py"
         self.script.write_bytes(b"# -*- coding: utf-8 -*-\r\nraise RuntimeError('never execute during apply')\r\n")
-        with ZipFile(DATEUTIL) as original:
+        (self.root / "source-wheels").mkdir()
+        self.dates = dates_wheel(self.root / "source-wheels")
+        with ZipFile(self.dates) as original:
             files = {SITE + name: original.read(name) for name in original.namelist()}
             record = SITE + next(name for name in original.namelist() if name.endswith(".dist-info/RECORD"))
-        # These records include an explicit runtime provider and an original wheel depending on dateutil.
+        # These records include an explicit runtime provider and an original wheel depending on sampledates.
         _, six = distribution("six", "1.16.0")
         files.update({SITE + p: b for p, b in six.items()})
-        self.intact, contents = distribution("analytics", requires=("python-dateutil>=2",))
+        self.intact, contents = distribution("analytics", requires=("sampledates>=2",))
         self.intact_bytes = zip_bytes(contents)
         files["python/lib/user/" + self.intact] = self.intact_bytes
         # pip's installed RECORD can also list local provenance, installer metadata and bytecode.
         metadata = record[len(SITE):].rsplit("/", 1)[0]
         installed_only = {metadata + "/INSTALLER": b"pip\n", metadata + "/REQUESTED": b"",
                           metadata + "/direct_url.json": b'{"url":"file:///original-builder"}',
-                          "dateutil/__pycache__/easter.cpython-311.pyc": b"bytecode"}
+                          "sampledates/__pycache__/calendar.cpython-311.pyc": b"bytecode"}
         for relative, data in installed_only.items():
             files[SITE + relative] = data
             files[record] += (relative + ",,\n").encode()
@@ -233,7 +246,7 @@ class ApplyTest(unittest.TestCase):
         self.assertEqual(self.workspace.writes, writes)
         self.assertEqual(applied["spark_configuration"], {SESSION_TIME_ZONE: zone})
         cells = json.loads(self.workspace.objects[applied["notebook"]][1])["cells"]
-        self.assertEqual([c["id"] for c in cells], ["libraries", "wheel-origin", "spark-session", "arguments", "application"])
+        self.assertEqual([c["id"] for c in cells], ["libraries", "run-pinned", "spark-session", "arguments", "application"])
         self.assertIn(repr(zone), "".join(cells[2]["source"]))
 
     def test_notebook_apply_stages_wheels_and_reconciles_without_cluster_installs(self):
@@ -245,7 +258,7 @@ class ApplyTest(unittest.TestCase):
         self.assertEqual(writes, self.workspace.writes)
         self.assertFalse(any(path.endswith(("/libraries", "/actions/restart")) for _, path in writes))
         self.assertEqual(applied["installed"], {})
-        self.assertEqual(set(applied["staged_wheels"]), {"analytics", "python-dateutil", "six"})
+        self.assertEqual(set(applied["staged_wheels"]), {"analytics", "sampledates", "six"})
         self.assertEqual(applied["notebook_installer_dependencies"], {"six": "reconstruct"})
         self.assertEqual(applied["runtime_provided"]["six"], "1.16.0")
         self.assertFalse(self.workspace.rows)
@@ -253,7 +266,7 @@ class ApplyTest(unittest.TestCase):
         self.assertEqual((task["type"], task["notebookPath"]), ("NOTEBOOK_TASK", applied["notebook"]))
         self.assertNotIn("filePath", task)
         cells = json.loads(self.workspace.objects[applied["notebook"]][1])["cells"]
-        self.assertEqual([c["id"] for c in cells], ["libraries", "wheel-origin", "arguments", "application"])
+        self.assertEqual([c["id"] for c in cells], ["libraries", "run-pinned", "arguments", "application"])
         lock = str(PurePosixPath(applied["notebook"]).with_name("requirements.txt"))
         self.assertEqual("".join(cells[0]["source"]), "%pip install -r " + lock)
         expected = ["--no-index", "--require-hashes"]
@@ -266,13 +279,13 @@ class ApplyTest(unittest.TestCase):
         self.assertNotIn("private-value", self.plan.read_text())
         result = self.apply()
         self.assertEqual(result["status"], "applied")
-        self.assertEqual(list(self.workspace.rows), [result["installed"][k] for k in ("python-dateutil", "analytics")])
+        self.assertEqual(list(self.workspace.rows), [result["installed"][k] for k in ("sampledates", "analytics")])
         objects = self.workspace.objects
         self.assertEqual(objects[result["script"]][1], self.script.read_bytes())
         self.assertEqual(objects[result["installed"]["analytics"]][1], self.intact_bytes)
-        build = self.root / DATEUTIL.name
-        build.write_bytes(objects[result["installed"]["python-dateutil"]][1])
-        with ZipFile(build) as wheel, ZipFile(DATEUTIL) as original:
+        build = self.root / self.dates.name
+        build.write_bytes(objects[result["installed"]["sampledates"]][1])
+        with ZipFile(build) as wheel, ZipFile(self.dates) as original:
             self.assertEqual(set(wheel.namelist()), set(original.namelist()))
             record = next(p for p in wheel.namelist() if p.endswith(".dist-info/RECORD"))
             for name, checksum, size in csv.reader(io.StringIO(wheel.read(record).decode())):
@@ -287,7 +300,7 @@ class ApplyTest(unittest.TestCase):
                                   "--no-index", "--no-deps", "--target", str(self.root / "installed"), str(build)],
                                  capture_output=True, text=True)
         self.assertEqual(install.returncode, 0, install.stderr)
-        self.assertTrue((self.root / "installed/dateutil/easter.py").is_file())
+        self.assertTrue((self.root / "installed/sampledates/calendar.py").is_file())
         job = self.workspace.jobs[result["job_key"]]
         task = job["tasks"][0]
         self.assertEqual(task["type"], "PYTHON_TASK")
@@ -296,7 +309,7 @@ class ApplyTest(unittest.TestCase):
                          [result["script"], "--month", "private-value", "--value", "", "--value", "a b", 'c"d'])
         journal = Path(result["journal"]).read_text()
         self.assertNotIn("private-value", journal)
-        self.assertEqual(json.loads(journal)["wheels"]["python-dateutil"], hashlib.sha256(build.read_bytes()).hexdigest())
+        self.assertEqual(json.loads(journal)["wheels"]["sampledates"], hashlib.sha256(build.read_bytes()).hexdigest())
         writes = list(self.workspace.writes)
         self.assertEqual(self.apply(), result)
         self.assertEqual(writes, self.workspace.writes)
@@ -319,10 +332,19 @@ class ApplyTest(unittest.TestCase):
         self.source.write_text(json.dumps({**self.source_data, "arguments": []}))
         self.assertIn("arguments", self.apply(code=2))
         self.source.write_text(json.dumps(self.source_data))
+        original_script = self.script.read_bytes()
         self.script.write_bytes(b"changed")
         self.assertIn("script SHA-256", self.apply(code=2))
+        self.script.write_bytes(original_script)
         self.archive.write_bytes(b"changed")
         self.assertIn("Archive SHA-256", self.apply(code=2))
+        self.connect.assert_not_called()
+
+    def test_unpinned_legacy_plan_requires_replanning_before_cloud_access(self):
+        plan = json.loads(self.plan.read_text())
+        del plan["source"]["script"]
+        self.plan.write_text(json.dumps(plan))
+        self.assertIn("Rerun plan with --script", self.apply(code=2))
         self.connect.assert_not_called()
 
     def test_recovers_unknown_install_and_create_outcomes(self):
@@ -415,7 +437,7 @@ class ApplyTest(unittest.TestCase):
     def test_old_plan_remote_inputs_and_execute_arguments(self):
         data = {**self.source_data, "execute": 'oci://bucket@ns/jobs/original.py --x "a b" ""'}
         plan = json.loads(self.plan.read_text())
-        del plan["deployment"], plan["source"]["launch"], plan["source"]["script"]
+        del plan["deployment"], plan["source"]["launch"]
         self.plan.write_text(json.dumps(plan))
         calls = []
 

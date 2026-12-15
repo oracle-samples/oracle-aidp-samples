@@ -10,7 +10,7 @@ requires-python = ">=3.9"
 dependencies = ["packaging>=23", "PyYAML>=6"]
 
 [project.optional-dependencies]
-apply = ["oci>=2.120", "requests>=2.31"]
+apply = ["oci>=2.120", "requests>=2.33.0"]
 
 [project.scripts]
 df2aidp = "df2aidp.__main__:main"

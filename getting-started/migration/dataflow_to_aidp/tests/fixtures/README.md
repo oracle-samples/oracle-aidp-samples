@@ -1,3 +1,13 @@
-# Wheel fixture
+# Test a Data Flow packager archive
 
-The tests unpack the published python-dateutil 2.9.0.post0 wheel, reconstruct it from its installed files and compare the result with the original. Its SHA-256 is `a8b2bc7bffae282281c8140a97d3aa9c14da0b136dfe83f850eea9a5f7470427`. The wheel contains the upstream license in `python_dateutil-2.9.0.post0.dist-info/LICENSE`. [PyPI release and file hashes](https://pypi.org/project/python-dateutil/2.9.0.post0/#files)
+The default tests build their own small wheels and use the console-script RECORD captured from Oracle’s Data Flow dependency packager. The packager installed the sample module and recorded its generated command as `../../../bin/sample-command`. The test checks package ownership and the decision to reuse a matching wheel. [Captured RECORD](packager-console-record.csv) · [Synthetic wheel source](../wheel_fixture.py)
+
+To run against the complete packager ZIP, start in the migration sample directory. Set `PLATFORM` and `PACKAGER` to the matching Linux platform and image listed in the Oracle guide. The following commands create the inputs, run the packager, and pass its original output to the test. [Official packager images and build instructions](https://docs.oracle.com/en-us/iaas/Content/data-flow/using/third-party-provide-archive.htm)
+
+```bash
+python tests/wheel_fixture.py work/console-packager
+docker run --rm --platform "$PLATFORM" -v "$PWD/work/console-packager:/opt/dataflow" "$PACKAGER" -p 3.11
+DF2AIDP_PACKAGER_ARCHIVE="$PWD/work/console-packager/archive.zip" python -m unittest discover -s tests -p test_plan.py
+```
+
+The integration test first plans the unmodified archive. It then adds the wheel from the same build directory to a temporary copy and plans again. The first plan requests a compatible wheel and the second selects it.

@@ -152,6 +152,9 @@ def prepare_wheels(plan, archive, target, scratch):
 
 
 def prepare_script(opts, source, scratch, *, require_source_archive=False):
+    pin = source.get("script")
+    if not isinstance(pin, dict) or not re.fullmatch(r"[0-9a-f]{64}", str(pin.get("sha256", ""))):
+        raise ValueError("Rerun plan with --script to pin the original Python entry point before deployment.")
     launch = source.get("launch", {})
     if not isinstance(launch, dict):
         raise ValueError("Invalid source launch settings.")
@@ -179,9 +182,6 @@ def prepare_script(opts, source, scratch, *, require_source_archive=False):
         uri = actual_uri
     if launch and launch != {"arguments_sha256": digest_json(args), "argument_count": len(args)}:
         raise ValueError("Source arguments have changed since planning.")
-    pin = source.get("script", {})
-    if not isinstance(pin, dict):
-        raise ValueError("Invalid script pin in plan.")
     name = PurePosixPath(unquote(urlsplit(uri).path)).name if uri else pin.get("filename")
     name = entry_name(name or (opts.script and opts.script.name))
     path = scratch / "entry-script"
@@ -191,6 +191,6 @@ def prepare_script(opts, source, scratch, *, require_source_archive=False):
     else:
         download_object(opts, uri, path, "--script")
         digest = file_hash(path)
-    if pin and digest != pin.get("sha256"):
+    if digest != pin["sha256"]:
         raise ValueError("Original Python script SHA-256 differs from the plan.")
     return Artifact(path, name, digest), args

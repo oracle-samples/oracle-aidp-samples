@@ -1,7 +1,7 @@
 """Train a seeded Spark ML random forest and score four held-out synthetic machines.
 
 Submit random_forest.py with input.csv. The ZIP provides sample_forest_features.py
-as installed source and NumPy as an AMD64 wheel. [Full archive inventory](archive-contents.txt).
+as installed source and NumPy as an AMD64 wheel. [Archive inventory](archive-inventory.md).
 The split column in the CSV keeps training and prediction rows fixed.
 """
 
