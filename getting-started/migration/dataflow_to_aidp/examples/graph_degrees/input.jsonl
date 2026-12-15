@@ -1,0 +1,4 @@
+{"id":"Elm","neighbors":["Ash","Bay"]}
+{"id":"Ash","neighbors":["Bay"]}
+{"id":"Bay","neighbors":["Elm","Elm"]}
+{"id":"Oak","neighbors":[]}

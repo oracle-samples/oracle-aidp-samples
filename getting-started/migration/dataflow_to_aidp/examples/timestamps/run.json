@@ -1,0 +1,14 @@
+{
+  "data": {
+    "id": "sample-timestamps-run",
+    "application-id": "sample-timestamps-application",
+    "language": "PYTHON",
+    "type": "BATCH",
+    "lifecycle-state": "SUCCEEDED",
+    "spark-version": "3.5.0",
+    "file-uri": "oci://sample-source@example/timestamps.py",
+    "archive-uri": "oci://sample-source@example/archive.zip",
+    "configuration": {"spark.sql.session.timeZone": "America/Los_Angeles"},
+    "arguments": ["--input", "oci://sample-input@example/timestamps", "--output", "oci://sample-reference@example/timestamps"]
+  }
+}
