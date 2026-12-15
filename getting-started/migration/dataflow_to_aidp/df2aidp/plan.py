@@ -24,7 +24,8 @@ def matches_wheel(lib, wheel):
     # A published wheel can itself ship bytecode. Compare those bytes too, while keeping
     # installer-generated caches out of reconstructed wheels and the payload comparison.
     shipped_cache = {p: digest for p, digest in lib.cached_bytecode.items() if p in wheel.payload}
-    return lib.verified and Version(lib.version) == Version(wheel.version) and {**lib.payload, **shipped_cache} == wheel.payload
+    expected = {**lib.payload, **shipped_cache, **lib.regenerated_bytecode}
+    return lib.verified and Version(lib.version) == Version(wheel.version) and expected == wheel.payload
 
 
 def reconcile(libraries):

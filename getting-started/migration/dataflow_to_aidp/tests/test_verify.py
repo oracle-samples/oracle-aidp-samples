@@ -5,7 +5,7 @@ import hashlib
 import io
 import json
 from contextlib import redirect_stderr, redirect_stdout
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -309,7 +309,7 @@ class VerifyTest(unittest.TestCase):
                 return {c["id"]: "".join(c["source"]) for c in json.loads(self.ws.objects[path][1])["cells"]}
             original, replay = sources(applied["notebook"]), sources(task["notebookPath"])
             self.assertNotIn("notebook_wheel_origin", "".join(original.values()))
-            helper = str(Path(task["notebookPath"]).with_name("verify_runtime.py"))
+            helper = str(PurePosixPath(task["notebookPath"]).with_name("verify_runtime.py"))
             self.assertIn(hashlib.sha256(self.ws.objects[helper][1]).hexdigest(), replay["probe"])
             self.assertEqual(list(replay), ["libraries", "run-pinned", "arguments", "probe", "application", "compare"])
             for unchanged in ("libraries", "run-pinned", "application"):

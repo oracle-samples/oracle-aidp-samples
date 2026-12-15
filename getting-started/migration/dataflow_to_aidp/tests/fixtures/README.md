@@ -11,3 +11,5 @@ DF2AIDP_PACKAGER_ARCHIVE="$PWD/work/console-packager/archive.zip" python -m unit
 ```
 
 The integration test first plans the unmodified archive. It then adds the wheel from the same build directory to a temporary copy and plans again. The first plan requests a compatible wheel and the second selects it.
+
+An additional packager run with NumPy 1.26.4 on Linux ARM64 produced the `f2py` console command and recompiled a bytecode file that the wheel already shipped. Pip recorded both its original digest and an unhashed cache row. The bytecode regression checks that the planner still requires the matching original wheel and verified Python source. [Planner tests](../test_plan.py)
