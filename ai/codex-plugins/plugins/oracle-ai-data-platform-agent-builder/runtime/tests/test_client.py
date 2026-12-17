@@ -102,6 +102,8 @@ class ClientTests(unittest.TestCase):
         packet = {'jsonrpc': '2.0', 'method': 'tasks/get', 'params': {'id': 'task-1'}}
         self.assertEqual(transport('POST', config.endpoint, packet), (200, {'ok': True}))
         self.assertIn('--request-body', calls[0])
+        self.assertIn('--no-retry', calls[0])
+        self.assertNotIn('--max-retries', calls[0])
         with self.assertRaises(ValueError):
             transport('POST', 'https://another.oraclecloud.com/a2a', packet)
         with self.assertRaises(ValueError):

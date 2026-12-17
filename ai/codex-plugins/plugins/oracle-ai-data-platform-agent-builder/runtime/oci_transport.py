@@ -33,7 +33,7 @@ class OciTransport:
         command = ['oci', '--profile', values['ociProfile'], '--auth', values['authType'],
                    '--region', values['region'], 'raw-request', '--http-method', method,
                    '--target-uri', url, '--output', 'json', '--connection-timeout', '10',
-                   '--read-timeout', str(self.read_timeout), '--max-retries', '0']
+                   '--read-timeout', str(self.read_timeout), '--no-retry']
         if values.get('ociConfigFile'):
             command[1:1] = ['--config-file', str(Path(values['ociConfigFile']).expanduser())]
         if headers:
