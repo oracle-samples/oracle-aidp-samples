@@ -50,7 +50,7 @@ The current authoring source matches the same-named source-revision field in the
 - This demonstrates a successful native deployment and continuing-process run on those dates and target, not universal compatibility across AIDP environments.
 - Historical files do not independently establish behavior of the newly repaired gateway on the current PR head. The new blocking-bug regression tests supply that separate evidence.
 - The current authoring source validates to source revision `74f8e11a37631848`, exactly matching the December 7 pinned plan. That plan separately records runtime revision `4d3711875e7aa215`, which matches the current client configuration and fresh native response. Source revision and runtime revision are intentionally different fields and must not be compared as if equivalent. The original temporary archive files are no longer available, so their original bytes cannot now be rehashed independently.
-- No explicit memory-service/pod restart or clean native-worker restart receipt is present. Persistence across native calls is evidenced; restart-level durability requires additional qualification.
+- The December 4/7/10 receipts do not establish a native restart. The December 18 isolated restart qualification below separately verifies native pod/process replacement, retained checkpoint state and a successful continuation; it does not establish recovery from a database outage or qualify every application.
 - Browser verification records 3 guided decisions and 1 optional change, but `browserDownloadEventConfirmed=false`. Do not claim a verified browser download from that file.
 - A successful report response demonstrates artifact generation and replay, not a confirmed file download event.
 
@@ -81,3 +81,45 @@ The blocking-review regressions in `runtime/tests/test_config_security.py`,
 the repaired client failure paths with controlled transports. The fresh network
 read here confirms typed forwarding and native-state reconnect with the repaired
 client; no destructive live timeout/crash injection was performed.
+
+
+## December 18: checkpoint recovery after a native compute restart
+
+A separate deterministic high-code `CODE` fixture was registered and deployed on
+a temporary one-core, 16-GB Agent Flow Compute in the same development workbench.
+It used `flow_setup`, the native thread/context and `create_checkpoint_saver`
+(`AsyncProxyCheckpointClient`). Its three work items were synthetic arithmetic
+results; no business source query or runtime model call was needed. This tests
+the native persistence/continuation mechanism independently of the Contoso
+business implementation and Claude authoring. The public plugin baseline for
+offline checks was `1a2969ab58cebb4be91912f89e8fd3d8d567b987`.
+
+1. Initialize an empty native context with a randomly chosen sentinel and pause
+   at a Python interrupt. Resume it to produce `[1, 4, 9]`, index `3` and one
+   confirmation, then retain its genuine interrupt receipt.
+2. Invoke the AIDP `RestartCluster` operation **only on the dedicated test
+   compute**. Control-plane receipts record `RESTARTING` through runtime software
+   installation and back to `ACTIVE`. The existing demo compute was unchanged.
+3. Send a new `inspect` request in the original context. The request contains no
+   previous business state. It returns the same sentinel, index, results,
+   confirmation count and waiting node. Both the pod identity and Python process
+   identity changed; the PID changed from `477` to `476`, with different process
+   start ticks and boot identifiers. This was a native runtime replacement, not
+   a local-client restart.
+4. Resume with the genuine interrupt receipt obtained **before** restart. The
+   confirmation count becomes `2`, results remain `[1, 4, 9]`, and a new genuine
+   pause receipt is returned. The completed work is not repeated.
+
+Source bytes, agent and context remained unchanged. The post-restart request
+was a new A2A call, not a local cached response. The fixture used A2A TextParts;
+this run does not replace the separately recorded A2App DataPart qualification
+or establish a Claude-driven deployment. Snapshot interrupt lists were empty
+on this proxy profile, so continuation used the actual invoke-returned receipt
+rather than manufacturing one from snapshot metadata.
+
+The [sanitized restart receipt](native-restart-qualification-20261218.json)
+contains state digests, hashed pod/boot/context/sentinel identities, process
+start information and the observed control-plane states. Raw resource IDs,
+service URLs, interrupt receipts and credentials remain private. Its SHA-256
+is `6b49714015f135d08129260ed941a6dc960161e4fbe9d135857754d809ecabb2`. The runtime database itself was not restarted; database-outage recovery and
+other targets remain separate qualification work.
