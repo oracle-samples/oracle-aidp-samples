@@ -1,0 +1,101 @@
+{
+  "capturedAt": "2026-12-18T22:49:58.606145+00:00",
+  "date": "2026-12-18",
+  "test": "native checkpoint persists across isolated Agent Flow Compute restart",
+  "runtime": "native AIDP development target",
+  "requestMode": "A2A TextPart to a deterministic qualification fixture",
+  "restartOperation": "RestartCluster on a dedicated one-core/16-GB Agent Flow Compute",
+  "restartStates": [
+    "RESTARTING",
+    "ACTIVE"
+  ],
+  "sameAgentAndContext": true,
+  "contextSha256": "e872b8c4073fb99cdd2a24a5f798bba6f1a7b02226ce03010a058a1cdf3914b5",
+  "sameSourceHashes": {
+    "main.py": "285a33483ce807a6768c6f001f299e2fee7519186a3e9cfdf8b457bc05ccaa68",
+    "requirements.txt": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "priorBusinessStateSentAfterRestart": false,
+  "nativePodReplaced": true,
+  "nativePythonProcessReplaced": true,
+  "savedStatePreserved": true,
+  "preRestartInterruptReceiptResumed": true,
+  "completedWorkRepeated": false,
+  "before": {
+    "state": {
+      "index": 3,
+      "results": [
+        1,
+        4,
+        9
+      ],
+      "confirmations": 1
+    },
+    "sentinelSha256": "e86c163b10b544be6018c049c85e882ca4f2811cbba3921b3e99fb8a3323cb51",
+    "stateSha256": "f0430b2c90904c3153ff432ada091f63a997450c02b93bf9bafc5addeabd3fd0",
+    "waitingNode": [
+      "wait"
+    ],
+    "podSha256": "f90c584389839138488a9ebdb9a331944cc502916f693e18328f860a601ed414",
+    "pid": 477,
+    "processStartTicks": "33437",
+    "processBootSha256": "e99ea000de0edd598fd333be579c9f07d20d1cb355f9ed00cbaea7858e75ad70",
+    "checkpointer": "AsyncProxyCheckpointClient",
+    "modelCalls": 0
+  },
+  "afterRead": {
+    "state": {
+      "index": 3,
+      "results": [
+        1,
+        4,
+        9
+      ],
+      "confirmations": 1
+    },
+    "sentinelSha256": "e86c163b10b544be6018c049c85e882ca4f2811cbba3921b3e99fb8a3323cb51",
+    "stateSha256": "f0430b2c90904c3153ff432ada091f63a997450c02b93bf9bafc5addeabd3fd0",
+    "waitingNode": [
+      "wait"
+    ],
+    "podSha256": "0f69077b220e250b68cdd44aacfb39efd99488ddf553e5bd7ab4478c1088ca42",
+    "pid": 476,
+    "processStartTicks": "59452",
+    "processBootSha256": "f267d7f4ed9018542232914e5d57987a98c7485720fa91b95f29f157352f928b",
+    "checkpointer": "AsyncProxyCheckpointClient",
+    "modelCalls": 0
+  },
+  "afterResume": {
+    "state": {
+      "index": 3,
+      "results": [
+        1,
+        4,
+        9
+      ],
+      "confirmations": 2
+    },
+    "sentinelSha256": "e86c163b10b544be6018c049c85e882ca4f2811cbba3921b3e99fb8a3323cb51",
+    "stateSha256": "1658701fea233f8ea459355a994ba45ebaa34610003df911ab6392c0479497e0",
+    "waitingNode": [
+      "wait"
+    ],
+    "podSha256": "0f69077b220e250b68cdd44aacfb39efd99488ddf553e5bd7ab4478c1088ca42",
+    "pid": 476,
+    "processStartTicks": "59452",
+    "processBootSha256": "f267d7f4ed9018542232914e5d57987a98c7485720fa91b95f29f157352f928b",
+    "checkpointer": "AsyncProxyCheckpointClient",
+    "modelCalls": 0
+  },
+  "existingDemoComputeModified": false,
+  "sourceDataModified": false,
+  "notificationsSent": false,
+  "offlineTests": {
+    "builderPassed": 18,
+    "runtimeTotal": 115,
+    "runtimeOptionalSkips": 10,
+    "runtimeFailures": 0,
+    "javascriptPassed": 69
+  },
+  "publicPluginBaseline": "1a2969ab58cebb4be91912f89e8fd3d8d567b987"
+}
