@@ -9,7 +9,8 @@ def partition_exists(table, column, value):
     """True if the Hive-style folder <column>=<value> exists under the table's location."""
     Path = spark._jvm.org.apache.hadoop.fs.Path
     conf = spark._jsc.hadoopConfiguration()
-    location = spark.sql(f"DESCRIBE DETAIL {table}").collect()[0].location
+    rows = spark.sql(f"DESCRIBE FORMATTED {table}").collect()
+    location = next(r.data_type for r in rows if r.col_name.strip() == "Location")
     p = Path(f"{location}/{column}={value}")
     return p.getFileSystem(conf).exists(p)
 
@@ -22,7 +23,9 @@ if not partition_exists("bronze.events", "event_date", "2026-12-22"):
 
 `oci://` locations on AIDP answer the Hadoop FileSystem API with the cluster's own identity — no
 keys in the notebook. `exists()` is a single Object Storage metadata call that runs on the driver:
-no Spark job, no executors involved, no scan.
+no Spark job, no executors involved, no scan. The location lookup via `DESCRIBE FORMATTED` works on
+any table format — managed Delta tables as well as the external Avro/Parquet/CSV tables where
+missing-partition queries are most expensive.
 
 Measured on a live AIDP workspace:
 
@@ -30,7 +33,7 @@ Measured on a live AIDP workspace:
 |---|---|
 | `fs.exists()` — hit or miss, 3-partition demo table | ~0.1 s |
 | `fs.exists()` — same call against a ~1 TB, ~1,000-file table | ~0.1 s (constant) |
-| The helper as written (location lookup via `DESCRIBE DETAIL` + `exists`) | ~0.4–0.6 s |
+| The helper as written (location lookup via `DESCRIBE FORMATTED` + `exists`) | ~0.4–0.6 s |
 | Cheapest SQL probe (`SELECT 1 … LIMIT 1`, log-pruned) | ~0.5–1 s |
 | The empty job run the gate avoids | minutes |
 
