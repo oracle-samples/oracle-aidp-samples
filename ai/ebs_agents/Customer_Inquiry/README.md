@@ -39,13 +39,16 @@ Ask your EBS DBA to run the scripts in `sql/`, in order:
 
 | Step | Script | Connect as | What it does |
 |---|---|---|---|
-| 1 | `01_create_reader_dba.sql` | a DBA | Create the reader first with a plain `CREATE USER` (the script handles no passwords). The script grants `CREATE SESSION` only and adds private synonyms so the agent's unqualified SQL resolves. On EBS 12.2, it enables editions for a reader that owns no objects yet. |
+| 1 | `01_create_reader_dba.sql` | a DBA | Create the reader first with a plain `CREATE USER` (the script handles no passwords). The script grants `CREATE SESSION` only and adds private synonyms so the agent's unqualified SQL resolves. On EBS 12.2, it enables editions for a reader that owns no objects yet; this can't be undone. |
 | 2 | `02_grant_reader_apps.sql` | APPS | Grants `READ` on the 21 objects and nothing else. |
 | 3 | `03_verify_reader.sql` | the reader | Fails unless the account is read-only, can read all 21 objects and cannot read `FND_USER`. |
 
-- **EBS 12.2:** run the scripts in the run edition and register the reader as a custom schema under your
-  online-patching procedure (Oracle E-Business Suite Developer's Guide, Release 12.2, custom schema
-  registration). The Account Reconciliation sample in this repository includes an example registration script.
+- **EBS 12.2:** run the scripts in the run edition. After step 1 (which enables editions) and before
+  step 2, register the reader as a custom schema. Use
+  `../Account_Reconciliation/SQL/Schema_setup/register_read_app_secure.sql` as the example: replace
+  `READ_APP_SECURE` with your reader account name throughout and run it as APPS in a dedicated session,
+  under your online-patching procedure (Oracle E-Business Suite Developer's Guide, Release 12.2, custom
+  schema registration).
   Some sites grant through `AD_ZD.GRANT_PRIVS`; your DBA can use it instead of the plain `GRANT` in step 2.
 - **One reader for several EBS agents:** run each agent's step 1 and step 2 against the same account.
   Each agent's lists are self-contained; objects shared between agents are granted once.
@@ -66,7 +69,8 @@ WSH_NEW_DELIVERIES           WSH_TRIPS                    WSH_TRIP_STOPS
 ```
 
 The receivables objects (`RA_CUSTOMER_TRX_ALL`, `RA_CUSTOMER_TRX_LINES_ALL`, `RA_CUST_TRX_TYPES_ALL`) are
-not granted: the agent does not answer invoice questions. If you set `ORDER_ACCESS_VIEW` to your own view,
+not granted: in its default setup the agent does not answer invoice questions. If you set
+`INVOICE_ACCESS_VIEW` (in `config.py`), the agent reads these three tables, so grant them as well. If you set `ORDER_ACCESS_VIEW` to your own view,
 grant that view as well. If you change the source maps, update the list in all three scripts.
 
 ## Connect the agent
@@ -77,8 +81,17 @@ grant that view as well. If you change the source maps, update the list in all t
    - `Schema`: the reader account name (for example `EBS_AGENT_READER`)
 3. Create the model entry `EBS_AgentModel_Detail` as the guide describes.
 
-The agent reads the entry on first use. If it is missing or a key is empty, questions return
+The agent reads both entries once per process: after changing either, redeploy the agent.
+
+If the catalog entry it is missing or a key is empty, questions return
 "The EBS catalog connection is not configured" instead of data.
+
+## What's new in 1.0.0
+
+- "Is order N on hold?" gets a direct yes or no from the order's current holds.
+- "That customer" after an order question means the order's sold-to customer.
+- An order number found in more than one operating unit gets a question back instead of a combined answer.
+- Dates in a GROUP BY are grouped by day.
 
 ## Trust boundary
 
@@ -88,3 +101,11 @@ that start from the order header; stops and the customer, item, warehouse and op
 not filtered by it. If the reader is shared with other agents, the account can also read the objects
 granted for them. Per-user access needs secured views over every object above (see the Account
 Reconciliation sample) and entitlement tests with differently scoped users.
+
+## Uninstall
+
+1. In AIDP, delete the agent and its deployment.
+2. Delete the external catalog and the Credential Store entries `EBS_Catalog_Connection` and
+   `EBS_AgentModel_Detail`, unless another EBS agent uses them.
+3. If no other agent uses the reader account, your DBA removes it: on EBS 12.2, first remove its custom
+   schema registration under your online-patching procedure, then `DROP USER <reader> CASCADE`.
