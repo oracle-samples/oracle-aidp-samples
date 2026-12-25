@@ -136,6 +136,94 @@ COLUMN_DEFINITIONS: dict[str, tuple[str, str]] = {
 }
 
 
+def system_table_spark_schema() -> Any:
+    """Build the system table's Spark ``StructType`` from ``COLUMN_DEFINITIONS``.
+
+    Spark-backed storages pass this to ``createDataFrame`` instead of
+    letting Spark infer types from the rows. Inference has two failure
+    modes for system-table writes:
+
+    * a column that is ``None`` in every row of the batch (typical for
+      ``notification_*`` on collection-only writes) raises
+      ``CANNOT_DETERMINE_TYPE``;
+    * when inference does succeed, a table created by the first write
+      carries STRING where ``COLUMN_DEFINITIONS`` declares TIMESTAMP.
+
+    Fields follow ``SYSTEM_TABLE_COLUMNS`` order and are all nullable, so
+    positional writers (``insertInto``) line up with tables created from
+    the same column list.
+    """
+    from pyspark.sql.types import (
+        DoubleType,
+        StringType,
+        StructField,
+        StructType,
+        TimestampType,
+    )
+
+    type_map = {
+        "STRING": StringType(),
+        "DOUBLE": DoubleType(),
+        "TIMESTAMP": TimestampType(),
+    }
+    return StructType([
+        StructField(col, type_map.get(COLUMN_DEFINITIONS[col][0], StringType()), nullable=True)
+        for col in SYSTEM_TABLE_COLUMNS
+    ])
+
+
+_TIMESTAMP_COLUMNS = frozenset(
+    col for col in SYSTEM_TABLE_COLUMNS if COLUMN_DEFINITIONS[col][0] == "TIMESTAMP"
+)
+
+
+def clean_system_table_row(row: dict[str, Any]) -> dict[str, Any]:
+    """Coerce one engine row to the Python types ``system_table_spark_schema()`` expects.
+
+    Returns a dict keyed by ``SYSTEM_TABLE_COLUMNS`` (in that order):
+
+    * ``is_active`` defaults to ``"true"``;
+    * ``metric_value`` becomes ``float``;
+    * dict-valued ``details_json`` / ``expected_value`` are JSON-encoded;
+    * TIMESTAMP columns become ``datetime``. ISO-8601 strings are parsed;
+      anything else raises ``ValueError``, because a malformed timestamp
+      is a producer bug and writing NULL would silently corrupt history
+      lookbacks that key on ``run_timestamp`` / ``partition_ts``;
+    * every other non-null value becomes ``str``.
+    """
+    import json
+    from datetime import datetime
+
+    cleaned: dict[str, Any] = {}
+    for col in SYSTEM_TABLE_COLUMNS:
+        v = row.get(col)
+        if col == "is_active" and v is None:
+            v = "true"
+        if v is None:
+            cleaned[col] = None
+        elif col == "metric_value":
+            cleaned[col] = float(v)
+        elif col in ("details_json", "expected_value") and isinstance(v, dict):
+            cleaned[col] = json.dumps(v)
+        elif col in _TIMESTAMP_COLUMNS and isinstance(v, datetime):
+            cleaned[col] = v
+        elif col in _TIMESTAMP_COLUMNS:
+            try:
+                cleaned[col] = datetime.fromisoformat(str(v))
+            except ValueError as e:
+                raise ValueError(
+                    f"system-table column {col!r} got "
+                    f"non-ISO timestamp {v!r}: {e}. The "
+                    "engine writes datetime.isoformat() values "
+                    "for these fields — a non-ISO value "
+                    "indicates a producer bug. Inspect the "
+                    "calling collector / validator."
+                ) from e
+        else:
+            cleaned[col] = str(v)
+    return cleaned
+
+
 @runtime_checkable
 class SystemTableStorage(Protocol):
     """Protocol for system table storage backends.
