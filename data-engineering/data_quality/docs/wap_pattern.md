@@ -69,8 +69,11 @@ Supports all Spark DataFrame write options:
 | Option | Description |
 |---|---|
 | `mode` | `"append"` (default) or `"overwrite"` |
+| `format` | Data source for the staging table and the publish, e.g. `"delta"` |
 | `partitionBy` | List of partition columns |
 | Any Spark option | Passed through to `df.write.option(key, value)` |
+
+The same `write_options` dict is used for the staging write and the publish; Qualifire does not modify it.
 
 ## SQL-Driven WAP
 

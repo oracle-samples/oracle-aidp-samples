@@ -7,6 +7,37 @@ steps. Patch-level / non-user-facing changes are tracked in git only.
 
 ### Fixed
 
+- **WAP `mode="overwrite"` no longer turns into an append when
+  `cache=False`.** `SparkBackend.write_df` popped `mode` and
+  `partitionBy` from the caller's dict. WAP stages with
+  `write_options` and then publishes with the same dict, so the publish
+  saw no `mode` and fell back to `"append"`: every run added its rows to
+  the target instead of replacing them. `write_df` now works on a copy.
+  It also applies `format` with `writer.format(...)`; before, `format`
+  was passed through as a writer option, which Spark ignores, so the
+  staging table used the session's default source. Only DataFrame-driven
+  WAP with `cache=False` was affected; `cache=True` and SQL-driven WAP
+  never call `write_df`.
+
+- **`system_table_backend: delta` writes no longer fail.**
+  `DeltaStorage.write_results` had two problems:
+  - It let Spark infer the schema from the rows. A column that is
+    `None` in every row of a batch (for example `notification_*` on a
+    collection-only write) failed with `CANNOT_DETERMINE_TYPE`, and
+    TIMESTAMP columns arrived as strings.
+  - It appended with `saveAsTable` and no format, which uses
+    `spark.sql.sources.default`. Where that is not Delta (open-source
+    Spark defaults to Parquet) Spark rejected the append to the
+    `USING DELTA` table that `initialize()` creates.
+
+  The write now passes an explicit schema built from
+  `COLUMN_DEFINITIONS`, parses ISO-8601 timestamps (a non-ISO value
+  raises, as it already did for the external-catalog backend) and
+  appends with `format("delta")`. The schema and row coercion moved to
+  `system_table_spark_schema()` and `clean_system_table_row()` in
+  `qualifire/storage/base.py`; `ExternalCatalogStorage` uses the same
+  helpers, so the two Spark backends cannot drift apart.
+
 - **External-catalog system table now lands in the underlying
   database, not Object Storage.** `ExternalCatalogStorage.
   _create_system_table` previously issued raw

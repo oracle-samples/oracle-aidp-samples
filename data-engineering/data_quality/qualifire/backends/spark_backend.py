@@ -154,11 +154,18 @@ class SparkBackend:
             return None
 
     def write_df(self, df: Any, table: str, options: dict[str, Any] | None = None) -> None:
-        options = options or {}
+        # Work on a copy: callers reuse their dict (WAP stages with
+        # write_options, then publishes with the same dict), so popping
+        # keys from it would silently turn a later mode="overwrite"
+        # into the default append.
+        options = dict(options or {})
         mode = options.pop("mode", "append")
         partition_by = options.pop("partitionBy", None)
+        fmt = options.pop("format", None)
 
         writer = df.write.mode(mode)
+        if fmt:
+            writer = writer.format(fmt)
         if partition_by:
             writer = writer.partitionBy(partition_by)
         for k, v in options.items():

@@ -1,9 +1,18 @@
 """Tests for SparkBackend using a real local SparkSession."""
 
+import uuid
+
 import pytest
 from pyspark.sql import SparkSession
 
 from qualifire.backends.spark_backend import SparkBackend
+
+
+def _unique(prefix: str) -> str:
+    """Per-run table name. A managed table's directory outlives the
+    in-memory catalog, so a fixed name collides with a previous run that
+    failed before its drop (LOCATION_ALREADY_EXISTS)."""
+    return f"{prefix}_{uuid.uuid4().hex[:8]}"
 
 
 @pytest.fixture(scope="module")
@@ -97,3 +106,69 @@ class TestSparkBackendReal:
         backend.write_df(df, "test_part_tmp", {"mode": "overwrite", "partitionBy": ["part"]})
         assert backend.table_exists("test_part_tmp")
         backend.drop_table("test_part_tmp")
+
+    def test_write_df_does_not_mutate_options(self, backend, spark):
+        """Callers reuse their options dict (WAP stages and publishes
+        with the same one), so write_df must not pop keys from it."""
+        table = _unique("test_opts")
+        df = spark.sql("SELECT 1 AS id, 'A' AS part")
+        options = {"mode": "overwrite", "partitionBy": "part", "format": "parquet"}
+        try:
+            backend.write_df(df, table, options)
+            assert options == {"mode": "overwrite", "partitionBy": "part", "format": "parquet"}
+        finally:
+            backend.drop_table(table)
+
+    def test_write_df_honours_format(self, backend, spark):
+        table = _unique("test_fmt")
+        try:
+            backend.write_df(spark.sql("SELECT 1 AS x"), table, {"mode": "overwrite", "format": "orc"})
+            provider = (
+                spark.sql(f"DESCRIBE TABLE EXTENDED {table}")
+                .filter("col_name = 'Provider'")
+                .first()
+            )
+            assert provider.data_type == "orc"
+        finally:
+            backend.drop_table(table)
+
+
+class TestWAPOverwriteReal:
+    """write_audit_publish with mode=overwrite, staging on a real table
+    (cache=False). Before write_df stopped mutating write_options, the
+    staging write popped "mode", so the publish appended instead."""
+
+    @staticmethod
+    def _publish(backend, target, df, write_options):
+        from qualifire.wap.pattern import WAPExecutor
+
+        wap = WAPExecutor(backend=backend, target_table=target, df=df, write_options=write_options)
+        wap.write()
+        wap.publish()
+        return wap
+
+    def test_overwrite_replaces_target_rows(self, backend, spark):
+        target = _unique("test_wap_overwrite")
+        try:
+            spark.sql("SELECT id FROM VALUES (1), (2), (3) AS (id)") \
+                .write.mode("overwrite").saveAsTable(target)
+            options = {"mode": "overwrite"}
+
+            wap = self._publish(backend, target, spark.sql("SELECT id FROM VALUES (7), (8) AS (id)"), options)
+
+            assert sorted(r.id for r in spark.table(target).collect()) == [7, 8]
+            assert options == {"mode": "overwrite"}
+            assert not backend.table_exists(wap.staging_table)
+        finally:
+            backend.drop_table(target)
+
+    def test_append_still_appends(self, backend, spark):
+        target = _unique("test_wap_append")
+        try:
+            spark.sql("SELECT 1 AS id").write.mode("overwrite").saveAsTable(target)
+
+            self._publish(backend, target, spark.sql("SELECT 2 AS id"), {"mode": "append"})
+
+            assert sorted(r.id for r in spark.table(target).collect()) == [1, 2]
+        finally:
+            backend.drop_table(target)
