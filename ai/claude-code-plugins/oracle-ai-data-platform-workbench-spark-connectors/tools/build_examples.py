@@ -299,7 +299,7 @@ def fusion_bicc_to_dataframe() -> List[dict]:
     return [
         md(
             "# `aidp-fusion-bicc` live test — AIDP `aidataplatform` format (BICC PVO → Spark)\n",
-            "**Live-test row 10.** Uses AIDP's built-in `spark.read.format('aidataplatform')` connector — matches the official Oracle AIDP sample at `oracle-samples/oracle-aidp-samples` (`Read_Only_Ingestion_Connectors.ipynb`). The connector triggers the BICC extract, polls for completion, and reads the resulting CSVs from OCI Object Storage internally.\n",
+            "**Live-test row 10.** Uses AIDP's built-in `spark.read.format('aidataplatform')` connector — matches the official Oracle AIDP sample at `oracle-samples/oracle-aidp-samples` (`Read_Only_Ingestion_Connectors/Fusion_BICC.ipynb`). The connector triggers the BICC extract, polls for completion, and reads the resulting CSVs from OCI Object Storage internally.\n",
         ),
         sys_path_setup(),
         code(
@@ -331,7 +331,7 @@ def epm_planning_basic() -> List[dict]:
     return [
         md(
             "# `aidp-epm-cloud` live test — HTTP Basic (default for v0.1)\n",
-            "**Live-test row 11.** Username MUST be in `tenancy.user@domain` form (e.g. `epmloaner622.first.last@oracle.com`).\n",
+            "**Live-test row 11.** Username MUST be in `tenancy.user@domain` form (e.g. `mytenancy.first.last@example.com`).\n",
         ),
         sys_path_setup(),
         code(
@@ -704,7 +704,7 @@ def rest_generic_read() -> List[dict]:
     return [
         md(
             "# `aidp-rest-generic` live test — `aidataplatform` `type=GENERIC_REST`\n"
-            "Reads from any REST endpoint that publishes a `manifest.url`.\n",
+            "Reads from any REST endpoint described by a manifest (`manifest.url` here).\n",
         ),
         sys_path_setup(),
         code(
@@ -725,7 +725,7 @@ def rest_generic_read() -> List[dict]:
             "    type='GENERIC_REST',\n",
             "    user=os.environ['REST_USER'],\n",
             "    password=os.environ['REST_PASSWORD'],\n",
-            "    schema=os.environ.get('REST_SCHEMA', 'default'),\n",
+            "    schema=os.environ['REST_SCHEMA'],  # path/resource in the manifest\n",
             "    extra=extra,\n",
             ")\n",
         ),

@@ -257,11 +257,11 @@ class TestAidataplatformOptionsV050NewTypes:
         assert out["write.mode"] == "MERGE"
         assert out["write.merge.keys"] == "EMPLOYEE_ID"
 
-    def test_manifest_path_for_rest(self):
-        """v0.5.0 pattern: REST connector accepts manifest.path (workspace/volume)."""
+    def test_manifest_file_path_for_rest(self):
+        """The options helper forwards the REST manifest file path verbatim."""
         out = aidataplatform_options(
             type="GENERIC_REST",
-            extra={"manifest.path": "/Volumes/myvol/manifests/my_api.json"},
+            extra={"manifest.file.path": "/Volumes/default/connectors/myvol/manifests/my_api.json"},
         )
         assert out["type"] == "GENERIC_REST"
-        assert out["manifest.path"] == "/Volumes/myvol/manifests/my_api.json"
+        assert out["manifest.file.path"] == "/Volumes/default/connectors/myvol/manifests/my_api.json"
