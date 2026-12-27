@@ -1,0 +1,12 @@
+{
+  "name": "oracle-ai-data-platform-agent-builder",
+  "version": "0.1.0-alpha.1",
+  "description": "Build contract-defined AIDP agents for a shared UI, CLI and chat using the shared AIDP builder skill and helpers.",
+  "author": {
+    "name": "Oracle",
+    "url": "https://github.com/oracle-samples/oracle-aidp-samples"
+  },
+  "repository": "https://github.com/oracle-samples/oracle-aidp-samples",
+  "license": "MIT",
+  "keywords": ["oracle", "aidp", "agents", "a2ui", "component-contracts"]
+}
