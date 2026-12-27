@@ -90,8 +90,9 @@ The guide distinguishes [DNS resolution paths](getting-started/private-workspace
 
 #### Migration
 
-| Notebook | Description |
+| Sample | Description |
 |---|---|
+| [Migrate a Python Data Flow Job to AIDP](getting-started/migration/dataflow_to_aidp/README.md) | Migrate a Python batch job from OCI Data Flow, check imports on the AIDP driver and executors, and compare the replay output with the reference run. |
 | [Migrate Files from Databricks to AIDP](getting-started/migration/databricks_to_aidp/recursive-files-to-aidp.ipynb) | Recursively export notebooks and files from a Databricks workspace to AIDP using the `databricks-sdk` library. |
 | [Download from Git to AIDP](getting-started/migration/git_download_and_extract_to_aidp.ipynb) | Download notebooks and files from a Git repository as a ZIP archive and extract them directly into an AIDP workspace volume. |
 

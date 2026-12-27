@@ -1,0 +1,6 @@
+{"case_id":1,"initial":"queued","updated":"ready","serialized":"ready","equal_to_original":false}
+{"case_id":2,"initial":"","updated":"filed","serialized":"filed","equal_to_original":false}
+{"case_id":3,"initial":null,"updated":"new","serialized":"new","equal_to_original":false}
+{"case_id":4,"initial":"café","updated":"抹茶","serialized":"抹茶","equal_to_original":false}
+{"case_id":5,"initial":"steady","updated":"steady","serialized":"steady","equal_to_original":true}
+{"case_id":6,"initial":"archived","updated":null,"serialized":null,"equal_to_original":false}

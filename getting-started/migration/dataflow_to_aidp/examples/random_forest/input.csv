@@ -1,0 +1,17 @@
+sample_id,capacity,actual,split
+T01,1,10.0,train
+T02,2,30.0,train
+T03,1,10.0,train
+T04,2,30.0,train
+T05,1,10.0,train
+T06,2,30.0,train
+T07,1,10.0,train
+T08,2,30.0,train
+T09,1,10.0,train
+T10,2,30.0,train
+T11,1,10.0,train
+T12,2,30.0,train
+H01,1,11.0,test
+H02,2,28.0,test
+H03,1,10.0,test
+H04,2,33.0,test

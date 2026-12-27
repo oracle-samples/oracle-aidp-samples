@@ -1,0 +1,6 @@
+{"case_id":1,"initial":"queued","replacement":"ready"}
+{"case_id":2,"initial":"","replacement":"filed"}
+{"case_id":3,"initial":null,"replacement":"new"}
+{"case_id":4,"initial":"café","replacement":"抹茶"}
+{"case_id":5,"initial":"steady","replacement":"steady"}
+{"case_id":6,"initial":"archived","replacement":null}
