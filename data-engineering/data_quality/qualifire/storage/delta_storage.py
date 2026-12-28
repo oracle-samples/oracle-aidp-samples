@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 from typing import Any
 
@@ -11,7 +10,12 @@ _UNSET = object()
 
 from qualifire.storage._predicates import spark_dim_predicate
 
-from qualifire.storage.base import COLUMN_DEFINITIONS, SYSTEM_TABLE_COLUMNS
+from qualifire.storage.base import (
+    COLUMN_DEFINITIONS,
+    SYSTEM_TABLE_COLUMNS,
+    clean_system_table_row,
+    system_table_spark_schema,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -91,29 +95,26 @@ class DeltaStorage:
             logger.warning("Could not add missing columns to %s: %s", self._table, e)
 
     def write_results(self, rows: list[dict[str, Any]]) -> None:
+        """Append rows to the Delta system table.
+
+        * The DataFrame gets an explicit schema (built from
+          ``COLUMN_DEFINITIONS``). Without it, a column that is ``None``
+          in every row of the batch fails inference with
+          ``CANNOT_DETERMINE_TYPE``, and TIMESTAMP columns would arrive
+          as strings.
+        * The writer names ``format("delta")``. ``saveAsTable`` in append
+          mode otherwise uses ``spark.sql.sources.default``; where that
+          is not Delta (open-source Spark defaults to Parquet) Spark
+          rejects the append to the ``USING DELTA`` table created by
+          ``initialize()``.
+        """
         if not rows:
             return
         from pyspark.sql import Row
 
-        spark_rows = []
-        for row in rows:
-            cleaned = {}
-            for col in SYSTEM_TABLE_COLUMNS:
-                v = row.get(col)
-                if col == "is_active" and v is None:
-                    v = "true"
-                if col == "metric_value" and v is not None:
-                    cleaned[col] = float(v)
-                elif col == "details_json" and isinstance(v, dict):
-                    cleaned[col] = json.dumps(v)
-                elif col == "expected_value" and isinstance(v, dict):
-                    cleaned[col] = json.dumps(v)
-                else:
-                    cleaned[col] = str(v) if v is not None else None
-            spark_rows.append(Row(**cleaned))
-
-        df = self._spark.createDataFrame(spark_rows)
-        df.write.mode("append").saveAsTable(self._table)
+        spark_rows = [Row(**clean_system_table_row(row)) for row in rows]
+        df = self._spark.createDataFrame(spark_rows, schema=system_table_spark_schema())
+        df.write.format("delta").mode("append").saveAsTable(self._table)
 
     def read_metric_history(
         self,

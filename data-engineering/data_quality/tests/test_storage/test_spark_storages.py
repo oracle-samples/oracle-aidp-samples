@@ -732,7 +732,55 @@ class TestDeltaStorage:
             "details_json": {"key": "val"},
         }])
         spark.createDataFrame.assert_called_once()
-        mock_df.write.mode.assert_called_with("append")
+        # Explicit schema: all-None optional columns must not reach
+        # Spark's type inference (CANNOT_DETERMINE_TYPE).
+        from pyspark.sql.types import StructType
+
+        from qualifire.storage.base import system_table_spark_schema
+        schema_arg = spark.createDataFrame.call_args.kwargs.get("schema")
+        assert isinstance(schema_arg, StructType)
+        assert schema_arg == system_table_spark_schema()
+        # TIMESTAMP columns arrive as datetimes, not ISO strings.
+        from datetime import datetime
+        (row,) = spark.createDataFrame.call_args[0][0]
+        assert row.run_timestamp == datetime(2024, 1, 1)
+        assert row.details_json == '{"key": "val"}'
+        assert row.is_active == "true"
+        # The append names the Delta source; without it saveAsTable
+        # falls back to spark.sql.sources.default and Spark rejects
+        # appending to the USING DELTA table where that is not Delta.
+        mock_df.write.format.assert_called_once_with("delta")
+        format_writer = mock_df.write.format.return_value
+        format_writer.mode.assert_called_once_with("append")
+        format_writer.mode.return_value.saveAsTable.assert_called_once_with(
+            "cat.delta.history"
+        )
+
+    def test_write_results_handles_all_null_optional_columns(self):
+        storage, spark = self._make()
+        storage.write_results([{
+            "run_id": "r1", "run_timestamp": "2024-01-01T00:00:00",
+            "owner": "o", "bu": "b", "dataset_name": "ds",
+            "table_name": "t", "metric_name": "count",
+            "metric_value": 100.0, "collection_type": "aggregation",
+        }])
+        spark.createDataFrame.assert_called_once()
+        assert spark.createDataFrame.call_args.kwargs.get("schema") is not None
+
+    def test_write_results_raises_on_malformed_timestamp(self):
+        storage, spark = self._make()
+        with pytest.raises(ValueError, match=r"partition_ts.*non-ISO"):
+            storage.write_results([{
+                "run_id": "r1", "run_timestamp": "2024-01-01T00:00:00",
+                "partition_ts": "last tuesday",
+                "metric_name": "m", "metric_value": 1.0,
+            }])
+        spark.createDataFrame.assert_not_called()
+
+    def test_write_empty_is_noop(self):
+        storage, spark = self._make()
+        storage.write_results([])
+        spark.createDataFrame.assert_not_called()
 
     def test_compact(self):
         storage, spark = self._make()

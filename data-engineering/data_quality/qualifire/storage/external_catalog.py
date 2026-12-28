@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import re
 from typing import Any
 
 from qualifire.core.exceptions import QualifireSystemTableError
-from qualifire.storage.base import COLUMN_DEFINITIONS, SYSTEM_TABLE_COLUMNS
+from qualifire.storage.base import (
+    COLUMN_DEFINITIONS,
+    SYSTEM_TABLE_COLUMNS,
+    clean_system_table_row,
+    system_table_spark_schema,
+)
 
 # Strict per-segment unquoted-identifier check. ``self._table`` is
 # interpolated into raw SQL (``CREATE SCHEMA IF NOT EXISTS …``) and
@@ -435,44 +439,13 @@ class ExternalCatalogStorage:
             )
 
     def _system_table_spark_schema(self) -> Any:
-        """Build a Spark ``StructType`` from ``COLUMN_DEFINITIONS``.
+        """Spark ``StructType`` for the system table.
 
-        Without an explicit schema, ``createDataFrame`` infers types
-        from the first row. A row where an optional field is ``None``
-        for the entire batch (typical for ``notification_*`` columns
-        on collection-only writes) raises ``cannot determine type
-        for None`` from the inference path. Worse, when inference
-        does succeed, fresh tables created by the first
-        ``saveAsTable`` carry STRING for fields that
-        ``COLUMN_DEFINITIONS`` declares TIMESTAMP — drift from the
-        documented system-table contract.
-
-        Passing this StructType explicitly fixes both: every row's
-        type is fixed, every fresh table inherits the declared
-        shape, and the schema source of truth stays
-        ``COLUMN_DEFINITIONS``. ISO-format timestamp strings coerce
-        to TIMESTAMP at write time the same way Spark already does
-        for ``DeltaStorage`` against pre-typed tables.
+        Delegates to :func:`qualifire.storage.base.system_table_spark_schema`
+        so every Spark-backed storage shares one schema source of truth
+        (``COLUMN_DEFINITIONS``).
         """
-        from pyspark.sql.types import (
-            DoubleType,
-            StringType,
-            StructField,
-            StructType,
-            TimestampType,
-        )
-
-        type_map = {
-            "STRING": StringType(),
-            "DOUBLE": DoubleType(),
-            "TIMESTAMP": TimestampType(),
-        }
-        fields = []
-        for col in SYSTEM_TABLE_COLUMNS:
-            generic = COLUMN_DEFINITIONS[col][0]
-            spark_type = type_map.get(generic, StringType())
-            fields.append(StructField(col, spark_type, nullable=True))
-        return StructType(fields)
+        return system_table_spark_schema()
 
     def write_results(self, rows: list[dict[str, Any]]) -> None:
         """Append rows to the system table via DataFrame writer's
@@ -511,54 +484,12 @@ class ExternalCatalogStorage:
         """
         if not rows:
             return
-        from datetime import datetime
-
         from pyspark.sql import Row
 
-        # Columns declared TIMESTAMP need real datetimes (not ISO
-        # strings) when paired with a TimestampType StructField, so
-        # parse during the cleaning pass.
-        ts_cols = {
-            col for col in SYSTEM_TABLE_COLUMNS
-            if COLUMN_DEFINITIONS[col][0] == "TIMESTAMP"
-        }
-
-        spark_rows = []
-        for row in rows:
-            cleaned = {}
-            for col in SYSTEM_TABLE_COLUMNS:
-                v = row.get(col)
-                if col == "is_active" and v is None:
-                    v = "true"
-                if col == "metric_value" and v is not None:
-                    cleaned[col] = float(v)
-                elif col == "details_json" and isinstance(v, dict):
-                    cleaned[col] = json.dumps(v)
-                elif col == "expected_value" and isinstance(v, dict):
-                    cleaned[col] = json.dumps(v)
-                elif col in ts_cols and isinstance(v, str):
-                    # System-table infrastructure — a malformed
-                    # timestamp is a producer / data-contract bug.
-                    # Coercing to NULL would silently corrupt
-                    # history (drift / forecast lookbacks key on
-                    # ``run_timestamp`` / ``partition_ts``); raise
-                    # so the bad batch fails loud instead.
-                    try:
-                        cleaned[col] = datetime.fromisoformat(v)
-                    except ValueError as e:
-                        raise ValueError(
-                            f"system-table column {col!r} got "
-                            f"non-ISO timestamp {v!r}: {e}. The "
-                            "engine writes datetime.isoformat() values "
-                            "for these fields — a non-ISO value "
-                            "indicates a producer bug. Inspect the "
-                            "calling collector / validator."
-                        ) from e
-                elif col in ts_cols and isinstance(v, datetime):
-                    cleaned[col] = v
-                else:
-                    cleaned[col] = str(v) if v is not None else None
-            spark_rows.append(Row(**cleaned))
+        # TIMESTAMP columns are parsed to datetimes (a non-ISO value
+        # raises — see ``clean_system_table_row``) so they match the
+        # TimestampType fields of the explicit schema.
+        spark_rows = [Row(**clean_system_table_row(row)) for row in rows]
 
         schema = self._system_table_spark_schema()
         df = self._spark.createDataFrame(spark_rows, schema=schema)
