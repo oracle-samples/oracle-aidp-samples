@@ -91,7 +91,7 @@ Swap the final REST sub-path to drill in (all under `/applications/<app>/…`):
 3. **Stage/task detail:** `/stages/<id>/<attempt>` (shuffle, spills, GC); `taskSummary` (p0–p100 — skew if
    max ≫ median); `taskList` for outliers.
 4. **Executors / cache:** `/allexecutors` (memory, GC); `/storage/rdd` for caching. Stragglers of many stages on
-   the **same executor** aren't skew: search the executor logs for `Compiler has been disabled` (JVM code cache full).
+   the **same executor**, with the same input as the others, point to the executor, not to skew: search the executor logs for `Compiler has been disabled` (JVM code cache full).
    **No running job and idle executors:** the driver is planning or waiting. Take thread dumps of the driver
    (`/executors/driver/threads`) before you touch the query. Fixes for both are in `aidp-spark-optimization`.
 5. **Errors:** `searchLogs` (driver/executor/events) for the exception; `summarizeMetricsData` for resource

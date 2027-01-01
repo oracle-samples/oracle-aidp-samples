@@ -37,7 +37,7 @@ Useful Data Flow keys ([supported properties](https://docs.oracle.com/iaas/data-
 
 ```bash
 oci data-flow run list-logs --run-id "$RUN" --query 'data[].name'
-oci data-flow run get-log --run-id "$RUN" --name spark_executor_stdout_<timestamp>.log.gz --file ex.gz
+oci data-flow run get-log --run-id "$RUN" --name "$LOG_NAME" --file ex.gz      # a spark_executor_stdout_… name from the list
 (gzip -dc ex.gz 2>/dev/null || cat ex.gz) | grep -a "Compiler has been disabled"   # some .gz files are plain text (observed)
 ```
 Driver and executor logs are uploaded in intervals, so wait for the run to end before concluding that a message isn't there.
@@ -46,9 +46,9 @@ Driver and executor logs are uploaded in intervals, so wait for the run to end b
 
 | Symptom | Likely cause | What to do |
 |---|---|---|
-| Executor lost with **exit code 137** | The container's memory limit, not the heap: heap + overhead (off-heap, network and compression buffers, metaspace, code cache) went over | Raise `spark.executor.memoryOverhead` or `spark.executor.memoryOverheadFactor`. A bigger heap inside the same container makes it worse |
+| Executor lost with **exit code 137** | Killed from outside, most often because heap + overhead (network and compression buffers, off-heap, metaspace, code cache) went over the container's limit | Look for `OOMKilled` or a memory message first (`04-memory-and-spill.md`), then raise `spark.executor.memoryOverhead` or `spark.executor.memoryOverheadFactor`. A bigger heap inside the same container makes it worse |
 | Pods exit within minutes, before registering, until the run fails | One executor can't start. If the others work with the same settings, suspect the machine or its network before the settings | Repeat the run once unchanged; `spark.dataflow.overAllocationRatio` |
-| Slow tasks in **many different stages, always on the same executor** | That executor: a full code cache (`05-codegen.md`), stalled storage reads, a slow host. It isn't skew | Group the slowest tasks by executor before you tune the query (`diagnosis.md`) |
+| Slow tasks in **many different stages, always on the same executor** | With the same input per task, that executor: a full code cache (`05-codegen.md`), stalled storage reads, a slow host. With more input, skew | Group the slowest tasks by executor before you tune the query (`diagnosis.md`) |
 
 ## Keep the event log, so that runs can be compared later
 
@@ -58,17 +58,20 @@ The event log has every task's metrics and makes A/B comparisons possible weeks 
 # entry.py: runs the real script, then copies the finished event log to your own bucket
 import gzip, os, runpy, shutil
 from pathlib import Path
-import oci
 
-NAMESPACE, BUCKET = "<namespace>", "<bucket>"
+NAMESPACE, BUCKET = "<namespace>", "<bucket>"                     # a bucket that only the people who need it can read
 
 def save_event_log():
+    import oci                                                    # in here, so that a missing package can't stop the job
     from pyspark import SparkContext
-    if SparkContext._active_spark_context:
-        SparkContext._active_spark_context.stop()                 # completes the file
+    sc = SparkContext._active_spark_context
+    if sc is None:                                                # the script stopped Spark itself: remove its spark.stop()
+        return print("event log not saved: no active SparkContext")
+    app = sc.applicationId
+    sc.stop()                                                     # completes the file
     signer = oci.auth.signers.get_resource_principals_signer()    # needs dataflow.auth=resource_principal and a policy
     upload = oci.object_storage.UploadManager(oci.object_storage.ObjectStorageClient({}, signer=signer))
-    for f in Path("/logs/spark").iterdir():
+    for f in Path("/logs/spark").glob(f"{app}*"):                 # this application's log only
         if f.is_file() and not f.is_symlink() and not f.name.endswith(".inprogress"):
             with open(f, "rb") as src, gzip.open(f"/tmp/{f.name}.gz", "wb", compresslevel=1) as out:
                 shutil.copyfileobj(src, out)
@@ -82,12 +85,14 @@ finally:
     except Exception as e:                                        # never let bookkeeping hide the job's own result
         print("event log not saved:", e)
 ```
-The event log contains the Spark configuration. **If a password or a token is passed as a Spark property, it ends up in the log**, so treat the bucket accordingly, or read secrets from OCI Vault in the code instead.
+With rolling event logs (`spark.eventLog.rolling.enabled=true`) the log is a folder `eventlog_v2_…` instead, which this script doesn't copy.
+
+The event log contains the Spark configuration and the SQL texts. Spark masks properties whose name looks like a secret (`spark.redaction.regex`), but **a password inside another property, a URL or a statement ends up in the log**. Restrict the bucket, and read secrets from OCI Vault in the code.
 
 ## Measuring a change on Data Flow
 
 1. Change one thing per run, through the run's configuration.
-2. Give every time window its own baseline: same shape, same region, same input. Two identical long runs commonly differ by 3 to 4%.
-3. Start from the same data. A pipeline that MERGEs into its own tables is faster or slower the second time. Restore the tables (`RESTORE TABLE … TO VERSION AS OF`, shallow clones) before each run.
+2. Give every time window its own baseline: same shape, same region, same input. Two identical 4-hour runs differed by up to 4% in our load tests. Repeat a result before you promise it.
+3. Start from the same data. A pipeline that MERGEs into its own tables is faster or slower the second time. Use **copies made for the test** (a separate database and bucket, or clones) and put those back before each run. Never run `RESTORE TABLE` on live tables for a measurement: it changes their current state, and downstream readers see the change.
 4. Compare the **whole run**, not only the phase you changed (`diagnosis.md`, *Reading rules*).
 5. Compare results as well as times, with the control described there for queries whose ties aren't ordered.

@@ -59,7 +59,7 @@ Config:
 
 **Anti-patterns (avoid when):**
 - The table is read once and discarded — compaction cost won't be amortized.
-- You set `minFileSize` **above** `maxFileSize`: finished files then stay candidates. min picks files smaller than this; max is the target output size. Equal values are fine (the OSS defaults are equal, 1 GiB each; a second OPTIMIZE rewrites nothing, checked on 3.2.0, see `08-delta-lake.md`).
+- You set `minFileSize` **above** `maxFileSize`: finished files then stay candidates. min picks files smaller than this; max is the target output size. Equal values are fine (the OSS defaults are equal, 1 GiB each; in a check on 3.2.0 a second OPTIMIZE rewrote nothing, see `08-delta-lake.md`).
 
 **Apply:**
 ```python

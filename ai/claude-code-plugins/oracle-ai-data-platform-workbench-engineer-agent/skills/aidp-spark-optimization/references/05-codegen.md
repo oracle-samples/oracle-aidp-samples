@@ -221,21 +221,22 @@ wide_agg_field_count = number_of_group_columns + number_of_aggregate_outputs
 
 ## JVM code cache full: executors that become slow and stay slow
 
-**What:** the JVM keeps compiled methods in a fixed area outside the heap, 240 MB by default. Long applications with many different queries generate a lot of code. When the area is full, the JVM **stops compiling**, and later code runs interpreted or half-optimized.
+**What:** the JVM keeps compiled methods in a fixed area outside the heap, 240 MB by default. Long applications with many different queries generate a lot of code. When the area is full, the JVM **stops compiling**, and later code runs interpreted or half-optimized. It can start again once it has freed enough space, but it may also stay off for long.
 **Why it matters:** it hits single executors, and one is enough: every stage waits for its slowest task. It looks like skew or a bad host, and it comes and goes between equal runs.
 **Patterns (suspect it when):** the application runs for more than about half an hour with hundreds of different SQL statements; some executors need several times the **CPU time** per task of the others, across many stages, with the same input per task; GC and spill are low; short test runs never show it.
 **Detect:** search the executor logs for `Compiler has been disabled`. The JVM warning names a code heap, so a search for "CodeCache is full" finds nothing:
 ```
 [1115.782s][warning][codecache] CodeHeap 'non-profiled nmethods' is full. Compiler has been disabled.
- ... stopped_count=1, restarted_count=0          <- it didn't start compiling again
+ ... stopped_count=1, restarted_count=0          <- up to this message it hadn't started again
 ```
 The number in front is seconds since the executor's start. On OCI Data Flow the details are in `spark_executor_stdout` (`10-oci-data-flow.md`).
 **Apply** `[cluster-create]` (Data Flow: application or run configuration; whether an AIDP cluster accepts this key is untested):
 ```
-spark.executor.extraJavaOptions  -XX:ReservedCodeCacheSize=1g     # append to an existing value, don't replace it
+spark.executor.extraJavaOptions  -XX:ReservedCodeCacheSize=1g
 ```
+Append it to an existing value, don't replace that one.
 **Memory:** a full code cache can't cause an out-of-memory error; the JVM just stops compiling. A 1 GB limit can use up to 784 MB more **outside** the heap, so it counts against the container's overhead, not against `spark.executor.memory` or `spark.memory.fraction`. After the change, check for executors lost with exit code 137 (`04-memory-and-spill.md`).
-**Evidence (load tests on OCI Data Flow, Spark 3.5.0, Java 17, 16 executors × 32 slots, synthetic data, a 4-hour pipeline of several hundred statements):** with the default, 1 to 8 of 16 executors filled up per run, the first after 11 to 63 minutes; 13 of 14 never compiled again; affected runs had executors with 1.2 to 1.9 times the CPU time per task. With 1 GB, no executor filled up in any run. Broadcast joins fill it sooner (15 events in one run). Its gain alone isn't measured yet.
+**Evidence (load tests on OCI Data Flow, Spark 3.5.0, Java 17, 16 executors × 32 slots, synthetic data, a 4-hour pipeline of several hundred statements):** with the default, 1 to 8 of 16 executors filled up per run, the first after 11 to 63 minutes; 13 of 14 messages said `restarted_count=0`; in two of these runs single executors used up to 1.9 times the CPU time per task of the others. With 1 GB, no executor filled up in any run. In the one run with broadcast joins and the default size there were 15 such messages. What the larger cache brings on its own isn't measured yet, and the link to the slow executors is likely, not proven.
 
 ---
 

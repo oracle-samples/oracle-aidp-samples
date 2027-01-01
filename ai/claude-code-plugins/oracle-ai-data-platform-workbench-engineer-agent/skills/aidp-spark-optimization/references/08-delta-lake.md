@@ -62,12 +62,12 @@ OPTIMIZE t WHERE date >= '2024-01-01';   -- scope to recent partitions
 from delta.tables import DeltaTable
 DeltaTable.forPath(spark, path).optimize().where("date='2024-01-01'").executeCompaction()
 ```
-Confs (`.internal`): `optimize.maxFileSize` (default **1 GiB**, target output), `optimize.minFileSize` (default **1 GiB**, files below are candidates — keep min ≤ max; **equal is fine**, see below), `optimize.maxThreads` (default **15**: at most 15 files are written at a time, whatever the cluster's size), `optimize.repartition.enabled` (true → `repartition(1)` for many tiny files).
+Confs (`.internal`): `optimize.maxFileSize` (default **1 GiB**, target output), `optimize.minFileSize` (default **1 GiB**, files below are candidates — keep min ≤ max; **equal is fine**, see below), `optimize.maxThreads` (default **15**: at most 15 bins are compacted at a time, whatever the cluster's size), `optimize.repartition.enabled` (true → `repartition(1)` for many tiny files).
 **⚠ Pairs with VACUUM (mandatory):** OPTIMIZE **rewrites into new files and leaves the old ones** (so readers/time-travel keep working) → storage *grows* until VACUUM deletes the unreferenced files past the retention window. **OPTIMIZE without VACUUM = permanent storage bloat.**
 **Patterns:** append/streaming-sink/over-partitioned tables read repeatedly; compact only recent partitions with `WHERE`.
 **Anti-patterns:** table read once (cost never amortized); latency-critical sinks; `minFileSize` **above** `maxFileSize` (finished files stay candidates); forgetting VACUUM.
-**`minFileSize` = `maxFileSize` doesn't re-pack everything.** Delta drops bins with a single file, and two nearly full files don't fit into one bin. Checked on OSS Delta 3.2.0 with both at 8 MB: 150 files → 19, a second and a third OPTIMIZE rewrote nothing, and 10 new small files were packed into 1.
-**The first compaction of a big table can take hours with an idle cluster,** because of the 15 threads. Raise `maxThreads` for that run, step by step, and watch the driver and HTTP 429 from Object Storage. Measured on 64 cores with 128 MB files: 1,510 s with 15 threads, 478 s with 64. Later runs only pack what is new.
+**`minFileSize` = `maxFileSize` doesn't re-pack everything.** Delta drops bins with a single file, and two nearly full files don't fit into one bin. Checked on OSS Delta 3.2.0 with both at 8 MB: 150 files → 19, a second and a third OPTIMIZE rewrote nothing, and 10 new small files were packed into 1. Files that came out small enough to share a bin, or that have many deleted rows, can still be picked up again.
+**The first compaction of a big table can take hours with an idle cluster,** because of the 15 threads. Raise `maxThreads` for that run, step by step, and watch the driver and HTTP 429 from Object Storage. Measured on 64 cores with 128 MB files: 1,510 s with 15 threads, 478 s with 64. Later runs mostly pack what is new.
 
 ### Optimized writes (`optimizeWrite`) `[3.2.0]` (since 3.1.0)
 **What:** pre-write shuffle rebalances data so each partition writes fewer, well-sized files — prevents the small-file problem *at write time*.
@@ -129,23 +129,25 @@ REORG TABLE t APPLY (PURGE);   -- materialize/remove DVs (idempotent)
 ```
 **Patterns:** frequent point DELETE/UPDATE/MERGE on large tables (GDPR deletes, CDC merges with few changed rows/file).
 **Anti-patterns/tradeoff:** read path pays a DV-apply cost; raises reader+writer protocol (older clients locked out; 3.0+ can drop the feature); soft-deleted data lingers until VACUUM (privacy/storage).
-**Strongest case: several MERGEs in a row on the same table** (load, then patch a few columns at a time). Without DVs each statement rewrites the same files again. Load test, three such tables of a 4-hour pipeline: the worst table went from 72–79 to 31 min, the whole run took 8–11% less. Tasks that only read these tables took 3–4% longer with one run's vectors. Vectors pile up until `REORG … APPLY (PURGE)` or a rewrite, so schedule one and measure the readers again after a week.
+**Strongest case: several MERGEs in a row on the same table** (load, then patch a few columns at a time). Without DVs each statement rewrites the same files again. Load test, three such tables of a 4-hour pipeline: the worst table went from 72–79 to 31 min, the whole run took 8–11% less. Tasks that only read these tables took 3–4% longer with one run's vectors. Each data file has one current vector, but deleted rows and the number of affected files grow until `REORG … APPLY (PURGE)` or a rewrite. Measure the readers again after a week of updates, and schedule the purge by what you see.
 **⚠ Check every MERGE on the table after enabling DVs:** one of them may stop in planning, next section.
 
 ### MERGE with many null-safe comparisons + deletion vectors: the driver plans for minutes or hours `[3.1.0]` `[3.2.0]`
 **Symptom:** after DVs are enabled, one MERGE has **no running job for a long time**; the executors are idle and the driver uses exactly one core. Its `ON` clause detects changes column by column: `NOT (t.c1 <=> s.c1 AND … AND t.c14 <=> s.c14)`.
-**Cause:** with DVs on the target, Spark's optimizer rule `PruneFilters` derives all constraints of the plan, and their number explodes with the number of `<=>` comparisons. It depends on the statement, not on the data: 2,000 rows are enough to reproduce it.
-**Prove it:** driver thread dump (Spark UI → Executors → driver → Thread Dump, or `jstack`) a few times, a minute apart. The busy thread stays in `org.apache.spark.sql.catalyst.optimizer.PruneFilters` / `QueryPlanConstraints`.
+**Cause (from thread dumps and the reproduction below):** with DVs on the target, Spark's optimizer rule `PruneFilters` derives the constraints of the plan, and planning time grows steeply with the number of `<=>` comparisons. Little data is enough: 2,000 rows reproduce it.
+**Prove it:** driver thread dump (Spark UI → Executors → driver → Thread Dump, or `jstack`) a few times, a minute apart. The busy thread stays in `org.apache.spark.sql.catalyst.optimizer.PruneFilters` / `QueryPlanConstraints`. Without that signature, look for another cause before you exclude the rule.
 **Fix** `[notebook]` (Data Flow: application configuration works too):
 ```python
 KEY, RULE = "spark.sql.optimizer.excludedRules", "org.apache.spark.sql.catalyst.optimizer.PruneFilters"
 before = spark.conf.get(KEY, None)
 spark.conf.set(KEY, ",".join(filter(None, [before, RULE])))      # keeps rules that were excluded already
-# ... the MERGE ...
-spark.conf.set(KEY, before) if before else spark.conf.unset(KEY)
+try:
+    ...                                                          # the MERGE
+finally:                                                         # also when the MERGE fails
+    spark.conf.set(KEY, before) if before is not None else spark.conf.unset(KEY)
 ```
-The rule only removes filters that are always true or already implied, so results don't change. Other threads of the same session skip the rule too while it is set; that is harmless, but it can change their plans. `spark.sql.constraintPropagation.enabled=false` also works, but switches off more.
-**What doesn't help:** comparing two structs instead of the columns, and staging the source in a table first.
+The rule only simplifies filters (drops those that are always true or already implied, replaces always-false ones with an empty relation), so results don't change, but other plans can get slower without it. **Concurrent work:** other threads of the same session skip the rule too while it is set, and two threads that set and restore it at the same time can overwrite each other. Run the MERGE in its own session then (`spark.newSession()`; temp views don't come along), or set the rule once for the whole application and measure the total. `spark.sql.constraintPropagation.enabled=false` also works, but switches off more.
+**What didn't help in the reproduction:** comparing two structs instead of the columns, and a source that is a plain join of tables.
 
 | Columns compared | 8 | 10 | 12 | 14 | 14, rule excluded | 14, no DVs |
 |---|---|---|---|---|---|---|
@@ -163,7 +165,7 @@ spark.sql("MERGE INTO target t USING (SELECT t.id, " + ", ".join(f"l.{c}" for c 
 ```
 
 ### MERGE performance `[3.2.0]`
-**Tips:** (1) **Add partition/clustering predicates to the `ON` clause** — MERGE scans the *whole* target by default. (2) Compact small files first. (3) Deletion vectors avoid full-file rewrites for matched rows. (4) Pre-dedupe the source (duplicate source keys fail the merge). (5) `spark.databricks.delta.merge.repartitionBeforeWrite.enabled` (false) → fewer small files on partitioned targets. (6) Balance `spark.sql.shuffle.partitions` (MERGE shuffles several times — too high = small-file explosion).
+**Tips:** (1) **Add partition/clustering predicates to the `ON` clause** — MERGE scans the *whole* target by default. (2) Compact small files first. (3) Deletion vectors avoid full-file rewrites for matched rows. (4) Pre-dedupe the source (duplicate source keys fail the merge). (5) `spark.databricks.delta.merge.repartitionBeforeWrite.enabled` (default **true** in 3.1 and 3.2) repartitions by the partition columns before the write → fewer small files, on **partitioned** targets only. (6) Balance `spark.sql.shuffle.partitions` (MERGE shuffles several times — too high = small-file explosion).
 **Anti-pattern:** no `ON` predicate on a huge target = full scan + conflict-prone. (See JOIN-over-MERGE for full reloads: `06-caching-materialization.md`.)
 
 ### Change Data Feed (CDF) `[3.2.0]` (since 2.0; off by default)

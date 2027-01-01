@@ -69,9 +69,12 @@ Config: none new — `[notebook]` code change.
 ## Register only the missing partitions
 
 **What:** a job that runs `ALTER TABLE … ADD IF NOT EXISTS PARTITION` for every expected partition pays a metastore round trip for each one, also for those that exist. List once, then add the missing ones in one statement.
+**Scope:** tables whose partitions live in the metastore (external Parquet, CSV, Hive tables). Delta tables don't need it and refuse the statement. The example assumes one partition column `dt` and the default folder layout; add `LOCATION` if yours differs. With a huge number of partitions, list only the range you need (`SHOW PARTITIONS t PARTITION (…)`).
 **Why:** the calls run one after another on the driver, often behind a lock that other driver threads need, so the whole phase waits for metadata.
 **Apply:**
 ```python
+from datetime import date
+wanted_dates = [str(date.fromisoformat(d)) for d in wanted_dates]                    # refuses anything that isn't a date
 have = {r.partition for r in spark.sql(f"SHOW PARTITIONS {table}").collect()}        # e.g. 'dt=2026-01-31'; one call
 missing = [d for d in wanted_dates if f"dt={d}" not in have]                         # same text form as SHOW PARTITIONS prints
 if missing:

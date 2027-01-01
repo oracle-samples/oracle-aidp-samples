@@ -31,7 +31,7 @@ Kernel fallback paths: `""` (app id) → `{appId}/sql/{id}` → `{appId}/jobs/{i
 | Output is thousands of small files | No AQE coalesce / over-partitioned write | `07-aqe.md`, `03-file-layout-io.md` |
 | **No job runs, executors idle, driver busy on one core** for minutes | Query planning. Take driver thread dumps: `PruneFilters`/`QueryPlanConstraints` after enabling deletion vectors, else a huge plan or file listing | `08-delta-lake.md`, `03-file-layout-io.md` |
 | No job runs, driver **idle** too | Waiting for a metastore, a lock or a database | `06-caching-materialization.md` |
-| Stragglers in many stages, **always on the same executor**, higher CPU time for the same input | Not skew: JVM code cache full, or a slow host | `05-codegen.md`, `10-oci-data-flow.md` |
+| Stragglers in many stages, **always on the same executor**, higher CPU time for the same input | Often the executor itself: JVM code cache full, or a slow host. Rule out hot or cached partitions that keep landing there | `05-codegen.md`, `10-oci-data-flow.md` |
 
 ## Metrics that matter
 
@@ -53,12 +53,12 @@ Kernel fallback paths: `""` (app id) → `{appId}/sql/{id}` → `{appId}/jobs/{i
 - **Separate AQE-skipped stages** — do not count skipped stages as time spent.
 - **Compare p50, not just wall time** — p50 strips skew noise and exposes per-task cost. If p50≈p100, it's uniform CPU overhead, not skew.
 - **Prove equivalence before A/B** — same input, rows, columns, result count. Otherwise you're not benchmarking the change.
-- **Group the stragglers by executor before calling it skew** — if the slowest tasks of different stages sit on one executor, tuning the query won't help.
-- **Know the spread first** — run the unchanged job twice. Long pipelines commonly differ by 3–4% between equal runs. A smaller gain from one run isn't a result.
+- **Group the stragglers by executor before calling it skew** — if the slowest tasks of different stages sit on one executor, compare their records, bytes, CPU time and GC with the other tasks. Same input but more CPU time points to the executor, more input points to skew.
+- **Know the spread first** — run the unchanged job at least twice. Equal runs of a 4-hour load-test pipeline differed by up to 4%; yours may differ more. A gain from one run is an observation: repeat it before you promise it, above all when it isn't clearly larger than the spread.
 - **Judge the whole run, not only the phase you changed** — time saved in one phase can be lost in a later one. Seen twice in load tests: 20 min saved early, the next phase 25 min longer, no gain in total. Report the phase and the total.
-- **Differences in content need a control** — many pipelines aren't deterministic (`row_number()` over ties, `first()`, `collect_list`, load timestamps). Run the *unchanged* job twice from the same starting data and note which tables and columns differ. A change is suspicious only where those control runs agree and the changed run doesn't. Then fix the ties with a complete `ORDER BY`.
+- **Differences in content need a control** — many pipelines aren't deterministic (`row_number()` over ties, `first()`, `collect_list`, load timestamps). Run the *unchanged* job twice from the same starting data and note which tables and columns differ. Where the control runs agree and the changed run doesn't, treat it as an error until it's explained. Where they already differ, the control **doesn't clear the change**: compare row counts, keys, sums and the deterministic columns, and name the reason (which tie, which timestamp). A complete `ORDER BY` fixes ties; `first()` and `collect_list` need an ordered input or a sort of the result.
 - **If scan + shuffle stayed flat but CPU dropped**, the win was execution-path (e.g. codegen), not I/O.
-- **Verify a config took effect** — read it back (`spark.sparkContext.getConf().get(...)` or `spark_get_environment`). A `[cluster-create]` config set from a notebook **raises `CANNOT_MODIFY_CONFIG`** (it errors, not silently) — it must be set in the cluster config + restart (see `config-matrix.md`).
+- **Verify a config took effect** — read it back: `spark.conf.get(...)` for `spark.sql.*` keys, `spark.sparkContext.getConf().get(...)` or `spark_get_environment` for startup keys. A `[cluster-create]` config set from a notebook **raises `CANNOT_MODIFY_CONFIG`** (it errors, not silently) — it must be set in the cluster config + restart (see `config-matrix.md`).
 
 ## The measurement loop
 Detect → diagnose (plan + metrics) → propose (pick technique) → apply (code/config; mind `[notebook]` vs `[cluster-create]`) → re-run same cluster+data → compare same metrics (wall time, shuffle, spill, skew ratio, output files).

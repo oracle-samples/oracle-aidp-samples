@@ -56,7 +56,7 @@ Agent decision aid. Pick by symptom (table) or scan the impact-ranked list. Alwa
 
 ## Don't
 - Don't add hardware to fix skew or a redundant shuffle — fix the query first (`cluster-sizing.md`).
-- Don't raise `shuffle.partitions` for a whole MERGE pipeline because the cluster has more slots — it multiplies the files (`01-partitioning.md`).
+- Don't raise `shuffle.partitions` for a whole MERGE pipeline because the cluster has more slots — it can multiply the files (`01-partitioning.md`).
 - Don't report a gain from one run, or from one phase alone (`diagnosis.md`).
 - Don't `repartition()` without a reason — it's a full shuffle (`01-partitioning.md`).
 - Don't set a `[cluster-create]` config from a notebook and assume it applied — verify (`config-matrix.md`).

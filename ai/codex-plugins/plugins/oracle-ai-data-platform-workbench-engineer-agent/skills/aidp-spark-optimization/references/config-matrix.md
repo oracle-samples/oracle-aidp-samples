@@ -44,7 +44,7 @@ Defaults are open-source Apache Spark 3.5.0. **Where-to-set** is the operative c
 
 | Config | Default | Where | Effect |
 |---|---|---|---|
-| `spark.sql.shuffle.partitions` | 200 | [notebook] | Set ~2–3× total cores for large shuffles; let AQE coalesce. In MERGE pipelines it also sets the number of files written: raise it per statement (`01-partitioning.md`). |
+| `spark.sql.shuffle.partitions` | 200 | [notebook] | Set ~2–3× total cores for large shuffles; let AQE coalesce. In MERGE pipelines a higher value can write more, smaller files: raise it per statement (`01-partitioning.md`). |
 | `spark.sql.files.maxPartitionBytes` | 128MB | [notebook] | Bytes packed per read task. Raise to read >128MB/task. |
 | `spark.sql.files.openCostInBytes` | 4MB | [notebook] (advanced/internal) | Per-file open cost in bin-packing; high with many small files inflates read cost. |
 | `spark.sql.files.minPartitionNum` | = leafNodeDefaultParallelism | [notebook] | Floor on read partitions. |
@@ -74,7 +74,7 @@ Defaults are open-source Apache Spark 3.5.0. **Where-to-set** is the operative c
 | `spark.executor.memory` | 1g (AIDP derives ≈0.74–0.84× worker RAM; live: 24275m on a 32GB worker ≈ 0.74×) | **[cluster-create]** | Set via worker RAM tier. |
 | `spark.executor.memoryOverhead` | derived | [cluster-create] | JVM/PySpark overhead. |
 | `spark.executor.cores` | 1 (AIDP = 2 × OCPU) | **[non-modifiable]** | Tasks per worker; change via OCPU tier. |
-| `spark.executor.extraJavaOptions` = `-XX:ReservedCodeCacheSize=1g` | 240 MB (JVM) | **[cluster-create]** | Long applications with hundreds of statements: keeps the JIT compiler running. Counts against the overhead, not the heap. Append to an existing value. See `05-codegen.md`. |
+| `spark.executor.extraJavaOptions` = `-XX:ReservedCodeCacheSize=1g` | 240 MB (JVM) | **[cluster-create]** | Long applications with hundreds of statements: kept the JIT compiler running in load tests. Counts against the overhead, not the heap. Append to an existing value. See `05-codegen.md`. |
 | `spark.serializer` | JavaSerializer | **[cluster-create]** | Set `KryoSerializer` for faster/compacter shuffle+cache. |
 
 ## Codegen (all [notebook]; advanced/internal — tune per-job, with caution)

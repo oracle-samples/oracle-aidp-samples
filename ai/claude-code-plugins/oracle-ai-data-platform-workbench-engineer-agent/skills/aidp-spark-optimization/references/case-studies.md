@@ -1,6 +1,6 @@
 # Case studies — real before/after evidence
 
-Use these numbers when proposing a technique (sets expectations) and as templates for the measurement loop. Two sources: **AIDP reproductions** (4-core `ephemeral_01`, Spark 3.5.0, full Spark UI evidence) and **field engagements** (large clusters). Numbers are workload-specific — they show direction and magnitude, not guarantees.
+Use these numbers when proposing a technique (sets expectations) and as templates for the measurement loop. Two sources: **AIDP reproductions** (one 4-core cluster, Spark 3.5.0, full Spark UI evidence) and **field engagements** (large clusters). Numbers are workload-specific — they show direction and magnitude, not guarantees.
 
 ## AIDP reproductions (4-core cluster, Spark 3.5.0)
 
@@ -15,7 +15,7 @@ Use these numbers when proposing a technique (sets expectations) and as template
 
 ## Load tests on OCI Data Flow (16 executors × 16 OCPU = 512 slots, Spark 3.5.0, Delta 3.1, synthetic data)
 
-One pipeline: about 280 landing MERGEs, extracts, then a 3-hour phase of wide MERGEs into large tables; about 4 hours in all. Each figure is compared with a run of the unchanged job in the same environment and time window. Equal runs differ by up to 4%.
+One pipeline: about 280 landing MERGEs, extracts, then a 3-hour phase of wide MERGEs into large tables; about 4 hours in all. Each figure is compared with a run of the unchanged job in the same environment and time window. Equal runs differ by up to 4%. **A result with one run is an observation, not a proven gain;** the column *Runs* says how many changed runs are behind each line.
 
 | # | Change | Whole run | Key signal | Runs | Ref |
 |---|---|---|---|---|---|
