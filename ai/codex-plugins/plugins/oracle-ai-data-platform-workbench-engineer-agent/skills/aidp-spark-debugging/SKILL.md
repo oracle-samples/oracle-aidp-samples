@@ -90,15 +90,19 @@ Swap the final REST sub-path to drill in (all under `/applications/<app>/…`):
    the failing/slow id; then `/jobs/<id>` / `/sql/<execId>` for the plan + stage ids.
 3. **Stage/task detail:** `/stages/<id>/<attempt>` (shuffle, spills, GC); `taskSummary` (p0–p100 — skew if
    max ≫ median); `taskList` for outliers.
-4. **Executors / cache:** `/allexecutors` (memory, GC); `/storage/rdd` for caching.
+4. **Executors / cache:** `/allexecutors` (memory, GC); `/storage/rdd` for caching. Stragglers of many stages on
+   the **same executor** aren't skew: search the executor logs for `Compiler has been disabled` (JVM code cache full).
+   **No running job and idle executors:** the driver is planning or waiting. Take thread dumps of the driver
+   (`/executors/driver/threads`) before you touch the query. Fixes for both are in `aidp-spark-optimization`.
 5. **Errors:** `searchLogs` (driver/executor/events) for the exception; `summarizeMetricsData` for resource
    pressure (use ms-precision ISO timestamps; ≤24h window).
 6. **Report** the root-cause signal (skew / spill / OOM / wrong cluster / data error) with the evidence, and
    a concrete next step.
 
 ## Scope note
+For **OCI Data Flow** applications, start with `aidp-spark-optimization/references/10-oci-data-flow.md` (logs, exit codes, event log).
 This is triage. For deep query rewrites/tuning (wide aggregations, skewed joins, driver-side loops), defer
-to the upstream **spark-performance-optimization** / **spark-ui-investigation** skills — don't duplicate
+to the **`aidp-spark-optimization`** skill — don't duplicate
 them here.
 
 ## References

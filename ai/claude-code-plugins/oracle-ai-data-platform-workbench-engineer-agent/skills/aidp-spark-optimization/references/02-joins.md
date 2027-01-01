@@ -42,6 +42,8 @@ big_fact.join(broadcast(small_dim), "key")
 | `spark.driver.maxResultSize` | `1g` | raise if broadcasting >~1GB | [cluster-create] |
 | `spark.sql.adaptive.autoBroadcastJoinThreshold` | = `autoBroadcastJoinThreshold` | runtime SMJ→broadcast cap (see `07-aqe.md`) | [notebook] |
 
+**First check that broadcasts aren't switched off.** Read the effective value in the Environment tab: an inherited configuration can carry `-1` for a reason nobody remembers. Load test, a 4-hour pipeline that had `-1` (16 × 16-OCPU executors): 64 MB alone 15% less, with a 1 GB JVM code cache (`05-codegen.md`) 28% less. Disk spill nearly doubled while the run got shorter, so judge by the run time.
+**Results can look different afterwards without being wrong:** where a query picks one of several tied rows (`row_number()` or `dropDuplicates` with an incomplete order), another join strategy can pick another one. Use the control in `diagnosis.md`, *Reading rules*.
 **Evidence:** field engagement — threshold 10MB→1gb gave 56→48 min ("shuffle-less joins"); broadcast worked **comfortably up to ~1GB** on 128GB executors / 64GB driver. AIDP reproduction — once the dim is filtered to 13.4MB it auto-broadcasts and the write stage drops 68.2s→45.6s.
 **Detect in Spark UI:** SQL tab shows `SortMergeJoin` with an `Exchange` under each child; the small child's `data size` is far under your executor memory. After the fix it becomes `BroadcastHashJoin` + `BroadcastExchange`. Cross-ref `diagnosis.md`.
 

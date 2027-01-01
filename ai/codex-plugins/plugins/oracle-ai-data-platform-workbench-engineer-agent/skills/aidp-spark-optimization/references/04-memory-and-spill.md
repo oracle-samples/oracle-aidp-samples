@@ -167,6 +167,14 @@ Config: `spark.serializer` = default `org.apache.spark.serializer.JavaSerializer
 
 ---
 
+## Executor lost with exit code 137: the container, not the heap
+
+**What:** the operating system or Kubernetes stopped the process because the **whole container** went over its limit: heap + everything outside it (network and compression buffers, off-heap, metaspace, JVM code cache, Python workers). A Java `OutOfMemoryError` is the other case: there the heap itself is full.
+**Fix:** raise `spark.executor.memoryOverhead` or `spark.executor.memoryOverheadFactor` **[cluster-create]**, or reduce what sits outside the heap. Raising `spark.executor.memory` inside the same container, or `spark.memory.fraction`, doesn't help: neither adds room outside the heap.
+**Check it after** every setting that uses memory outside the heap: larger zstd buffers (`spark.io.compression.zstd.bufferSize`), off-heap memory, a larger code cache (`05-codegen.md`).
+
+---
+
 ## GC pressure (a spill-adjacent symptom)
 
 **What:** high JVM garbage-collection time inflates task duration without doing useful work; often co-travels with under-memory and large on-heap footprints.

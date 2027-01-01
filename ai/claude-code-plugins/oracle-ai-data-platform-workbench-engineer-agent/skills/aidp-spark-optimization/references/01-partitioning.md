@@ -85,6 +85,10 @@ spark.conf.unset("spark.sql.shuffle.partitions")       # revert: shared SparkSes
 ```
   Config: `spark.sql.shuffle.partitions` = default `200` → suggested `~2-3x total cores` for large shuffles  [notebook]
   Interplay: keep `spark.sql.adaptive.coalescePartitions.enabled=true` [notebook] so AQE merges down over-provisioned partitions toward `advisoryPartitionSizeInBytes` (64MB default). Set a high `shuffle.partitions` as the *ceiling* and let AQE find the right count. See `07-aqe.md`.
+**⚠ In a MERGE pipeline this setting is also a file count.** A Delta MERGE (without optimized writes) writes about one file per shuffle partition and table, and every later read of that table gets one task per small file. AQE doesn't prevent it: with the default `parallelismFirst=true` it merges partitions only down to what keeps all cores busy, with a floor of 1 MB (`07-aqe.md`). So a higher value can speed up one big join and slow down everything that reads the results. Load test, a phase of about 280 MERGEs followed by extracts (512 slots): with 512 instead of 200 partitions the phase wrote 13,600 instead of 6,000 files, the extracts needed 66% more task time, and the run took about 5% **longer**.
+  - "Partitions ≥ task slots" is a reason to raise it only for stages whose tasks are big. Many statements running side by side fill the slots as well.
+  - Raise it **around the heavy statements only** (`spark.conf.set` before, old value back afterwards), or pair it with optimized writes.
+  - Measure before you use `coalescePartitions.parallelismFirst=false` for everything: with a 64 MB advisory size it made small and mid-sized MERGEs slower in the same tests.
 **Evidence:** General OSS guidance (Spark 3.5.0 docs + field practice): 200 is a starting default, not a target; aim ~128-200MB per shuffle partition. (Memory-driven sizing math lives in `04-memory-and-spill.md`.)
 **Detect in Spark UI:** SQL/Stages tab — a shuffle stage with exactly 200 tasks regardless of data; or 200 tasks where a few are huge (spill) and most are empty. Task `p100/p50` skew points to `02-joins.md`/`07-aqe.md` instead.
 
@@ -215,7 +219,7 @@ Config: these are **read options**, not Spark confs. See the AIDP connector skil
 ## Quick decisions
 
 - Tiny DataFrame, many partitions/empties, read repeatedly → build via one `createDataFrame(list)`, then `repartition(1).cache()`. (`06-caching-materialization.md`)
-- Large shuffle, too few/too many partitions → set `spark.sql.shuffle.partitions` ~2-3x cores [notebook], keep AQE coalescing on. (`07-aqe.md`)
+- Large shuffle, too few/too many partitions → set `spark.sql.shuffle.partitions` ~2-3x cores [notebook], keep AQE coalescing on. In a MERGE pipeline only around the heavy statements. (`07-aqe.md`)
 - Need balance/more parallelism → `repartition` (paid shuffle, do it for a reason). Need to shrink files only → `coalesce`. AQE on + want skew/file-size-aware → `/*+ REBALANCE */`.
 - About to `repartition` "to be safe" → don't; measure first (field: `repartition(24)` on 270GB = 18→45 min).
 - Many small files / coarsen read tasks → `maxPartitionBytes` + `openCostInBytes` [notebook] (`03-file-layout-io.md`).

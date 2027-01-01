@@ -13,6 +13,19 @@ Use these numbers when proposing a technique (sets expectations) and as template
 | R5 | **Delta optimized writes** (`optimizeWrite`) | **40 files → 1** in one write pass | prevents the small-file problem at write time (no separate OPTIMIZE) | `08-delta-lake.md` |
 | R6 | **Delta deletion vectors** on a 1-row DELETE | full-file rewrite → **none** | DV off: parquet 5→6 (file rewritten); DV on: 5→5 + a `.bin` deletion vector | `08-delta-lake.md` |
 
+## Load tests on OCI Data Flow (16 executors × 16 OCPU = 512 slots, Spark 3.5.0, Delta 3.1, synthetic data)
+
+One pipeline: about 280 landing MERGEs, extracts, then a 3-hour phase of wide MERGEs into large tables; about 4 hours in all. Each figure is compared with a run of the unchanged job in the same environment and time window. Equal runs differ by up to 4%.
+
+| # | Change | Whole run | Key signal | Runs | Ref |
+|---|---|---|---|---|---|
+| L1 | Broadcast joins back on (`-1` → 64 MB) | −15% | worst table 92 → 54 min; no change in the landing phase | 1 | `02-joins.md` |
+| L2 | L1 + `ReservedCodeCacheSize=1g` | −28% | worst table 92 → 42 min; no full code cache | 1 | `05-codegen.md` |
+| L3 | L2 + 512 shuffle partitions for the heavy phase only | −31%, −32% | repeated in a second environment; the partitions add little to L2 | 2 | `01-partitioning.md` |
+| L4 | 512 shuffle partitions for everything, short run without the heavy phase | **+5%** | files written 6,000 → 13,600 | 1 | `01-partitioning.md` |
+| L5 | Deletion vectors on three tables that get several MERGEs in a row | −8 to −11% | worst table 72–79 → 31 min, although one MERGE hung in planning for 38 min | 1 | `08-delta-lake.md` |
+| L6 | Early phase 20 min shorter (partition registration, order of checks) | **±0%** | a later phase took 25 min longer, both times; cause under investigation | 2 | `diagnosis.md` |
+
 ## Field engagements (large clusters)
 
 | # | Optimization | Before → After | Note | Ref |
