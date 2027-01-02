@@ -129,7 +129,7 @@ REORG TABLE t APPLY (PURGE);   -- materialize/remove DVs (idempotent)
 ```
 **Patterns:** frequent point DELETE/UPDATE/MERGE on large tables (GDPR deletes, CDC merges with few changed rows/file).
 **Anti-patterns/tradeoff:** read path pays a DV-apply cost; raises reader+writer protocol (older clients locked out; 3.0+ can drop the feature); soft-deleted data lingers until VACUUM (privacy/storage).
-**Strongest case: several MERGEs in a row on the same table** (load, then patch a few columns at a time). Without DVs each statement rewrites the same files again. Load test, three such tables of a 4-hour pipeline: the worst table went from 72–79 to 31 min, the whole run took 8–11% less. Tasks that only read these tables took 3–4% longer with one run's vectors. Each data file has one current vector, but deleted rows and the number of affected files grow until `REORG … APPLY (PURGE)` or a rewrite. Measure the readers again after a week of updates, and schedule the purge by what you see.
+**Strongest case: several MERGEs in a row on the same table** (load, then patch a few columns at a time). Without DVs each statement rewrites the same files again. Load test, three such tables of a 4-hour pipeline: the worst table went from 72–79 to 31 min, the whole run took 8–11% less, and 20% less once the planning problem of the next section was out of the way. Tasks that only read these tables took 3–4% longer with one run's vectors. Each data file has one current vector, but deleted rows and the number of affected files grow until `REORG … APPLY (PURGE)` or a rewrite. Measure the readers again after a week of updates, and schedule the purge by what you see.
 **⚠ Check every MERGE on the table after enabling DVs:** one of them may stop in planning, next section.
 
 ### MERGE with many null-safe comparisons + deletion vectors: the driver plans for minutes or hours `[3.1.0]` `[3.2.0]`
@@ -147,6 +147,7 @@ finally:                                                         # also when the
     spark.conf.set(KEY, before) if before is not None else spark.conf.unset(KEY)
 ```
 The rule only simplifies filters (drops those that are always true or already implied, replaces always-false ones with an empty relation), so results don't change, but other plans can get slower without it. **Concurrent work:** other threads of the same session skip the rule too while it is set, and two threads that set and restore it at the same time can overwrite each other. Run the MERGE in its own session then (`spark.newSession()`; temp views don't come along), or set the rule once for the whole application and measure the total. `spark.sql.constraintPropagation.enabled=false` also works, but switches off more.
+**In a full run:** the rule excluded for the whole application of the 4-hour load test. The MERGE that had planned for 38 minutes no longer did, the run took 184 instead of 229 min (20% less, one run), and every table that is stable between runs of the unchanged job had the same content.
 **What didn't help in the reproduction:** comparing two structs instead of the columns, and a source that is a plain join of tables.
 
 | Columns compared | 8 | 10 | 12 | 14 | 14, rule excluded | 14, no DVs |

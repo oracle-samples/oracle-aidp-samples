@@ -81,7 +81,7 @@ if missing:
     spark.sql(f"ALTER TABLE {table} ADD IF NOT EXISTS " + " ".join(f"PARTITION (dt='{d}')" for d in missing))
 ```
 Keep `IF NOT EXISTS`: another job may add the same partition between the two statements.
-**Evidence:** load tests, about 80 partitions per run, most of them present, registered under a lock that 32 driver threads share: the landing phase took 10–11 min instead of 18–24. Look at the whole run as well: in a longer pipeline a later phase lost the same time again (`case-studies.md`, L6).
+**Evidence:** load tests, about 80 partitions per run, most of them present, registered under a lock that 32 driver threads share: the landing phase took 10–11 min instead of 18–24. Look at the whole run as well: in a longer pipeline a later phase lost the same time again until the executors got a larger code cache (`case-studies.md`, L6 and L7).
 **Detect:** driver log with long rows of `ALTER TABLE`/`add_partitions` calls while no job runs.
 
 ---
