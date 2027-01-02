@@ -29,5 +29,5 @@ Compute (infra) metrics: `get_cluster_metrics` (CpuUtilization, MemoryUtilizatio
 
 - **Never call `spark.stop()`** in an AIDP notebook — it kills the kernel's Spark context and breaks all later cells; the session must be restarted.
 - Prefer `oci://` paths over `compute:///` for durable I/O across runs.
-- For optimization tests use **`ephemeral_01`** or **`dataquality`** compute. Isolate a benchmark (own cluster or quiet window) so other notebooks' jobs and config changes don't contaminate metrics.
+- For optimization tests use a small separate test cluster. Isolate a benchmark (own cluster or quiet window) so other notebooks' jobs and config changes don't contaminate metrics.
 - Prove equivalence before A/B (same input/rows/columns/result); separate AQE-skipped stages; compare p50, not just wall time (`diagnosis.md`).

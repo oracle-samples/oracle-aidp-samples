@@ -7,6 +7,7 @@ Defaults are open-source Apache Spark 3.5.0. **Where-to-set** is the operative c
 - **[notebook]** — runtime SQL conf; `spark.conf.set(...)` takes effect this session. All `spark.sql.*`.
 - **[cluster-create]** — startup/cluster config; read at executor/JVM launch. Set it in the cluster's Spark config; **changing it on a live cluster needs a restart**. A notebook `spark.conf.set` on these **raises `AnalysisException [CANNOT_MODIFY_CONFIG]`** (verified live on Spark 3.5.0 — it errors, it is *not* silently ignored). Set them in the cluster's **Spark Advanced Configurations** at create time (the cluster `sparkAdvancedConfigurations` field). Read effective values with `spark.sparkContext.getConf().get(...)` or `spark_get_environment`.
 - **[non-modifiable]** — not exposed by AIDP / derived. e.g. `spark.executor.cores` = 2 × OCPU.
+- **On OCI Data Flow** every key goes into the application or run configuration, and nothing leaks between runs: `10-oci-data-flow.md`.
 - **[Delta]** — open-source Delta Lake conf; `spark.conf.set` works (notebook), governs the Delta write/OPTIMIZE op.
 
 > **Shared-cluster caveat (one SparkSession per cluster):** a `[notebook]` `spark.conf.set` **leaks to every other notebook/job on that cluster**. Revert it explicitly when done (`spark.conf.unset(key)` or restore the previous value). A cluster restart resets everything to the cluster config. See `aidp-notes.md`.
@@ -43,7 +44,7 @@ Defaults are open-source Apache Spark 3.5.0. **Where-to-set** is the operative c
 
 | Config | Default | Where | Effect |
 |---|---|---|---|
-| `spark.sql.shuffle.partitions` | 200 | [notebook] | Set ~2–3× total cores for large shuffles; let AQE coalesce. |
+| `spark.sql.shuffle.partitions` | 200 | [notebook] | Set ~2–3× total cores for large shuffles; let AQE coalesce. In MERGE pipelines a higher value can write more, smaller files: raise it per statement (`01-partitioning.md`). |
 | `spark.sql.files.maxPartitionBytes` | 128MB | [notebook] | Bytes packed per read task. Raise to read >128MB/task. |
 | `spark.sql.files.openCostInBytes` | 4MB | [notebook] (advanced/internal) | Per-file open cost in bin-packing; high with many small files inflates read cost. |
 | `spark.sql.files.minPartitionNum` | = leafNodeDefaultParallelism | [notebook] | Floor on read partitions. |
@@ -73,6 +74,7 @@ Defaults are open-source Apache Spark 3.5.0. **Where-to-set** is the operative c
 | `spark.executor.memory` | 1g (AIDP derives ≈0.74–0.84× worker RAM; live: 24275m on a 32GB worker ≈ 0.74×) | **[cluster-create]** | Set via worker RAM tier. |
 | `spark.executor.memoryOverhead` | derived | [cluster-create] | JVM/PySpark overhead. |
 | `spark.executor.cores` | 1 (AIDP = 2 × OCPU) | **[non-modifiable]** | Tasks per worker; change via OCPU tier. |
+| `spark.executor.extraJavaOptions` = `-XX:ReservedCodeCacheSize=1g` | 240 MB (JVM) | **[cluster-create]** | Long applications with hundreds of statements: kept the JIT compiler running in load tests. Counts against the overhead, not the heap. Append to an existing value. See `05-codegen.md`. |
 | `spark.serializer` | JavaSerializer | **[cluster-create]** | Set `KryoSerializer` for faster/compacter shuffle+cache. |
 
 ## Codegen (all [notebook]; advanced/internal — tune per-job, with caution)
@@ -80,6 +82,7 @@ Defaults are open-source Apache Spark 3.5.0. **Where-to-set** is the operative c
 | Config | Default | Effect |
 |---|---|---|
 | `spark.sql.codegen.wholeStage` | true | Keep on globally. Do not disable for the whole app. |
+| `spark.sql.optimizer.excludedRules` | (empty) | Comma-separated optimizer rules to skip. `org.apache.spark.sql.catalyst.optimizer.PruneFilters` when a MERGE into a table with deletion vectors hangs in planning (`08-delta-lake.md`). Not a codegen key; use it for a proven planning problem only. |
 | `spark.sql.codegen.maxFields` | 100 | Above this, whole-stage codegen falls back. **Lower it** (e.g. 50) for a CPU-bound very-wide aggregation that is slower with codegen on. See `05-codegen.md`. |
 
 ## Delta Lake 3.2.0 (OSS) — table properties + OPTIMIZE/write confs

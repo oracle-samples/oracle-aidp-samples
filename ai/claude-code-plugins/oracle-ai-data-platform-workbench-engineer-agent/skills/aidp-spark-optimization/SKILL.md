@@ -1,13 +1,13 @@
 ---
 name: aidp-spark-optimization
-description: Use when a Spark job/notebook is slow, missing an SLA, spilling, OOMing, generating too many small files, or shuffling/skewing heavily; when reviewing Spark/PySpark code or a Spark UI for performance; or before running a large Spark workload. Covers open-source Apache Spark 3.5.0 (+ Delta Lake) tuning -- partitions, shuffle, joins, skew, file layout, memory, codegen, caching, AQE, compression, and configuration.
+description: Use when a Spark job/notebook is slow, missing an SLA, spilling, OOMing, generating too many small files, or shuffling/skewing heavily; when executors sit idle while the driver is busy, or the same executors are slow in every stage; when a Delta MERGE hangs; when reviewing Spark/PySpark code or a Spark UI for performance; or before running a large Spark workload, on AIDP or as an OCI Data Flow application. Covers open-source Apache Spark 3.5.0 (+ Delta Lake) tuning -- partitions, shuffle, joins, skew, file layout, memory, codegen, caching, AQE, compression, and configuration.
 ---
 
 # Spark Optimization
 
 Field-tested techniques for optimizing **open-source Apache Spark 3.5.0** (and open-source Delta Lake) workloads. Every technique lists what it does, why it matters, **patterns** (when it helps), **anti-patterns** (when it does not help or hurts), the exact config/code, and impact evidence from real reproductions.
 
-Applies to plain OSS Spark 3.5.0. Vendor-only features (Databricks Photon / predictive optimization / Delta disk cache, AWS Glue/EMR runtime tricks) are excluded or explicitly flagged. (Note: Delta Lake liquid clustering, OPTIMIZE/ZORDER, deletion vectors, CDF are open-source — GA in Delta 3.2.0 — see `references/08-delta-lake.md`.) Some examples run on the Oracle AI Data Platform (AIDP); AIDP-specific execution rules are in `references/aidp-notes.md`.
+Applies to plain OSS Spark 3.5.0. Vendor-only features (Databricks Photon / predictive optimization / Delta disk cache, AWS Glue/EMR runtime tricks) are excluded or explicitly flagged. (Note: Delta Lake liquid clustering, OPTIMIZE/ZORDER, deletion vectors, CDF are open-source — GA in Delta 3.2.0 — see `references/08-delta-lake.md`.) Some examples run on the Oracle AI Data Platform (AIDP); AIDP-specific execution rules are in `references/aidp-notes.md`, and those for OCI Data Flow applications in `references/10-oci-data-flow.md`.
 
 > **In this plugin (`oracle-ai-data-platform-workbench-engineer-agent`):** measure/apply on AIDP via the
 > bundled `scripts/aidp_sql.py` (one SparkSession per cluster -- set/revert `spark.conf` explicitly; see
@@ -49,6 +49,9 @@ digraph route {
   sym -> "references/07-aqe.md" [label="want runtime adaptivity"];
   sym -> "references/08-delta-lake.md" [label="Delta table: small files, OPTIMIZE/ZORDER/clustering, VACUUM, deletion vectors, CDF"];
   sym -> "references/09-oracle-database.md" [label="read/write Oracle DB / ADW / Exadata (JDBC parallelism, redo, complex types)"];
+  sym -> "references/10-oci-data-flow.md" [label="the job runs on OCI Data Flow: settings, logs, exit codes, event log"];
+  sym -> "references/08-delta-lake.md" [label="driver busy, executors idle after enabling deletion vectors"];
+  sym -> "references/05-codegen.md" [label="same few executors slow in every stage"];
 }
 ```
 
@@ -64,11 +67,12 @@ Then consult `references/config-matrix.md` for the exact key, default, impact, a
 | `references/03-file-layout-io.md` | Small-file problem, `openCostInBytes`/`maxPartitionBytes`, compaction/OPTIMIZE, `partitionOverwriteMode`, gzip splittability, compression (zstd). |
 | `references/04-memory-and-spill.md` | Spark memory model, `memory.fraction`, spill detection/fix, off-heap, the gzip-4x rule. |
 | `references/cluster-sizing.md` | Right-size AIDP compute: workers x OCPU x RAM, parallelism vs memory, observed-run → recommendation. |
-| `references/05-codegen.md` | WholeStage codegen, `codegen.maxFields`, when generated code is *slower*. |
+| `references/05-codegen.md` | WholeStage codegen, `codegen.maxFields`, when generated code is *slower*; JVM code cache full. |
 | `references/06-caching-materialization.md` | Caching & cache layout, avoid unnecessary materialization, union-of-same-table, driver-loop, JOIN-over-MERGE. |
 | `references/07-aqe.md` | Adaptive Query Execution: coalesce, skew join, the threshold interplay. |
 | `references/08-delta-lake.md` | Delta Lake 3.2.0: OPTIMIZE/compaction (+VACUUM dependency), optimized writes, auto-compaction, ZORDER, liquid clustering, deletion vectors, CDF, data skipping, file sizing; the optimizeWrite+zstd+binSize recipe. |
 | `references/09-oracle-database.md` | Oracle DB (ADW/ATP/Exadata): parallel JDBC reads (`partitionColumn`, `fetchsize`), bulk (COPY_DATA, ADW-only) vs conventional-JDBC writes, the redo-log / NOLOGGING field case + tradeoffs, complex types (JSON-as-VARCHAR2), Storage Partition Join. |
+| `references/10-oci-data-flow.md` | OCI Data Flow applications: where settings go, which log holds what, exit code 137, keeping the event log, measuring A/B runs. |
 | `references/config-matrix.md` | Master config table: default, impact, and where-settable classification. |
 | `references/case-studies.md` | Real before/after numbers (field engagements + AIDP reproductions). |
 | `references/quick-reference.md` | Impact-ranked checklist + symptom→technique lookup. |
@@ -84,7 +88,7 @@ Ranked by typical payoff (full details + caveats in the referenced files):
 4. **Address skew** — AQE skew-join, or semi-join pre-filter + broadcast; a `p100/p50 > 2x` join stage serializes the whole stage on a straggler. (`02-joins.md`, `07-aqe.md`)
 5. **Avoid redundant work** — don't `union` the same table, don't loop `collect()`/`head()` on the driver, treat intermediates as views (don't materialize), prefer JOIN over MERGE for full reloads. (`06-caching-materialization.md`)
 6. **Compress shuffle/spill/output with zstd** — `spark.io.compression.codec=zstd` + `spark.sql.parquet.compression.codec=zstd`: tight like gzip, fast like snappy; cuts spill-disk and output size. (`03-file-layout-io.md`)
-7. **Tune parallelism** — `shuffle.partitions` ≈ 2–3× total cores for large shuffles; pair with AQE coalescing to avoid small output files. (`01-partitioning.md`)
+7. **Tune parallelism** — `shuffle.partitions` ≈ 2–3× total cores for large shuffles; pair with AQE coalescing to avoid small output files. In MERGE pipelines raise it per statement, because it can multiply the files written. (`01-partitioning.md`)
 8. **Constrain codegen on very wide aggregations** — lower `spark.sql.codegen.maxFields` when a wide `groupBy` is CPU-bound; generated code can be *slower* than the fallback. (`05-codegen.md`)
 
 ## Workflow
@@ -98,8 +102,10 @@ Ranked by typical payoff (full details + caveats in the referenced files):
 ## Common mistakes
 
 - Comparing wall time of two runs that aren't logically identical (different data/cache state). Prove equivalence first.
+- Reporting a gain from one run or from one phase. Know the spread of two unchanged runs, and give the total (`diagnosis.md`).
+- Calling it skew when the stragglers of many stages sit on the same executor (`05-codegen.md`).
 - Reading summed task metrics as wall-clock — stage duration is start→end timestamps; cumulative task time is summed across tasks.
 - Counting AQE-skipped stages as time spent.
 - `repartition()` "to be safe" — it forces a shuffle; only repartition with a reason (see `01-partitioning.md`).
 - Lowering AQE skew/advisory partition size so far that you create a new small-file problem.
-- Setting a cluster-create-only config (e.g. `spark.memory.fraction`) from a notebook and assuming it took effect — it didn't. Verify with `spark.conf.get` / the Environment tab (`config-matrix.md`).
+- Setting a cluster-create-only config (e.g. `spark.memory.fraction`) from a notebook and assuming it took effect — it didn't. Verify with `spark.sparkContext.getConf().get(...)` / the Environment tab (`config-matrix.md`).

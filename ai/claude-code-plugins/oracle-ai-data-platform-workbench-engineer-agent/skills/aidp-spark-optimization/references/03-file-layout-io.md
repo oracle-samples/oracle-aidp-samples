@@ -59,17 +59,17 @@ Config:
 
 **Anti-patterns (avoid when):**
 - The table is read once and discarded — compaction cost won't be amortized.
-- You set `minFileSize >= maxFileSize`. **Gotcha (field revelation):** keep the *min* size strictly **lower** than the intended *max* size, otherwise almost every file looks "eligible" (too small) and you re-pack far more than intended. min picks files smaller than this; max is the target output size.
+- You set `minFileSize` **above** `maxFileSize`: finished files then stay candidates. min picks files smaller than this; max is the target output size. Equal values are fine (the OSS defaults are equal, 1 GiB each; in a check on 3.2.0 a second OPTIMIZE rewrote nothing, see `08-delta-lake.md`).
 
 **Apply:**
 ```python
 from delta.tables import DeltaTable
 
-# Pick files smaller than 128MB, rewrite toward 512MB targets. min < max is mandatory.
+# Pick files smaller than 128MB, rewrite toward 512MB targets. Keep min <= max.
 spark.conf.set("spark.databricks.delta.optimize.minFileSize", 128 * 1024 * 1024)   # 128MB: compact files below this
 spark.conf.set("spark.databricks.delta.optimize.maxFileSize", 512 * 1024 * 1024)   # 512MB: target output size
 spark.conf.set("parquet.block.size", 256 * 1024 * 1024)                            # 256MB row groups
-spark.conf.set("spark.databricks.delta.optimize.maxThreads", "32")                 # rewrite parallelism (OSS default 15; raise toward cluster cores)
+spark.conf.set("spark.databricks.delta.optimize.maxThreads", "32")                 # rewrite parallelism (OSS default 15; raise step by step, see 08-delta-lake.md)
 
 compaction_df = (
     DeltaTable
@@ -84,9 +84,9 @@ Note: the `spark.databricks.delta.optimize.*` keys are honored by **OSS Delta La
 Config:
 | key | role | suggested | tag |
 |---|---|---|---|
-| `spark.databricks.delta.optimize.minFileSize` | compact files smaller than this | 128MB (must be `< maxFileSize`) | [notebook] (Delta) |
+| `spark.databricks.delta.optimize.minFileSize` | compact files smaller than this | 128MB (keep `<= maxFileSize`) | [notebook] (Delta) |
 | `spark.databricks.delta.optimize.maxFileSize` | target output file size | 512MB | [notebook] (Delta) |
-| `spark.databricks.delta.optimize.maxThreads` | rewrite parallelism | size to cluster | [notebook] (Delta) |
+| `spark.databricks.delta.optimize.maxThreads` | rewrite parallelism | default 15; raise step by step, watch the driver and HTTP 429 | [notebook] (Delta) |
 | `parquet.block.size` | row-group size in output | 256MB | [notebook] |
 
 **Evidence:** field engagement — compaction step **33 min**; it let the rest of the pipeline run at **56 min baseline → <40 min** after tuning, comfortably under the 90-min SLA (≈17 min headroom even counting the 33-min compaction).

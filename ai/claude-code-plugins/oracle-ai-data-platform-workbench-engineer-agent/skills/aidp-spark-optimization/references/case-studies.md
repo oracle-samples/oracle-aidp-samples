@@ -1,6 +1,6 @@
 # Case studies — real before/after evidence
 
-Use these numbers when proposing a technique (sets expectations) and as templates for the measurement loop. Two sources: **AIDP reproductions** (4-core `ephemeral_01`, Spark 3.5.0, full Spark UI evidence) and **field engagements** (large clusters). Numbers are workload-specific — they show direction and magnitude, not guarantees.
+Use these numbers when proposing a technique (sets expectations) and as templates for the measurement loop. Two sources: **AIDP reproductions** (one 4-core cluster, Spark 3.5.0, full Spark UI evidence) and **field engagements** (large clusters). Numbers are workload-specific — they show direction and magnitude, not guarantees.
 
 ## AIDP reproductions (4-core cluster, Spark 3.5.0)
 
@@ -12,6 +12,25 @@ Use these numbers when proposing a technique (sets expectations) and as template
 | R4 | **Delta small files → OPTIMIZE (compaction)** (50 appends; Delta 3.2.0) | full-scan read **8.37s → 0.50s (~16×)** | active files **200 → 1**; physical files **206 → 6 only after VACUUM** (OPTIMIZE leaves stale files) | `08-delta-lake.md` |
 | R5 | **Delta optimized writes** (`optimizeWrite`) | **40 files → 1** in one write pass | prevents the small-file problem at write time (no separate OPTIMIZE) | `08-delta-lake.md` |
 | R6 | **Delta deletion vectors** on a 1-row DELETE | full-file rewrite → **none** | DV off: parquet 5→6 (file rewritten); DV on: 5→5 + a `.bin` deletion vector | `08-delta-lake.md` |
+
+## Load tests on OCI Data Flow (16 executors × 16 OCPU = 512 slots, Spark 3.5.0, Delta 3.1, synthetic data)
+
+One pipeline: about 280 landing MERGEs, extracts, then a 3-hour phase of wide MERGEs into large tables; about 4 hours in all. Each figure is compared with a run of the unchanged job in the same environment and time window. Equal runs differ by up to 4%. **A result with one run is an observation, not a proven gain;** the column *Runs* says how many changed runs are behind each line.
+
+| # | Change | Whole run | Key signal | Runs | Ref |
+|---|---|---|---|---|---|
+| L1 | Broadcast joins back on (`-1` → 64 MB) | −16%, −17% | worst table 84–92 → 50–54 min; no change in the landing phase; the default code cache filled on 15 of 16 executors | 2 | `02-joins.md` |
+| L2 | L1 + `ReservedCodeCacheSize=1g` | −26%, −28% | in two environments; worst table 84–92 → 42–44 min; no full code cache | 2 | `05-codegen.md` |
+| L3 | L2 + 512 shuffle partitions for the heavy phase only | −31%, −32% | repeated in a second environment; the partitions add little to L2 | 2 | `01-partitioning.md` |
+| L4 | 512 shuffle partitions for everything, short run without the heavy phase | **+5%** | files written 6,000 → 13,600 | 1 | `01-partitioning.md` |
+| L5 | Deletion vectors on three tables that get several MERGEs in a row | −8 to −11% | worst table 72–79 → 31 min, although one MERGE hung in planning for 38 min | 1 | `08-delta-lake.md` |
+| L6 | Early phase 20 min shorter (partition registration, order of checks) | **±0%** | a later phase took about 25 min longer, both times: the code cache filled on 4 and 8 of 16 executors, see L7 | 2 | `diagnosis.md` |
+| L7 | L6 + `ReservedCodeCacheSize=1g` | −22% | the later phase is now shorter as well (185 → 152 min); no full code cache | 1 | `05-codegen.md` |
+| L8 | `ReservedCodeCacheSize=1g` and nothing else | −16% | worst table 84 → 58 min; 4 of 16 code caches were full in the run beside it, now none | 1 | `05-codegen.md` |
+| L9 | L5 with the optimizer rule `PruneFilters` excluded | −20% | no MERGE hangs in planning any more; the two worst tables 43 → 30 and 72 → 28 min | 1 | `08-delta-lake.md` |
+| L10 | L9 + on two tables, several patch MERGEs collected in a staging table and written once | −27% | first table 30 → 19 min; the second gained nothing more (28 → 35 min); part of the difference to L9 is chance | 1 | `08-delta-lake.md` |
+
+**Chance has a source here:** how many code caches fill differs between equal runs (1 to 5 of 16 in nine runs of the unchanged job). One run with a tiny driver-side change filled none with the default size and came out 14% shorter, most of it in statements the change doesn't touch. Count the full caches beside every result, or compare runs that all have the larger cache.
 
 ## Field engagements (large clusters)
 

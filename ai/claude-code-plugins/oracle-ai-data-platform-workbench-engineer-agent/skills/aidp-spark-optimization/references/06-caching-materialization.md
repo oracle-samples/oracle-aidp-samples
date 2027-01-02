@@ -66,6 +66,26 @@ Config: none new — `[notebook]` code change.
 **Evidence:** AIDP reproduction, 20-table loop 2m33s → 1m02s (~2.5x); metadata lookup **80 tasks → 1 task** per action. Field: ~67% pipeline reduction (≈6h → 2h) at 400 tables / 30k partitions.
 **Detect in Spark UI:** many small repeated jobs named `collect`/`head`/`take`; a tiny result (~KB) launching dozens of tasks (`01-partitioning.md`, `diagnosis.md`).
 
+## Register only the missing partitions
+
+**What:** a job that runs `ALTER TABLE … ADD IF NOT EXISTS PARTITION` for every expected partition pays a metastore round trip for each one, also for those that exist. List once, then add the missing ones in one statement.
+**Scope:** tables whose partitions live in the metastore (external Parquet, CSV, Hive tables). Delta tables don't need it and refuse the statement. The example assumes one partition column `dt` and the default folder layout; add `LOCATION` if yours differs. With a huge number of partitions, list only the range you need (`SHOW PARTITIONS t PARTITION (…)`).
+**Why:** the calls run one after another on the driver, often behind a lock that other driver threads need, so the whole phase waits for metadata.
+**Apply:**
+```python
+from datetime import date
+wanted_dates = [str(date.fromisoformat(d)) for d in wanted_dates]                    # refuses anything that isn't a date
+have = {r.partition for r in spark.sql(f"SHOW PARTITIONS {table}").collect()}        # e.g. 'dt=2026-01-31'; one call
+missing = [d for d in wanted_dates if f"dt={d}" not in have]                         # same text form as SHOW PARTITIONS prints
+if missing:
+    spark.sql(f"ALTER TABLE {table} ADD IF NOT EXISTS " + " ".join(f"PARTITION (dt='{d}')" for d in missing))
+```
+Keep `IF NOT EXISTS`: another job may add the same partition between the two statements.
+**Evidence:** load tests, about 80 partitions per run, most of them present, registered under a lock that 32 driver threads share: the landing phase took 10–11 min instead of 18–24. Look at the whole run as well: in a longer pipeline a later phase lost the same time again until the executors got a larger code cache (`case-studies.md`, L6 and L7).
+**Detect:** driver log with long rows of `ALTER TABLE`/`add_partitions` calls while no job runs.
+
+---
+
 ## Prefer JOIN over MERGE for full reloads / large upserts
 
 **What:** When `MERGE INTO` on a large table is the bottleneck, rewrite the upsert as a `full_outer` join + a `CASE WHEN` column select, and write with **dynamic partition overwrite** (only touched partitions).
